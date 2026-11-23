@@ -28,7 +28,8 @@ from reversi_ex.editor import BoardDraft, DraftState, GenerationSource, TrialSta
 from reversi_ex.generation import DungeonProvenance
 from reversi_ex.storage.board_records import BoardLibrary
 from reversi_ex.storage.match_records import (
-    ExpLedger, load_match, load_match_by_id, load_mode_setups, match_record_path, save_match, save_mode_setups,
+    ExpLedger, TerminalMatchConflict, load_match, load_match_by_id, load_mode_setups, match_record_path,
+    save_match_by_id, save_mode_setups,
 )
 from reversi_ex.storage.study_records import StudyLibrary, StudySummary, load_study
 from reversi_ex.storage.view_preferences import ViewPreferences, load_view_preferences, save_view_preferences
@@ -188,6 +189,7 @@ class GameUI:
         self._match_request: SearchRequest | None = None
         self._match_analysis_stopped = False
         self._reward_error: str | None = None
+        self._reload_match_id: str | None = None
         self._now = 0
         analysis = self.session.settings.analysis
         try:
@@ -584,7 +586,7 @@ class GameUI:
                 self.feedback.start_move(event, self._now, flip_delay_ms=self.animation.placement_ms if self.animation else 0)
                 self._reset_match_analysis_control()
         if events:
-            self._persist_reward()
+            self._persist_terminal_match()
         if skip_token is not None:
             self._animate_events(self.session.finish_animation(skip_token))
 
@@ -635,10 +637,10 @@ class GameUI:
         preserve = preserve or outgoing.study_source is not None or outgoing.mode is Mode.SANDBOX or any(
             panel.document.source_match_id == outgoing.match_id for panel in self._match_studies.values()
         )
-        if preserve and outgoing.reward is None and not self._archive_match():
-            return None
-        if not self._persist_reward():
-            self.notice = self._reward_error
+        if outgoing.phase is MatchPhase.FINISHED:
+            if not self._persist_terminal_match():
+                return None
+        elif preserve and not self._archive_match():
             return None
         return preserve
 
@@ -666,6 +668,7 @@ class GameUI:
         self._clear_animation(reset_move=True)
         self._reset_match_analysis_control()
         self._reward_error = None
+        self._reload_match_id = None
 
     def rematch(self) -> None:
         self._restart_match(from_history=False)
@@ -950,7 +953,7 @@ class GameUI:
         self.confirm_setup()
 
     def open_editor_from_setup(self) -> None:
-        if not self._checkpoint_foreground_trial():
+        if not self._checkpoint_foreground_match():
             return
         choices = self.settings.choices
         position = self.setup_position
@@ -986,7 +989,7 @@ class GameUI:
         self.in_editor = True
 
     def open_editor(self) -> None:
-        if not self._checkpoint_foreground_trial():
+        if not self._checkpoint_foreground_match():
             return
         self._select_trial_draft()
         if self.editor is None:
@@ -1026,7 +1029,7 @@ class GameUI:
         self._persist_setups()
 
     def edit_match_position(self) -> None:
-        if not self._checkpoint_foreground_trial():
+        if not self._checkpoint_foreground_match():
             return
         if self.session.match_id != self._draft_trial_id:
             self._select_trial_draft()
@@ -1165,22 +1168,34 @@ class GameUI:
     def _resolve_match(self, match_id: str, *, checkpoint: GameSession | None = None) -> GameSession:
         held = (self.session if self.has_match and self.session.match_id == match_id
                 else self._suspended_matches.get(match_id))
-        settled = self.ledger.reward_for(match_id)
-        if (held is not None and (settled is None or held.reward == settled)
-                and (checkpoint is None or held.phase is MatchPhase.FINISHED)):
-            return held
-        return load_match_by_id(self.save_dir, match_id, checkpoint=checkpoint, settled_reward=settled)
+        return load_match_by_id(self.save_dir, match_id, ledger=self.ledger, checkpoint=checkpoint, held=held)
+
+    def _save_owned_match(self, game: GameSession, *, checkpoint: bool = False, settle: bool = False) -> None:
+        try:
+            save_match_by_id(self.save_dir, game, ledger=self.ledger, checkpoint=checkpoint, settle=settle)
+        except TerminalMatchConflict as error:
+            if game is self.session:
+                self._reload_match_id = game.match_id
+                raise ValueError(self.skin.language(
+                    "この対局には別の終局棋譜が保存されています。「読込」でその棋譜を開けます。",
+                    f"{error} Use Load to reopen the saved match.",
+                )) from error
+            raise
 
     def _archive_match(self) -> bool:
         try:
-            save_match(match_record_path(self.save_dir, self.session.match_id), self.session)
+            self._save_owned_match(self.session)
         except (OSError, ValueError) as error:
             self.notice = self.skin.language(f"対局を保存できませんでした。 {error}", f"Could not save the match. {error}")
             return False
         return True
 
-    def _checkpoint_foreground_trial(self) -> bool:
-        if self.has_match and not (self.in_home or self.in_study or self.in_editor) and self.session.mode is Mode.SANDBOX:
+    def _checkpoint_foreground_match(self) -> bool:
+        if not self.has_match or self.in_home or self.in_study or self.in_editor:
+            return True
+        if self.session.phase is MatchPhase.FINISHED:
+            return self._persist_terminal_match()
+        if self.session.mode is Mode.SANDBOX:
             return self._archive_match()
         return True
 
@@ -1190,11 +1205,14 @@ class GameUI:
             return True
         try:
             source = self._resolve_match(source_id)
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return True
+        except (OSError, ValueError) as error:
+            self.notice = self.skin.language(f"元の対局を読み込めませんでした。 {error}", f"Could not load the source match. {error}")
+            return False
         try:
-            save_match(match_record_path(self.save_dir, source_id), source)
-        except OSError as error:
+            self._save_owned_match(source)
+        except (OSError, ValueError) as error:
             self.notice = self.skin.language(f"元の対局を保存できませんでした。 {error}", f"Could not save the source match. {error}")
             return False
         return True
@@ -1251,7 +1269,7 @@ class GameUI:
             self._match_request = self.session.request_analysis(self.runtime)
 
     def show_home(self) -> None:
-        if not self._checkpoint_foreground_trial():
+        if not self._checkpoint_foreground_match():
             return
         if self.in_study:
             self.research.stop()
@@ -1281,7 +1299,11 @@ class GameUI:
 
     def open_saved_record(self, path: Path) -> None:
         try:
-            study = self._new_study(StudyDocument.from_match(load_match(path)))
+            record = load_match(path)
+            if path != self.save_dir / "match.json" and path != match_record_path(self.save_dir, record.match_id):
+                raise ValueError("Archived match ID does not match the requested match.")
+            match = load_match_by_id(self.save_dir, record.match_id, ledger=self.ledger, checkpoint=record)
+            study = self._new_study(StudyDocument.from_match(match))
         except (OSError, ValueError) as error:
             self.notice = self.skin.language(f"棋譜を読み込めませんでした。 {error}",
                                              f"Could not load the match record. {error}")
@@ -1305,8 +1327,8 @@ class GameUI:
             if source_id is not None:
                 try:
                     source = self._resolve_match(source_id)
-                except (OSError, ValueError):
-                    self.notice = self.skin.language("元の対局を復帰できません。", "The source match is unavailable.")
+                except (OSError, ValueError) as error:
+                    self.notice = self.skin.language(f"元の対局を復帰できません。 {error}", f"The source match is unavailable. {error}")
                     return
                 if source is not self.session:
                     preserve = self._prepare_match_switch(preserve=True, incoming=source)
@@ -1330,7 +1352,7 @@ class GameUI:
             self.show_match()
 
     def show_study(self) -> None:
-        if self.in_study or not self._checkpoint_foreground_trial():
+        if self.in_study or not self._checkpoint_foreground_match():
             return
         if self.research is None:
             position = _preset(Mode.NORMAL, 8, 8, Victory.MOST) if self.in_home else self.session.initial_position
@@ -1339,7 +1361,7 @@ class GameUI:
             self._activate_study(self.research)
 
     def study_from_match(self) -> None:
-        if not self._checkpoint_foreground_trial():
+        if not self._checkpoint_foreground_match():
             return
         match_id = self.session.match_id
         reply = self.session.analysis_reply
@@ -1528,21 +1550,16 @@ class GameUI:
         self._replace_match(game, preserve_previous=preserve)
         self.notice = ""
 
-    def _persist_reward(self) -> bool:
-        reward = self.session.reward
-        if reward is None:
+    def _persist_terminal_match(self) -> bool:
+        if self.session.phase is not MatchPhase.FINISHED:
             return True
         try:
-            settled = self.ledger.reward_for(reward.match_id)
-            if settled is not None and settled != reward:
-                raise ValueError("Conflicting reward for a recorded match.")
-            if not self._archive_match():
-                self._reward_error = self.notice
-                return False
-            if settled is None:
-                self.ledger.award(reward)
-        except (OSError, ValueError):
-            self._reward_error = self.skin.language("EXPを保存できませんでした。", "EXP could not be saved.")
+            self._save_owned_match(self.session, settle=True)
+        except (OSError, ValueError) as error:
+            self._reward_error = self.skin.language(
+                f"終局棋譜を確定できませんでした。 {error}", f"Could not finalize the match. {error}",
+            )
+            self.notice = self._reward_error
             return False
         else:
             self._reward_error = None
@@ -1554,10 +1571,8 @@ class GameUI:
             if self.in_study:
                 self.research.save()
             else:
-                save_match(self.save_dir / "match.json", self.session)
-                if not self._persist_reward():
-                    self.notice = self._reward_error
-                    return
+                self._save_owned_match(self.session, checkpoint=True, settle=True)
+                self._reward_error = None
         except (OSError, ValueError) as error:
             self.notice = t(f"保存できませんでした。 {error}", f"Could not save. {error}")
         else:
@@ -1573,15 +1588,17 @@ class GameUI:
                     study = load_study(self.save_dir / "study.json")
                 self._open_study(study, reload=True)
             else:
-                checkpoint = load_match(self.save_dir / "match.json")
-                match = self._resolve_match(checkpoint.match_id, checkpoint=checkpoint)
+                if self.has_match and not self.in_home and self._reload_match_id == self.session.match_id:
+                    match = self._resolve_match(self.session.match_id)
+                else:
+                    checkpoint = load_match(self.save_dir / "match.json")
+                    match = self._resolve_match(checkpoint.match_id, checkpoint=checkpoint)
                 preserve = self._prepare_match_switch(incoming=match)
                 if preserve is None:
                     return
+                if match is not self.session and match.phase is MatchPhase.FINISHED:
+                    self._save_owned_match(match, settle=True)
                 self._replace_match(match, preserve_previous=preserve)
-                if not self._persist_reward():
-                    self.notice = self._reward_error
-                    return
         except FileNotFoundError:
             self.notice = t("まだ保存がありません。", "There is no saved file yet.")
         except (OSError, ValueError) as error:
@@ -1772,7 +1789,7 @@ def run_game() -> int:
             now = pygame.time.get_ticks()
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
-                    if not game._checkpoint_foreground_trial():
+                    if not game._checkpoint_foreground_match():
                         continue
                     if (game.settings is not None and not game.settings.live and game.settings.trial is None
                             and game.settings.study_origin is None):

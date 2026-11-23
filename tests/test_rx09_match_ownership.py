@@ -1,7 +1,12 @@
+from contextlib import contextmanager
+from multiprocessing import get_context
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+import pygame
 
 from reversi_ex.ai.result import Candidate, EngineResult
 from reversi_ex.ai.runtime import SearchReply, _prepare
@@ -9,9 +14,12 @@ from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, M
 from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase, StudySource
 from reversi_ex.domain import Cell, Mode, initial_position, legal_moves
 from reversi_ex.generation import DungeonAttempt, DungeonProvenance
+from reversi_ex.presentation.game import GameUI
+from reversi_ex.storage import match_records
 from reversi_ex.storage.json_files import read_json, write_json
 from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.storage.match_records import load_match, load_match_by_id, match_record_path, save_match
+from reversi_ex.study import StudyDocument
 
 
 class ControlledRuntime:
@@ -44,9 +52,264 @@ def reply_for(request):
     ))
 
 
+def publish_trial(root, moves, channel, *, first):
+    pygame.font.init()
+    app = GameUI(ControlledRuntime(), root, start_home=True)
+    app.skin.language_id = "en"
+    app.load()
+    archive = match_record_path(root, app.session.match_id)
+    write = match_records.write_json
+    lock = match_records._record_lock
+
+    def pause_publication(path, record):
+        if path == archive:
+            channel.send("publishing")
+            assert channel.recv() == "publish"
+        write(path, record)
+
+    def fail_award(reward):
+        channel.send(("pending", reward))
+        assert channel.recv() == "fail"
+        raise OSError("EXP is unavailable")
+
+    @contextmanager
+    def report_lock(path):
+        if path == archive:
+            channel.send("locking")
+        with lock(path):
+            yield
+
+    channel.send(("ready", app.session.match_id))
+    assert channel.recv() == "finish"
+    if first:
+        with patch.object(match_records, "write_json", pause_publication), patch.object(app.ledger, "award", fail_award):
+            for move in moves:
+                app.play_square(move)
+                app.skip_animation()
+    else:
+        with patch.object(match_records, "_record_lock", report_lock):
+            for move in moves:
+                app.play_square(move)
+                app.skip_animation()
+    channel.send(("done", app.session.events, app.session.reward, app.notice))
+    channel.close()
+
+
 class MatchOwnershipTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
+
+    def test_stale_sandbox_edit_preserves_final_archive_for_cold_continue(self):
+        pygame.font.init()
+        opening = parse_legacy_board(".WB#\n####\n####\n####")
+        stale = GameUI(ControlledRuntime(), self.root)
+        stale.open_editor()
+        draft = stale.editor.draft
+        draft.edit_displayed(opening)
+        draft.set_starting_color(None)
+        self.assertTrue(draft.undo())
+        stale.play_editor_trial(draft.begin_trial())
+        trial = stale.session
+        stale.save()
+        saved_draft = draft.state, draft.can_undo, draft.can_redo
+
+        winner = GameUI(ControlledRuntime(), self.root, start_home=True)
+        winner.load()
+        winner.play_square((0, 0))
+        final = winner.session
+        self.assertIs(final.phase, MatchPhase.FINISHED)
+        self.assertEqual(winner.ledger.total, final.reward.exp)
+
+        slot = self.root / "match.json"
+        original_slot = slot.read_bytes()
+        stale.save()
+        self.assertEqual(slot.read_bytes(), original_slot)
+        stale.edit_match_position()
+        cold = GameUI(ControlledRuntime(), self.root, start_home=True)
+        cold.load()
+        self.assertTrue(cold.has_match, cold.notice)
+        self.assertEqual(cold.session.history, final.history)
+        self.assertEqual(cold.ledger.total, final.reward.exp)
+        self.assertFalse(stale.in_editor)
+        self.assertIs(stale.session, trial)
+        self.assertEqual((draft.state, draft.can_undo, draft.can_redo), saved_draft)
+        save_match(slot, GameSession.start())
+        stale.load()
+        self.assertEqual(stale.session.history, final.history)
+        self.assertIs(stale.editor.draft, draft)
+
+    def test_processes_contend_for_terminal_publication_before_exp_can_be_written(self):
+        pygame.font.init()
+        opening = parse_legacy_board(".WB#\n####\nBW.#\n####")
+        trial = GameSession.start(opening, mode=Mode.SANDBOX, animate=False)
+        GameUI(ControlledRuntime(), self.root, session=trial).save()
+        ctx = get_context("spawn")
+
+        def start(moves, *, first):
+            parent, child = ctx.Pipe()
+            process = ctx.Process(target=publish_trial, args=(self.root, moves, child), kwargs={"first": first})
+            process.start()
+            child.close()
+
+            def stop():
+                parent.close()
+                if process.is_alive():
+                    process.terminate()
+                process.join(5)
+                process.close()
+
+            self.addCleanup(stop)
+            self.assertEqual(receive(parent), ("ready", trial.match_id))
+            return parent, process
+
+        def receive(channel):
+            self.assertTrue(channel.poll(12), "Timed out waiting for the other app")
+            return channel.recv()
+
+        a, first = start(((0, 0), (2, 2)), first=True)
+        b, second = start(((2, 2), (0, 0)), first=False)
+        a.send("finish")
+        self.assertEqual(receive(a), "publishing")
+        b.send("finish")
+        self.assertEqual(receive(b), "locking")
+        self.assertFalse(b.poll(0.25), "Competing write escaped the held archive lock")
+        a.send("publish")
+        state, pending_reward = receive(a)
+        self.assertEqual(state, "pending")
+        state, different_events, same_reward, error = receive(b)
+        self.assertEqual(state, "done")
+        self.assertEqual(pending_reward, same_reward)
+        self.assertIn("different final history", error)
+        archive = match_record_path(self.root, trial.match_id)
+        published = load_match(archive)
+        self.assertNotEqual(published.events, different_events)
+        self.assertEqual(published.reward, pending_reward)
+
+        stale = GameUI(ControlledRuntime(), self.root, session=trial)
+        stale.edit_match_position()
+        self.assertFalse(stale.in_editor)
+        self.assertEqual(stale.ledger.total, 0)
+        self.assertEqual(load_match(archive).events, published.events)
+        reader = GameUI(ControlledRuntime(), self.root, start_home=True)
+        reader.open_saved_record(self.root / "match.json")
+        self.assertTrue(reader.in_study)
+        self.assertEqual(reader.study.mainline[-1].position, published.latest.position)
+        self.assertEqual(reader.ledger.total, 0)
+        a.send("fail")
+        state, first_events, reward, error = receive(a)
+        self.assertEqual((state, first_events, reward), ("done", published.events, pending_reward))
+        self.assertIn("EXP is unavailable", error)
+        for process in (first, second):
+            process.join(5)
+            self.assertEqual(process.exitcode, 0)
+
+        cold = GameUI(ControlledRuntime(), self.root, start_home=True)
+        with patch.object(cold.ledger, "award", side_effect=OSError("EXP is still unavailable")):
+            cold.load()
+            self.assertTrue(cold.in_home)
+            self.assertFalse(cold.has_match)
+        cold.load()
+        self.assertEqual(cold.session.events, first_events)
+        self.assertEqual(cold.ledger.total, pending_reward.exp)
+        self.assertFalse(cold.ledger.award(pending_reward))
+
+    def test_failed_first_archive_publication_cannot_award_and_save_can_retry(self):
+        pygame.font.init()
+        trial = GameSession.start(parse_legacy_board(".WB#\n####\n####\n####"), mode=Mode.SANDBOX, animate=False)
+        app = GameUI(ControlledRuntime(), self.root, session=trial)
+        app.save()
+        archive = match_record_path(self.root, trial.match_id)
+        checkpoint = archive.read_bytes()
+        with patch("reversi_ex.storage.json_files.os.replace", side_effect=OSError("Archive unavailable")):
+            app.play_square((0, 0))
+            app.edit_match_position()
+            self.assertFalse(app.in_editor)
+            self.assertIs(app.session, trial)
+            self.assertIn("Archive unavailable", app.notice)
+            self.assertEqual(app.ledger.total, 0)
+            self.assertEqual(archive.read_bytes(), checkpoint)
+
+        app.save()
+        self.assertEqual(app.ledger.total, trial.reward.exp)
+        cold = GameUI(ControlledRuntime(), self.root, start_home=True)
+        cold.load()
+        self.assertEqual(cold.session.history, trial.history)
+        self.assertEqual(cold.ledger.total, trial.reward.exp)
+
+    def test_final_history_without_exp_allows_view_updates_and_resolves_research_source(self):
+        pygame.font.init()
+        settings = MatchSettings(white=None)
+        trial = GameSession.start(
+            parse_legacy_board(".WB#\n####\n####\n####"), mode=Mode.SANDBOX, animate=False, settings=settings,
+        )
+        stale = GameUI(ControlledRuntime(), self.root, session=trial)
+        stale.save()
+        archive = match_record_path(self.root, trial.match_id)
+        study = StudyDocument.from_match(trial)
+
+        winner = GameUI(ControlledRuntime(), self.root, start_home=True)
+        winner.load()
+        winner.play_square((0, 0))
+        final = winner.session
+        self.assertIsNone(final.reward)
+        self.assertIs(load_match(archive).phase, MatchPhase.FINISHED)
+        final.show_first()
+        final.change_analysis(AnalysisConfig.choose("ex", "master", visible=True))
+        winner.save()
+
+        stale.edit_match_position()
+        self.assertFalse(stale.in_editor)
+        stale._open_study(study)
+        stale.show_match()
+        self.assertFalse(stale.in_study)
+        self.assertEqual(stale.session.history, final.history)
+        self.assertEqual(stale.session.displayed, final.displayed)
+        self.assertEqual(stale.session.settings.analysis, final.settings.analysis)
+        self.assertFalse((self.root / "exp.json").exists())
+
+    def test_settled_missing_or_invalid_archive_rejects_held_terminal_and_slot(self):
+        pygame.font.init()
+        trial = GameSession.start(parse_legacy_board(".WB#\n####\n####\n####"), mode=Mode.SANDBOX, animate=False)
+        app = GameUI(ControlledRuntime(), self.root, session=trial)
+        app.play_square((0, 0))
+        app.save()
+        archive = match_record_path(self.root, trial.match_id)
+        slot = self.root / "match.json"
+        terminal_slot = slot.read_bytes()
+        saved = read_json(archive)
+        for damage in ("missing", "invalid", "schema", "id", "reward"):
+            with self.subTest(damage=damage):
+                if damage == "missing":
+                    archive.unlink()
+                elif damage == "invalid":
+                    archive.write_text("{", encoding="utf-8")
+                elif damage == "schema":
+                    write_json(archive, saved | {"schema_version": 99})
+                elif damage == "id":
+                    save_match(archive, GameSession.start())
+                else:
+                    changed = GameSession.start(trial.initial_position, mode=trial.mode, match_id=trial.match_id,
+                                                animate=False)
+                    changed.change_ai(Cell.WHITE, AiSeatConfig.choose("ex", "hard"))
+                    changed.submit_move((0, 0))
+                    save_match(archive, changed)
+                before = archive.read_bytes() if archive.exists() else None
+                app.save()
+                self.assertNotEqual(app.notice, "")
+                self.assertEqual(slot.read_bytes(), terminal_slot)
+                self.assertEqual(archive.read_bytes() if archive.exists() else None, before)
+                cold = GameUI(ControlledRuntime(), self.root, start_home=True)
+                cold.load()
+                self.assertTrue(cold.in_home)
+                self.assertFalse(cold.has_match)
+                app._open_study(StudyDocument.from_match(trial))
+                app.show_match()
+                self.assertTrue(app.in_study)
+                self.assertIs(app.session, trial)
+                app.show_home()
+                app.show_match()
+                write_json(archive, saved)
+        self.assertEqual(app.ledger.total, trial.reward.exp)
 
     def test_foreground_suspend_discards_a_buffered_move_and_callback(self):
         game = GameSession.start()

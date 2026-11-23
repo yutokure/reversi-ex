@@ -871,7 +871,7 @@ class GameUITests(unittest.TestCase):
                     self.assertEqual(trial.events, ())
                 shown = trial.displayed
                 archive = match_record_path(self.directory, trial.match_id)
-                with patch("reversi_ex.presentation.game.save_match", side_effect=OSError("disk full")):
+                with patch("reversi_ex.storage.match_records.write_json", side_effect=OSError("disk full")):
                     self.click(editor_button)
                 self.assertFalse(self.game.in_editor)
                 self.assertIs(self.game.session, trial)
@@ -947,7 +947,8 @@ class GameUITests(unittest.TestCase):
             self.click("rematch")
             self.assertIs(self.game.session, trial)
             self.assertTrue(self.game.can_restore_draft)
-        with patch("reversi_ex.presentation.game.save_match", side_effect=OSError("match is unavailable")):
+        trial.change_analysis(AnalysisConfig.choose("ex", "master", visible=True))
+        with patch("reversi_ex.storage.match_records.write_json", side_effect=OSError("match is unavailable")):
             self.click("rematch")
             self.assertIs(self.game.session, trial)
             self.assertEqual(self.game.ledger.total, 0)

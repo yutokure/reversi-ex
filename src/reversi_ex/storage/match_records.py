@@ -356,48 +356,106 @@ def match_record_path(root: Path, match_id: str) -> Path:
     return root / "matches" / f"{identity}.json"
 
 
+class TerminalMatchConflict(ValueError):
+    """A different final history has already been published for this match."""
+
+
+def _read_archive(path: Path, match_id: str, *, animate: bool = True) -> GameSession | None:
+    try:
+        game = load_match(path, animate=animate)
+    except FileNotFoundError:
+        return None
+    if game.match_id != match_id:
+        raise ValueError("Archived match ID does not match the requested match.")
+    return game
+
+
+def _check_settlement(ledger: "ExpLedger", match_id: str, archived: GameSession | None) -> bool:
+    """Validate any existing EXP entry and report whether settlement is complete."""
+    settled = ledger.reward_for(match_id)
+    if settled is None:
+        return False
+    if archived is None or archived.phase is not MatchPhase.FINISHED:
+        raise ValueError("EXP is already settled for this match, but its final record is unavailable.")
+    if archived.reward != settled:
+        raise ValueError("Archived match reward disagrees with the EXP ledger.")
+    return True
+
+
+def _terminal_history(game: GameSession) -> tuple:
+    return (
+        game.match_id, game.mode, game.initial_position, game.trial_parent, game.dungeon_source, game.study_source,
+        game.initial_settings.black, game.initial_settings.white, game.events, game.latest.result, game.reward,
+    )
+
+
+def save_match_by_id(
+    root: Path, game: GameSession, *, ledger: "ExpLedger", checkpoint: bool = False, settle: bool = False,
+) -> None:
+    """Publish a validated record, then optionally settle its reward."""
+    archive = match_record_path(root, game.match_id)
+    record = match_to_dict(game)
+    validated = match_from_dict(record)
+    with _record_lock(archive):
+        archived = _read_archive(archive, game.match_id)
+        already_settled = _check_settlement(ledger, game.match_id, archived)
+        if archived is not None and archived.phase is MatchPhase.FINISHED:
+            if validated.phase is not MatchPhase.FINISHED or _terminal_history(validated) != _terminal_history(archived):
+                raise TerminalMatchConflict("A different final history has already been saved for this match.")
+        if archived is None or match_to_dict(archived) != record:
+            write_json(archive, record)
+            archived = validated
+        if checkpoint:
+            write_json(root / "match.json", record)
+    # Other writers can update the view of this terminal history. Its reward is immutable.
+    if settle and not already_settled and archived.reward is not None:
+        ledger.award(archived.reward)
+
+
 def load_match_by_id(
-    root: Path, match_id: str, *, animate: bool = True, checkpoint: GameSession | None = None,
-    settled_reward: ExpReward | None = None,
+    root: Path, match_id: str, *, animate: bool = True, ledger: "ExpLedger | None" = None,
+    checkpoint: GameSession | None = None, held: GameSession | None = None,
 ) -> GameSession:
-    """Prefer a validated final record over any earlier checkpoint for the same ID."""
+    """Resolve the exact match, checking its archive and settlement before any fallback."""
+    ledger = ledger if ledger is not None else ExpLedger(root / "exp.json")
     archive = match_record_path(root, match_id)
-    paths = (archive, root / "match.json") if checkpoint is None else (archive,)
     if checkpoint is not None and checkpoint.match_id != match_id:
         raise ValueError("Checkpoint ID does not match the requested match.")
-    if (checkpoint is not None and checkpoint.phase is MatchPhase.FINISHED
-            and (settled_reward is None or checkpoint.reward == settled_reward)):
-        return checkpoint
-    candidates = []
-    error = None
-    for path in paths:
-        try:
-            candidates.append((path.stat().st_mtime_ns, path))
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            error = exc
-    newest = checkpoint
-    for _, path in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
-        try:
-            game = load_match(path, animate=animate)
-            if game.match_id == match_id:
-                if (game.phase is MatchPhase.FINISHED
-                        and (settled_reward is None or game.reward == settled_reward)):
-                    return game
-                if newest is None:
-                    newest = game
-            elif path == archive:
-                raise ValueError("Archived match ID does not match the requested match.")
-        except (OSError, ValueError) as exc:
-            error = exc
-    if settled_reward is not None:
-        raise ValueError("EXP is already settled for this match, but its final record is unavailable.") from error
-    if newest is not None:
-        return newest
-    if error is not None:
-        raise error
-    raise FileNotFoundError("No saved record for the requested match.")
+    if held is not None and held.match_id != match_id:
+        raise ValueError("Held match ID does not match the requested match.")
+    with _record_lock(archive):
+        archived = _read_archive(archive, match_id, animate=animate)
+        _check_settlement(ledger, match_id, archived)
+        if archived is not None and archived.phase is MatchPhase.FINISHED:
+            if held is not None and match_to_dict(held) == match_to_dict(archived):
+                return held
+            return archived
+
+        explicit_checkpoint = checkpoint is not None
+        slot = root / "match.json"
+        slot_time = 0
+        slot_error = None
+        if not explicit_checkpoint:
+            try:
+                slot_time = slot.stat().st_mtime_ns
+                saved = load_match(slot, animate=animate)
+                if saved.match_id == match_id:
+                    checkpoint = saved
+            except (OSError, ValueError) as error:
+                slot_error = error
+        if checkpoint is not None and checkpoint.phase is MatchPhase.FINISHED:
+            return checkpoint
+        if held is not None and (not explicit_checkpoint or held.phase is MatchPhase.FINISHED):
+            return held
+        if checkpoint is not None and (
+            explicit_checkpoint or archived is None or slot_time > archive.stat().st_mtime_ns
+        ):
+            return checkpoint
+        if archived is not None:
+            return archived
+        if slot_error is not None and not isinstance(slot_error, FileNotFoundError):
+            raise slot_error
+        raise FileNotFoundError("No saved record for the requested match.")
 
 
 def save_mode_setups(path: Path | str, selected: Mode, setups: dict[Mode, ModeSetup]) -> None:
@@ -441,7 +499,7 @@ def _read_reward(value: object) -> ExpReward:
 
 
 @contextmanager
-def _ledger_lock(path: Path):
+def _record_lock(path: Path):
     """Serialize the read/modify/replace across application instances."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_name(f"{path.name}.lock").open("a+b") as stream:
@@ -487,7 +545,7 @@ class ExpLedger:
         if reward is None:
             return False
         reward = _read_reward(asdict(reward))
-        with _ledger_lock(self._path):
+        with _record_lock(self._path):
             rewards = self._read()
             if reward in rewards:
                 return False
