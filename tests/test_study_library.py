@@ -11,7 +11,7 @@ from reversi_ex.ai.runtime import SearchRuntime
 from reversi_ex.application.match import MatchSession
 from reversi_ex.domain import Mode, initial_position
 from reversi_ex.presentation.research import ResearchPanel
-from reversi_ex.presentation.widgets import Skin
+from reversi_ex.presentation.widgets import CANVAS_SIZE, Skin, Viewport
 from reversi_ex.storage.json_files import read_json, write_json
 from reversi_ex.storage.study_records import StudyLibrary, load_study, save_study
 from reversi_ex.study import StudyDocument, StudyMetadata
@@ -138,12 +138,17 @@ class StudyLibraryTest(unittest.TestCase):
             self.library.load(bad.document_id)
 
     def test_pygame_edits_searches_and_opens_the_saved_study(self):
-        init_dummy_display()
+        if os.environ.get("REVERSI_RX07_NATIVE_VIDEO"):
+            pygame.display.init()
+        else:
+            init_dummy_display()
         self.addCleanup(pygame.display.quit)
         pygame.font.init()
         self.addCleanup(pygame.font.quit)
-        screen = pygame.display.set_mode((500, 440))
-        skin = Skin()
+        screen = pygame.display.set_mode((1024, 720))
+        viewport = Viewport.fit(screen.size)
+        canvas = pygame.Surface(CANVAS_SIZE)
+        skin = Skin(language="ja")
         runtime = SearchRuntime()
         self.addCleanup(runtime.wait_closed, 4)
         self.addCleanup(runtime.close)
@@ -153,14 +158,16 @@ class StudyLibraryTest(unittest.TestCase):
 
         def buttons(panel):
             skin.begin((-1, -1))
-            panel.draw(screen, skin, screen.get_rect().inflate(-20, -20))
+            panel.draw(canvas, skin, pygame.Rect(744, 286, 462, 419))
+            screen.blit(pygame.transform.smoothscale(canvas, viewport.rect.size), viewport.rect)
+            pygame.display.flip()
             return {button.key: button.rect.center for button in skin.buttons}
 
         def click(panel, key):
             self.assertTrue(skin.click(buttons(panel)[f"research-{key}"]))
 
         def key(panel, code, mod=0):
-            self.assertTrue(panel.handle(pygame.event.Event(pygame.KEYDOWN, key=code, mod=mod)))
+            self.assertTrue(panel.handle(pygame.event.Event(pygame.KEYDOWN, key=code, mod=mod), viewport))
 
         def field(panel, name, text):
             click(panel, f"library-{name}")
@@ -179,8 +186,16 @@ class StudyLibraryTest(unittest.TestCase):
         field(editor, "memo", "次回に再検討")
         self.assertEqual(original.metadata.tags, ("終盤", "練習"))
         field(editor, "played_on", "2025-02-30")
-        self.assertIn("valid date", editor.notice)
+        self.assertIn("実在する日付", editor.notice)
         key(editor, pygame.K_ESCAPE)
+        self.assertIn("research-cancel-text", buttons(editor))
+        key(editor, pygame.K_TAB)
+        self.assertEqual(skin.focus, "research-cancel-text")
+        key(editor, pygame.K_RETURN)
+        skin.language_id = "en"
+        field(editor, "played_on", "2025-02-30")
+        self.assertIn("valid date", editor.notice)
+        click(editor, "cancel-text")
         self.assertEqual(original.metadata.played_on, date(2025, 2, 28))
         click(editor, "library-save")
 

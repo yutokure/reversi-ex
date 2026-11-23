@@ -13,14 +13,15 @@ from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
 from reversi_ex.application.game import GameSession, StudySource
 from reversi_ex.domain import Cell, Mode, Victory, assemble_dungeon_position, initial_position, legal_moves
 from reversi_ex.presentation.research import ResearchPanel
-from reversi_ex.presentation.widgets import Skin
-from reversi_ex.storage.legacy_board import parse_legacy_board
+from reversi_ex.presentation.widgets import CANVAS_SIZE, Skin, Viewport
+from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
 from reversi_ex.storage.study_records import load_study, load_study_analysis
 from reversi_ex.study import StudyDocument
 from reversi_ex.study.openings import OpeningTable
 from reversi_ex.study.standard import (
     format_standard_position, format_standard_transcript, parse_standard_position, parse_standard_transcript,
 )
+from tests.test_analysis_study import RecordedRuntime
 from tests.pygame_support import init_dummy_display
 
 
@@ -35,6 +36,16 @@ def wait_for(panel, ready, timeout=8):
 
 
 class StudyResearchTest(unittest.TestCase):
+    def open_display(self):
+        if os.environ.get("REVERSI_RX07_NATIVE_VIDEO"):
+            pygame.display.init()
+        else:
+            init_dummy_display()
+        self.addCleanup(pygame.display.quit)
+        pygame.font.init()
+        self.addCleanup(pygame.font.quit)
+        return pygame.display.set_mode((1024, 720))
+
     def test_standard_formats_and_opening_capability(self):
         imported = parse_standard_transcript("F5 d6")
         self.assertIsNone(imported.source_match_id)
@@ -150,11 +161,8 @@ class StudyResearchTest(unittest.TestCase):
                     panel.stop()
 
     def test_pygame_buttons_preview_import_annotations_and_export_files(self):
-        init_dummy_display()
-        self.addCleanup(pygame.display.quit)
-        pygame.font.init()
-        self.addCleanup(pygame.font.quit)
-        pygame.display.set_mode((500, 440))
+        window = self.open_display()
+        viewport = Viewport.fit(window.size)
         runtime = SearchRuntime()
         self.addCleanup(runtime.wait_closed, 4)
         self.addCleanup(runtime.close)
@@ -166,11 +174,13 @@ class StudyResearchTest(unittest.TestCase):
             panel = ResearchPanel(doc, runtime, save_dir=path, on_edit=edits.append,
                                   on_play=matches.append, on_open=opened.append)
             skin = Skin()
-            surface = pygame.display.get_surface()
+            surface = pygame.Surface(CANVAS_SIZE)
 
             def click(key):
                 skin.begin((-1, -1))
-                panel.draw(surface, skin, surface.get_rect().inflate(-20, -20))
+                panel.draw(surface, skin, pygame.Rect(744, 286, 462, 419))
+                window.blit(pygame.transform.smoothscale(surface, viewport.rect.size), viewport.rect)
+                pygame.display.flip()
                 selected = next(button for button in skin.buttons if button.key == f"research-{key}")
                 self.assertTrue(skin.click(selected.rect.center))
 
@@ -215,7 +225,112 @@ class StudyResearchTest(unittest.TestCase):
             self.assertEqual(doc.selected_node.annotation, "試案")
             click("clear-cache")
             self.assertEqual(load_study(path / "study.rexstudy.json").selected_node.annotation, "試案")
+            large = initial_position(Mode.SANDBOX, 64, 64)
+            (path / "board.txt").write_text(serialize_legacy_board(large), encoding="utf-8")
+            skin.language_id = "en"
+            click("import-legacy")
+            click("accept-import")
+            self.assertEqual(opened[-1].displayed_position, large)
             panel.stop()
+
+    def test_research_shortcuts_and_escape_preserve_ime_and_reject_late_work(self):
+        window = self.open_display()
+        viewport = Viewport.fit(window.size)
+        canvas = pygame.Surface(CANVAS_SIZE)
+        bounds = pygame.Rect(744, 286, 462, 419)
+        for language in ("ja", "en"):
+            with self.subTest(language=language), TemporaryDirectory() as directory:
+                doc = parse_standard_transcript("f5d6")
+                doc.set_analysis_config(AnalysisConfig.choose("ex", "easy", visible=True))
+                runtime = RecordedRuntime()
+                panel = ResearchPanel(doc, runtime, save_dir=Path(directory))
+                skin = Skin(language=language)
+
+                def send(kind, **data):
+                    return panel.handle(pygame.event.Event(kind, **data), viewport)
+
+                def key(code):
+                    self.assertTrue(send(pygame.KEYDOWN, key=code, mod=0))
+
+                def draw():
+                    skin.begin((-1, -1))
+                    panel.draw(canvas, skin, bounds)
+                    window.blit(pygame.transform.smoothscale(canvas, viewport.rect.size), viewport.rect)
+                    pygame.display.flip()
+
+                def click(name):
+                    draw()
+                    button = next(button for button in skin.buttons if button.key == f"research-{name}")
+                    self.assertTrue(skin.click(button.rect.center))
+
+                key(pygame.K_PAGEUP)
+                self.assertEqual(doc.selected_node.node_id, 1)
+                key(pygame.K_PAGEDOWN)
+                self.assertEqual(doc.selected_node.node_id, 2)
+                key(pygame.K_v)
+                self.assertFalse(doc.analysis_config.visible)
+                key(pygame.K_a)
+                self.assertTrue(doc.analysis_config.visible)
+                self.assertTrue(panel.analysis.current_pending)
+                request = runtime.submitted[-1]
+                runtime.complete(request)
+                panel.update()
+                self.assertEqual(len(panel.analysis.evaluations), 1)
+                click("timeline")
+                draw()
+                graph = next(button for button in skin.buttons if button.key == "research-graph-2")
+                unfocused = canvas.copy()
+                skin.focus = graph.key
+                draw()
+                self.assertNotEqual(pygame.image.tobytes(canvas.subsurface(graph.rect), "RGB"),
+                                    pygame.image.tobytes(unfocused.subsurface(graph.rect), "RGB"))
+
+                move = legal_moves(doc.selected_node.position)[0].coordinate
+                self.assertTrue(panel.preview_move(move))
+                panel.create_branch()
+                key(pygame.K_m)
+                self.assertEqual(doc.selected_node.node_id, 2)
+                self.assertEqual(len(doc.nodes), 4)
+                key(pygame.K_a)
+                self.assertTrue(panel.analysis.current_pending)
+                current = runtime.submitted[-1]
+                panel.analysis.start_full()
+                full = runtime.submitted[-1]
+                self.assertTrue(panel.preview_move(move))
+                with patch("pygame.key.set_text_input_rect") as ime_position:
+                    click("annotation")
+                    self.assertGreater(ime_position.call_args.args[0].x, viewport.rect.centerx)
+                    self.assertLess(ime_position.call_args.args[0].right, window.width)
+                    hidpi = Viewport.fit(window.size, window_size=(512, 360))
+                    panel.handle(pygame.event.Event(pygame.MOUSEMOTION, pos=(0, 0)), hidpi)
+                    self.assertLess(ime_position.call_args.args[0].right, hidpi.window_rect.right)
+                self.assertTrue(send(pygame.TEXTINPUT, text="メモ"))
+                self.assertTrue(send(pygame.TEXTEDITING, text="変換中", start=0, length=3))
+                key(pygame.K_ESCAPE)
+                self.assertIsNone(doc.preview_position)
+                self.assertTrue(panel.analysis.current_pending)
+                key(pygame.K_ESCAPE)
+                self.assertIn(current, runtime.cancelled)
+                self.assertIn(full, runtime.cancelled)
+                self.assertFalse(panel.analysis.full_pending)
+                for code in (pygame.K_v, pygame.K_a, pygame.K_m, pygame.K_PAGEUP,
+                             pygame.K_RETURN, pygame.K_BACKSPACE, pygame.K_TAB, pygame.K_ESCAPE):
+                    key(code)
+                with patch.object(skin, "text", wraps=skin.text) as draw_text:
+                    draw()
+                    labels = [call.args[1] for call in draw_text.call_args_list]
+                    self.assertIn("変換中", labels)
+                    self.assertIn("形勢・棋譜" if language == "ja" else "Timeline", labels)
+                self.assertEqual(doc.selected_node.annotation, "")
+                self.assertEqual(doc.selected_node.node_id, 2)
+                runtime.complete(current)
+                runtime.complete(full)
+                panel.update()
+                self.assertEqual(len(panel.analysis.evaluations), 1)
+                self.assertTrue(send(pygame.TEXTINPUT, text="変換済み"))
+                key(pygame.K_KP_ENTER)
+                self.assertEqual(doc.selected_node.annotation, "メモ変換済み")
+                self.assertEqual(format_standard_transcript(doc), "f5d6")
 
     @unittest.skipUnless(os.environ.get("REVERSI_EX_NATIVE_BRIDGE_TEST") == "1", "needs the pinned Generic build")
     def test_native_candidates_and_provenance_survive_research_save(self):

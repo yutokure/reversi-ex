@@ -6,12 +6,19 @@ from datetime import date
 
 import pygame
 
-from reversi_ex.domain import Victory
+from reversi_ex.domain import Mode, Victory
 from reversi_ex.storage.study_records import StudyLibrary, StudySummary
 from reversi_ex.study import StudyDocument
 
 from . import palette
 from .widgets import Skin
+
+
+_MODE_LABELS = {
+    Mode.NORMAL: ("通常", "Standard"), Mode.CORNER_WALLS: ("四隅に壁", "Corner walls"),
+    Mode.LEAST: ("少数勝利", "Fewest discs"), Mode.RIVER64: ("リバー", "River"),
+    Mode.SANDBOX: ("サンドボックス", "Sandbox"), Mode.DUNGEON: ("ダンジョン", "Dungeon"),
+}
 
 
 class ResearchLibraryView:
@@ -47,8 +54,7 @@ class ResearchLibraryView:
     def draw(
         self, surface: pygame.Surface, skin: Skin, area: pygame.Rect, *,
         save: Callable[[], None], open_study: Callable[[str], None] | None,
-        edit: Callable[[str, str, Callable[[str], None]], None],
-        editing_value: Callable[[str], str | None],
+        edit_button: Callable[..., None],
         finish_edit: Callable[[], bool],
     ) -> None:
         t = skin.language
@@ -61,11 +67,11 @@ class ResearchLibraryView:
         skin.button(surface, "research-library-save", t("研究を保存", "Save study"),
                     (area.x + width + 5, area.y + 33, width, 28), save, primary=True)
         if self._details:
-            self._draw_details(surface, skin, area, edit, editing_value)
+            self._draw_details(surface, skin, area, edit_button)
         else:
-            self._draw_list(surface, skin, area, open_study, edit, editing_value)
+            self._draw_list(surface, skin, area, open_study, edit_button)
 
-    def _draw_details(self, surface, skin, area, edit, editing_value) -> None:
+    def _draw_details(self, surface, skin, area, edit_button) -> None:
         t = skin.language
         doc = self._document
         info = doc.metadata
@@ -78,35 +84,34 @@ class ResearchLibraryView:
             ("memo", t("メモ", "Memo"), info.memo),
         )
         for index, (field, heading, value) in enumerate(fields):
-            display = editing_value(field)
-            display = (value.splitlines()[0] if value else "") if display is None else display
+            display = value.splitlines()[0] if value else ""
             label = f"{heading}  {display}" if display else heading
-            skin.button(
-                surface, f"research-library-{field}", label, (area.x, area.y + 66 + index * 32, area.width, 28),
-                lambda key=field, text=value: edit(key, text, lambda entered: self._change_detail(key, entered)),
+            edit_button(
+                f"research-library-{field}", label, (area.x, area.y + 66 + index * 32, area.width, 28), value,
+                lambda entered, key=field: self._change_detail(key, entered, skin), multiline=field == "memo",
             )
         position = doc.initial_position
         rule = t("多数勝利", "Most discs") if position.victory is Victory.MOST else t("少数勝利", "Least discs")
-        mode = f" · {doc.mode.value}" if doc.mode is not None else ""
+        mode = f" · {t(*_MODE_LABELS[doc.mode])}" if doc.mode is not None else ""
         size = f"{position.topology.width}×{position.topology.height}"
         skin.text(surface, f"{t('ルール', 'Rules')}  {rule} · {size}{mode}",
                   (area.x, area.y + 269), size=15, width=area.width)
-        skin.text(surface, t("Enterで入力確定、Escで取消", "Enter applies the field, Esc cancels."),
-                  (area.x, area.y + 294), size=14, width=area.width, color=palette.TEXT_MUTED)
 
-    def _change_detail(self, field: str, text: str) -> None:
+    def _change_detail(self, field: str, text: str, skin: Skin) -> None:
         if field == "name":
             self._document.name = text.strip()
             return
         value = text
         if field == "played_on":
             clean = text.strip()
+            invalid_date = skin.language("実在する日付を YYYY-MM-DD で入力してください。",
+                                         "Use a valid date in YYYY-MM-DD format.")
             try:
                 value = date.fromisoformat(clean) if clean else None
             except ValueError as exc:
-                raise ValueError("Use a valid date in YYYY-MM-DD format.") from exc
+                raise ValueError(invalid_date) from exc
             if value is not None and value.isoformat() != clean:
-                raise ValueError("Use a valid date in YYYY-MM-DD format.")
+                raise ValueError(invalid_date)
         elif field == "tags":
             value = tuple(dict.fromkeys(tag.strip() for tag in text.replace("、", ",").replace("，", ",").split(",")
                                         if tag.strip()))
@@ -114,13 +119,12 @@ class ResearchLibraryView:
             value = text.strip()
         self._document.set_metadata(replace(self._document.metadata, **{field: value}))
 
-    def _draw_list(self, surface, skin, area, open_study, edit, editing_value) -> None:
+    def _draw_list(self, surface, skin, area, open_study, edit_button) -> None:
         t = skin.language
-        query_label = editing_value("query")
-        query_label = (self._query or t("名前・日付・対戦者・ルール・タグ・メモを検索",
-                                       "Search name, date, players, rules, tags or memo")) if query_label is None else query_label
-        skin.button(surface, "research-library-search", query_label, (area.x, area.y + 66, area.width - 71, 28),
-                    lambda: edit("query", self._query, self._change_query))
+        query_label = self._query or t("名前・日付・対戦者・ルール・タグ・メモを検索",
+                                       "Search name, date, players, rules, tags or memo")
+        edit_button("research-library-search", query_label, (area.x, area.y + 66, area.width - 71, 28),
+                    self._query, self._change_query)
         skin.button(surface, "research-library-clear", t("解除", "Clear"),
                     (area.right - 66, area.y + 66, 66, 28), lambda: self._change_query(""), enabled=bool(self._query))
         skin.button(

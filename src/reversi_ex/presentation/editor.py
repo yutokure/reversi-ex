@@ -15,8 +15,8 @@ from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy
 from . import palette
 from .board_view import square_name
 from .editor_board import EditorBoard, board_thumbnail
-from .editor_fields import EditorField
-from .widgets import CANVAS_SIZE, Skin, Viewport, panel
+from .editor_fields import EditorField, position_text_input
+from .widgets import Button, Skin, Viewport, panel
 
 _RIGHT = (948, 134, 292, 594)
 _BOARD = (284, 152, 644, 560)
@@ -43,7 +43,7 @@ def copy_board_text(position: Position) -> str:
 class _Dialog:
     kind: Literal["resize", "save", "delete"]
     fields: tuple[EditorField, ...] = ()
-    focused: int = 0
+    focused: int | None = None
     record: BoardRecord | None = None
     confirm_size: tuple[int, int] | None = None
 
@@ -66,12 +66,13 @@ class EditorScreen:
     """
 
     def __init__(self, draft: BoardDraft, library: BoardLibrary, *,
-                 on_trial: Callable[[TrialStart], None], on_exit: Callable[[], None]) -> None:
+                 on_trial: Callable[[TrialStart], None], on_exit: Callable[[], None],
+                 skin: Skin | None = None) -> None:
         self.draft = draft
         self.library = library
         self.on_trial = on_trial
         self.on_exit = on_exit
-        self.skin = Skin()
+        self.skin = Skin() if skin is None else skin
         self.board = EditorBoard(draft, pygame.Rect(_BOARD))
         self._paint = Cell.BLACK
         self._mode = PaintMode.BRUSH
@@ -100,12 +101,12 @@ class EditorScreen:
             self.notice = self.skin.language(f"読めない保存盤面が {len(listing.unreadable)} 件あります。",
                                              f"{len(listing.unreadable)} saved boards could not be read.")
 
-    def _report(self, action: Callable[[], object]) -> None:
+    def _report(self, action: Callable[[], object], failure: str | None = None) -> None:
         self.notice = ""
         try:
             action()
         except (OSError, ValueError, pygame.error) as exc:
-            self.notice = str(exc)
+            self.notice = f"{failure} {exc}" if failure is not None else str(exc)
 
     def _play(self) -> None:
         try:
@@ -147,24 +148,29 @@ class EditorScreen:
         self._pressed_control = None
         self.skin.buttons.clear()
         self.skin.focus = None
-        if dialog is not None and dialog.fields:
-            self._set_field(0)
-            pygame.key.start_text_input()
-        else:
+        if dialog is None:
             pygame.key.stop_text_input()
+        else:
+            self._set_field(0 if dialog.fields else None)
+            if not dialog.fields:
+                self.skin.focus = "dialog-cancel"
         self._space = False
 
-    def _set_field(self, index: int) -> None:
+    def _set_field(self, index: int | None) -> None:
         dialog = self._dialog
-        dialog.fields[dialog.focused].composition = ""
+        if dialog.focused is not None:
+            dialog.fields[dialog.focused].composition = ""
         dialog.focused = index
-        rect = dialog.field_rect(index)
-        if self._viewport is not None:
-            view = self._viewport.rect
-            rect = pygame.Rect(view.x + rect.x * view.width // CANVAS_SIZE[0],
-                               view.y + rect.y * view.height // CANVAS_SIZE[1],
-                               rect.width * view.width // CANVAS_SIZE[0], rect.height * view.height // CANVAS_SIZE[1])
-        pygame.key.set_text_input_rect(rect)
+        if index is None:
+            pygame.key.stop_text_input()
+        else:
+            self.skin.focus = f"dialog-field-{index}"
+            pygame.key.start_text_input()
+            position_text_input(dialog.field_rect(index), self._viewport)
+
+    def _cancel_dialog(self) -> None:
+        self.notice = ""
+        self._set_dialog(None)
 
     def _resize_dialog(self) -> None:
         topology = self.draft.position.topology
@@ -187,7 +193,10 @@ class EditorScreen:
             size = dialog.size()
             if size is None:
                 raise ValueError(t("幅と高さを入力してください。", "Enter a width and height."))
-            MODE_DEFINITIONS[Mode.SANDBOX].validate_dimensions(*size)
+            try:
+                MODE_DEFINITIONS[Mode.SANDBOX].validate_dimensions(*size)
+            except ValueError:
+                raise ValueError(t("幅と高さは4〜64で指定してください。", "Enter a width and height from 4 to 64.")) from None
             topology = self.draft.position.topology
             if size != dialog.confirm_size and (size[0] < topology.width or size[1] < topology.height):
                 dialog.confirm_size = size
@@ -198,6 +207,8 @@ class EditorScreen:
                 self._focus = None
         elif dialog.kind == "save":
             name = dialog.fields[0].text.strip()
+            if not name:
+                raise ValueError(t("盤面名を入力してください。", "Enter a board name."))
             record_id = self._loaded.record_id if self._loaded is not None and name == self._loaded.name else None
             self._loaded = self.library.save(name, self.draft.state, record_id=record_id)
             self.draft.mark_saved()
@@ -215,6 +226,7 @@ class EditorScreen:
                                if record.record_id == self._selected), self._page)
 
     def _press_board(self, square: Coordinate, *, keyboard: bool = False) -> None:
+        self.skin.focus = None
         self._focus = square
         if self.board.edit_at(square):
             self.draft.begin_stroke(square, self._paint, self._mode, mirror_x=self._mirror_x, mirror_y=self._mirror_y)
@@ -247,27 +259,27 @@ class EditorScreen:
         return True
 
     def _key(self, event: pygame.event.Event) -> bool:
-        if event.mod & pygame.KMOD_CTRL:
-            if event.key in (pygame.K_z, pygame.K_y):
+        if self.draft.painting or self._pan_from is not None:
+            if event.key == pygame.K_ESCAPE:
                 self.draft.cancel_stroke()
-                if event.key == pygame.K_y or event.mod & pygame.KMOD_SHIFT:
+                self._stroke_point = self._pan_from = None
+            return True
+        mods = getattr(event, "mod", 0)
+        if mods & pygame.KMOD_CTRL:
+            if event.key in (pygame.K_z, pygame.K_y):
+                if event.key == pygame.K_y or mods & pygame.KMOD_SHIFT:
                     self.draft.redo()
                 else:
                     self.draft.undo()
                 return True
         if event.key == pygame.K_ESCAPE:
-            if self.draft.painting:
-                self.draft.cancel_stroke()
-            else:
-                self.on_exit()
+            self.on_exit()
             return True
         if event.key == pygame.K_SPACE:
             self._space = True
             return True
         if event.key == pygame.K_TAB:
-            self.skin.cycle_focus(bool(event.mod & pygame.KMOD_SHIFT))
-            return True
-        if self.draft.painting:
+            self.skin.cycle_focus(bool(mods & pygame.KMOD_SHIFT))
             return True
         if event.key in _ARROWS:
             self.skin.focus = None
@@ -285,32 +297,40 @@ class EditorScreen:
 
     def _dialog_event(self, event: pygame.event.Event, point: tuple[int, int]) -> bool:
         dialog = self._dialog
+        field = dialog.fields[dialog.focused] if dialog.focused is not None else None
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-            for index in range(len(dialog.fields)):
-                if dialog.field_rect(index).collidepoint(point):
-                    self._set_field(index)
-                    return True
             self._press_control(point)
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
-            self._release_control(point)
-        elif event.type == pygame.TEXTEDITING and dialog.fields:
-            dialog.fields[dialog.focused].composition = event.text
-        elif event.type == pygame.TEXTINPUT and dialog.fields:
-            field = dialog.fields[dialog.focused]
+            if field is not None and field.composition and self._pressed_control != "dialog-cancel":
+                self._pressed_control = None
+            else:
+                focus = self.skin.focus
+                self._release_control(point)
+                if self._dialog is dialog and self.skin.focus is None:
+                    self.skin.focus = focus
+        elif event.type == pygame.TEXTEDITING and field is not None:
+            field.composition = event.text
+        elif event.type == pygame.TEXTINPUT and field is not None:
             field.composition = ""
             field.insert(event.text)
             dialog.confirm_size = None
         elif event.type == pygame.KEYDOWN:
-            field = dialog.fields[dialog.focused] if dialog.fields else None
-            if field is not None and field.composition and event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_ESCAPE):
+            if field is not None and field.composition:
                 return True
             if event.key == pygame.K_ESCAPE:
-                self._set_dialog(None)
+                self._cancel_dialog()
             elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                self._report(self._confirm_dialog)
-            elif event.key == pygame.K_TAB and dialog.fields:
-                step = -1 if event.mod & pygame.KMOD_SHIFT else 1
-                self._set_field((dialog.focused + step) % len(dialog.fields))
+                if self.skin.focus == "dialog-cancel":
+                    self._cancel_dialog()
+                else:
+                    self._report(self._confirm_dialog)
+            elif event.key == pygame.K_TAB:
+                keys = [f"dialog-field-{index}" for index in range(len(dialog.fields))]
+                keys.extend(("dialog-confirm", "dialog-cancel"))
+                step = -1 if getattr(event, "mod", 0) & pygame.KMOD_SHIFT else 1
+                target = (keys.index(self.skin.focus) + step) % len(keys)
+                self.skin.focus = keys[target]
+                self._set_field(target if target < len(dialog.fields) else None)
             elif field is not None:
                 before = field.text
                 try:
@@ -325,6 +345,8 @@ class EditorScreen:
         """Consume editor input. Mouse positions are logical if no viewport is supplied."""
         if self.draft.in_trial:
             return False
+        if viewport != self._viewport and self._dialog is not None and self._dialog.focused is not None:
+            position_text_input(self._dialog.field_rect(self._dialog.focused), viewport)
         self._viewport = viewport
         point = self._pointer
         if hasattr(event, "pos"):
@@ -336,7 +358,7 @@ class EditorScreen:
             self._pressed_control = None
             self._pan_from = None
             self._space = False
-            if self._dialog is not None and self._dialog.fields:
+            if self._dialog is not None and self._dialog.focused is not None:
                 self._dialog.fields[self._dialog.focused].composition = ""
             return True
         if self._dialog is not None:
@@ -404,8 +426,9 @@ class EditorScreen:
                     lambda: setattr(self, "_mirror_y", not self._mirror_y), selected=self._mirror_y)
         skin.button(surface, "stamp", t("初期配置スタンプ", "Opening stamp"), (56, 582, 192, 34), self.draft.stamp_opening)
         skin.button(surface, "fit", t("盤面全体", "Fit board"), (56, 622, 192, 34), self.board.fit)
-        skin.paragraph(surface, t("ホイールで拡大。中央ボタンをドラッグして移動。", "Wheel to zoom. Middle-drag to pan."),
-                       pygame.Rect(56, 668, 192, 44), size=14)
+        skin.paragraph(surface, t("ホイールで拡大 · 中ドラッグで移動 · 矢印とEnterで描画",
+                                  "Wheel to zoom · Middle-drag to pan · Arrows and Enter to paint"),
+                       pygame.Rect(56, 665, 192, 55), size=14)
 
     def _draw_records(self, surface: pygame.Surface) -> None:
         skin = self.skin
@@ -427,7 +450,8 @@ class EditorScreen:
                     lambda: setattr(self, "_page", self._page + 1), enabled=start + _PAGE_SIZE < len(self._records))
         skin.button(surface, "save", t("名前付き保存", "Save named board"), (964, 635, 260, 35), self._save_dialog)
         skin.button(surface, "load", t("開く", "Open"), (964, 679, 126, 34),
-                    lambda: self._report(lambda: self._load(selected)), enabled=selected is not None)
+                    lambda: self._report(lambda: self._load(selected), t("盤面を開けません。", "Could not open the board.")),
+                    enabled=selected is not None)
         skin.button(surface, "delete", t("削除", "Delete"), (1098, 679, 126, 34),
                     lambda: self._set_dialog(_Dialog("delete", record=selected)), enabled=selected is not None)
 
@@ -448,9 +472,9 @@ class EditorScreen:
         skin.button(surface, "victory", t("多い方が勝ち", "Most discs wins") if most else t("少ない方が勝ち", "Fewest discs wins"),
                     (964, 285, 260, 35), lambda: self.draft.set_victory(Victory.LEAST if most else Victory.MOST))
         skin.button(surface, "paste", t("旧盤面を貼付", "Paste EX board"), (964, 350, 126, 35),
-                    lambda: self._report(self._import_board))
+                    lambda: self._report(self._import_board, t("旧盤面を読み込めません。", "Could not import the EX board.")))
         skin.button(surface, "copy", t("盤面をコピー", "Copy EX board"), (1098, 350, 126, 35),
-                    lambda: self._report(self._copy_board))
+                    lambda: self._report(self._copy_board, t("盤面をコピーできません。", "Could not copy the board.")))
         self._draw_records(surface)
 
     def _draw_dialog(self, surface: pygame.Surface) -> None:
@@ -462,7 +486,9 @@ class EditorScreen:
         skin.buttons.clear()
         skin.text(surface, titles[dialog.kind], (964, 158), size=22, bold=True)
         for index, field in enumerate(dialog.fields):
-            field.draw(surface, skin, dialog.field_rect(index), focused=dialog.focused == index)
+            bounds = dialog.field_rect(index)
+            field.draw(surface, skin, bounds, focused=dialog.focused == index)
+            skin.buttons.append(Button(f"dialog-field-{index}", bounds, lambda index=index: self._set_field(index)))
         if dialog.record is not None:
             skin.text(surface, dialog.record.name, (964, 217), width=260)
             thumb = board_thumbnail(dialog.record.state.position, (168, 112))
@@ -472,7 +498,7 @@ class EditorScreen:
             actions["resize"] = t("切り取って適用", "Crop and apply")
         skin.button(surface, "dialog-confirm", actions[dialog.kind], (964, 388, 260, 38),
                     lambda: self._report(self._confirm_dialog), primary=True)
-        skin.button(surface, "dialog-cancel", t("取消", "Cancel"), (964, 437, 260, 37), lambda: self._set_dialog(None))
+        skin.button(surface, "dialog-cancel", t("取消", "Cancel"), (964, 437, 260, 37), self._cancel_dialog)
 
     def draw(self, surface: pygame.Surface, pointer: tuple[int, int] = (-1, -1)) -> None:
         """Draw the editor and register controls for the next input frame."""
@@ -493,7 +519,8 @@ class EditorScreen:
         preview = self._dialog.size() if self._dialog is not None else None
         if preview is not None and min(preview) < 4:
             preview = None
-        self.board.draw(surface, pointer, self._paint, self._focus, preview)
+        focus = self._focus if self.skin.focus is None and self._dialog is None else None
+        self.board.draw(surface, pointer, self._paint, focus, preview)
         square = self.board.square_at(pointer) or self._focus
         if square is not None and self.draft.position.topology.contains(square):
             skin.text(surface, square_name(square), (922, 100), size=16, align="topright", color=palette.TEXT_MUTED)

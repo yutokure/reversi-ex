@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
 from reversi_ex.ai.runtime import SearchRuntime
 from reversi_ex.analysis import StudyAnalysis
 from reversi_ex.analysis.export import export_analysis_csv
-from reversi_ex.analysis.series import evaluation_series, improvements, legal_candidates, score_for, score_unit
+from reversi_ex.analysis.series import evaluation_series, improvements, legal_candidates, score_for
 from reversi_ex.domain import Cell, Coordinate, count_discs, resolve_turn
 from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.storage.study_records import StudyLibrary, load_study, load_study_analysis, save_study_analysis
@@ -24,25 +25,93 @@ from reversi_ex.study.standard import (
 
 from . import palette
 from .board_view import BoardGeometry, draw_board, square_name
+from .editor_fields import EditorField, position_text_input
 from .research_graph import draw_graph
 from .research_library import ResearchLibraryView
-from .table_view import DIFFICULTY_LABELS
-from .widgets import Skin
+from .table_view import DIFFICULTY_LABELS, ENGINE_LABELS, color_label, evaluation_label
+from .widgets import Skin, Viewport
 
 
 _STUDY_FILE = "study.rexstudy.json"
 _IMPORT_FILES = {
     "transcript": "transcript.txt", "position": "position.txt", "legacy": "board.txt", "egaroucid": "egaroucid.json",
 }
+_IMPORT_LABELS = {
+    "transcript": ("標準棋譜", "Transcript"), "position": ("標準局面", "Position"),
+    "legacy": ("旧EX盤面", "EX board"), "egaroucid": ("Egaroucid", "Egaroucid"),
+}
+_TERMS = {
+    "complete": ("計算済み", "Computed"), "incomplete": ("未完了", "Incomplete"),
+    "uncomputed": ("未計算", "Uncomputed"), "estimated": ("推定", "Estimate"),
+    "exact": ("確定", "Exact"), "unreported": ("境界の報告なし", "Bound unreported"),
+    "upper": ("上限", "Upper bound"), "lower": ("下限", "Lower bound"),
+    "actual_discs": ("実石数方式", "Actual-disc scoring"),
+    "egaroucid_discs": ("Egaroucid方式", "Egaroucid scoring"),
+    "ex_pt_v1_most": ("EX v1 多数勝利", "EX v1 most-discs"),
+    "ex_pt_v1_least": ("EX v1 少数勝利", "EX v1 fewest-discs"),
+    "ex_pt_v2_most": ("EX v2 多数勝利", "EX v2 most-discs"),
+    "ex_pt_v2_least": ("EX v2 少数勝利", "EX v2 fewest-discs"),
+    "rules": ("ルール", "Rules"), "book": ("定石帳", "Book"), "search": ("探索", "Search"),
+    "fallback": ("暫定手", "Fallback"), "none": ("評価なし", "No evaluation"),
+    "discs": ("石", "discs"),
+    "timeout": ("時間切れ", "Time limit reached"), "cancelled": ("停止済み", "Stopped"),
+    "preempted": ("別の探索を優先", "Paused for another search"),
+    "unsupported": ("解析条件が非対応", "Unsupported analysis settings"),
+    "unsupported_board_size": ("Egaroucidには8×8盤面が必要です", "Egaroucid requires an 8×8 board"),
+    "unsupported_walls": ("Egaroucidは壁に非対応です", "Egaroucid requires a board without walls"),
+    "unsupported_victory": ("Egaroucidには多数勝利が必要です", "Egaroucid requires most-discs victory"),
+    "outside_eval_domain": ("Egaroucidの評価対象外の局面です", "Position is outside Egaroucid's evaluation domain"),
+    "minimum_discs": ("非終局のEgaroucid解析には石が4枚以上必要です", "Egaroucid needs at least four discs in a nonterminal position"),
+    "unsupported_scoring": ("採点法が非対応", "Scoring policy unsupported"),
+    "unsupported_level": ("難易度が非対応", "Level unsupported"),
+    "unsupported_search_mode": ("探索方式が非対応", "Search mode unsupported"),
+    "unsupported_book_policy": ("定石設定が非対応", "Book policy unsupported"),
+    "invalid_budget": ("探索時間の指定が無効", "Invalid search budget"),
+    "engine_version_mismatch": ("保存時のエンジン版を利用できません", "Saved engine version is unavailable"),
+    "bridge_missing": ("ネイティブ実行ファイルがありません", "Native executable missing"),
+    "cpu_unsupported": ("このCPUはネイティブ版に非対応です", "CPU unsupported by native engine"),
+    "eval_initialization_failed": ("評価資産を読み込めません", "Evaluation assets unavailable"),
+    "book_initialization_failed": ("定石帳を読み込めません", "Opening book unavailable"),
+    "hash_initialization_failed": ("探索テーブルを初期化できません", "Could not initialize search table"),
+    "launch_failed": ("エンジンを起動できません", "Could not start the engine"),
+    "startup_timeout": ("エンジンの起動が時間切れ", "Engine startup timed out"),
+    "bridge_exited": ("ネイティブエンジンが終了しました", "Native engine exited"),
+    "protocol_error": ("エンジンとの通信エラー", "Engine communication error"),
+    "failed": ("解析に失敗しました", "Analysis failed"), "search_failed": ("探索に失敗しました", "Search failed"),
+}
+_CAPABILITY_LABELS = {
+    "Egaroucid requires an 8×8 board.": "unsupported_board_size",
+    "Egaroucid requires a board without walls.": "unsupported_walls",
+    "Egaroucid requires the most-discs victory rule.": "unsupported_victory",
+    "Egaroucid requires at least four discs for a nonterminal search.": "minimum_discs",
+    "Egaroucid does not support the requested scoring policy.": "unsupported_scoring",
+}
+_DIFFICULTIES_JA = dict(zip(DifficultyId, ("入門", "易しい", "ふつう", "難しい", "とても難しい", "MASTER")))
+
+
+def _term(skin: Skin, value: str | None) -> str:
+    if value is None:
+        return "–"
+    return skin.language(*_TERMS[value]) if value in _TERMS else value
+
+
+def _reply_label(skin: Skin, status: str, error: str | None) -> str:
+    if error in _CAPABILITY_LABELS:
+        return _term(skin, _CAPABILITY_LABELS[error])
+    label = _term(skin, status)
+    return f"{label} · {error}" if error else label
+
+
+def _difficulty(skin: Skin, difficulty: DifficultyId) -> str:
+    return skin.language(_DIFFICULTIES_JA[difficulty], DIFFICULTY_LABELS[difficulty])
 
 
 @dataclass(slots=True)
 class _TextEntry:
-    field: str
-    text: str
+    key: str
+    field: EditorField
+    bounds: pygame.Rect
     apply: Callable[[str], None]
-    composition: str = ""
-    select_all: bool = False
 
 
 class ResearchPanel:
@@ -75,9 +144,12 @@ class ResearchPanel:
         self._improvement_page = 0
         self._chart_revision = None
         self._series = ()
+        self._series_profiles = {}
         self._improvements = ()
         self._pending_import: StudyDocument | None = None
         self._entry: _TextEntry | None = None
+        self._viewport: Viewport | None = None
+        self._skin: Skin | None = None
         self._library = StudyLibrary(self._save_dir)
         self._library_view = ResearchLibraryView(self._library, document)
         self.notice = ""
@@ -127,7 +199,7 @@ class ResearchPanel:
         try:
             self.document.preview_move(coordinate)
         except ValueError as exc:
-            self.notice = str(exc)
+            self._report_error(exc, ("この手をプレビューできません。", "Could not preview this move."))
             self._active_candidate = None
             return False
         self._active_candidate = coordinate
@@ -181,17 +253,35 @@ class ResearchPanel:
         self.update()
 
     def _toggle_current(self) -> None:
-        self._auto_for = self._selection
         if self.analysis.current_pending:
             self.analysis.stop_current()
         else:
+            self._show_evaluation()
             self.analysis.start_current()
+        self._auto_for = self._selection
 
     def _toggle_full(self) -> None:
         if self.analysis.full_pending:
             self.analysis.stop_full()
         else:
+            self._show_evaluation()
             self.analysis.start_full()
+
+    def _show_evaluation(self) -> None:
+        if not self.document.analysis_config.visible:
+            self.document.set_analysis_config(replace(self.document.analysis_config, visible=True))
+            self._auto_for = self._selection
+
+    def _toggle_evaluation(self) -> None:
+        config = self.document.analysis_config
+        self.document.set_analysis_config(replace(config, visible=not config.visible))
+        self.update()
+
+    def _step_history(self, direction: int) -> None:
+        node = self.document.selected_node.node_id
+        target = node + direction
+        if 0 <= target < len(self.document.nodes):
+            self.select_node(target)
 
     def _toggle_candidates(self) -> None:
         self._full_candidates = not self._full_candidates
@@ -206,11 +296,18 @@ class ResearchPanel:
         try:
             self.notice = ""
             action()
-        except (OSError, ValueError) as exc:
-            self.notice = str(exc)
+        except (OSError, ValueError, pygame.error) as exc:
+            self._report_error(exc, ("操作を完了できません。", "Could not complete the action."))
+
+    def _report_error(self, error: Exception, labels: tuple[str, str]) -> None:
+        label = self._skin.language(*labels) if self._skin is not None else labels[1]
+        self.notice = f"{label} {error}".rstrip()
 
     def save(self) -> None:
         if self._entry is not None and not self._end_text(save=True):
+            if self._entry.field.composition:
+                t = self._skin.language
+                raise ValueError(t("変換中の文字を確定してください。", "Finish text composition before saving."))
             raise ValueError(self.notice)
         path = self._library.save(self.document)
         save_study_analysis(self._cache_path, self.document, self.analysis.evaluations)
@@ -275,61 +372,53 @@ class ResearchPanel:
         self.analysis.clear()
         self._auto_for = self._selection
 
-    def _start_annotation(self) -> None:
-        node = self.document.selected_node
-        self._start_text("annotation", node.annotation, lambda text: self.document.set_annotation(text, node_id=node.node_id))
-
-    def _start_text(self, field: str, text: str, apply: Callable[[str], None]) -> None:
+    def _start_text(self, key: str, text: str, bounds: pygame.Rect, apply: Callable[[str], None], *, multiline: bool) -> None:
         if self._entry is not None:
-            if self._entry.field == field or not self._end_text(save=True):
+            if self._entry.key == key:
+                self._skin.focus = key
                 return
-        self._entry = _TextEntry(field, text, apply)
+            if not self._end_text(save=True):
+                return
+        field = EditorField("", None, text, selected=False, multiline=multiline)
+        self._entry = _TextEntry(key, field, bounds, apply)
+        self._skin.focus = key
         pygame.key.start_text_input()
+        position_text_input(bounds, self._viewport)
 
     def _end_text(self, *, save: bool) -> bool:
         if self._entry is None:
             return True
         if save:
+            if self._entry.field.composition:
+                return False
             try:
-                self._entry.apply(self._entry.text)
+                self._entry.apply(self._entry.field.text)
             except (OSError, ValueError) as exc:
                 self.notice = str(exc)
                 return False
-            self.notice = ""
+        self.notice = ""
+        self._skin.focus = self._entry.key
         self._entry = None
         pygame.key.stop_text_input()
         return True
 
-    def _editing_value(self, field: str) -> str | None:
-        entry = self._entry
-        if entry is None or entry.field != field:
-            return None
-        return entry.text.replace("\n", " ") + entry.composition + (" ▏" if not entry.select_all else " ▌")
+    def _text_button(self, surface, skin, key, label, bounds, text, apply, *, multiline=False) -> None:
+        bounds = pygame.Rect(bounds)
+        field_bounds = bounds.copy()
+        field_bounds.width -= 86
+        active = self._entry is not None and self._entry.key == key
+        skin.button(surface, key, "" if active else label, tuple(field_bounds if active else bounds),
+                    lambda: self._start_text(key, text, field_bounds, apply, multiline=multiline))
+        if active:
+            if self._entry.bounds != field_bounds:
+                self._entry.bounds = field_bounds
+                position_text_input(field_bounds, self._viewport)
+            self._entry.field.draw(surface, skin, field_bounds, focused=skin.focus == key)
+            skin.button(surface, "research-cancel-text", skin.language("取消", "Cancel"),
+                        (bounds.right - 81, bounds.y, 81, bounds.height),
+                        lambda: self._end_text(save=False))
 
-    def handle(self, event: pygame.event.Event) -> bool:
-        """Consume text-editing input and research-level Escape actions."""
-        if (entry := self._entry) is not None:
-            if event.type == pygame.TEXTEDITING:
-                entry.composition = event.text
-            elif event.type == pygame.TEXTINPUT:
-                entry.text = event.text if entry.select_all else entry.text + event.text
-                entry.select_all = False
-                entry.composition = ""
-            elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_ESCAPE:
-                    self._end_text(save=False)
-                elif event.key == pygame.K_RETURN and not entry.composition:
-                    self._end_text(save=True)
-                elif event.key == pygame.K_BACKSPACE and not entry.composition:
-                    entry.text = "" if entry.select_all else entry.text[:-1]
-                    entry.select_all = False
-                elif event.key == pygame.K_a and getattr(event, "mod", 0) & pygame.KMOD_CTRL:
-                    entry.select_all = True
-            else:
-                return False
-            return True
-        if event.type != pygame.KEYDOWN or event.key != pygame.K_ESCAPE:
-            return False
+    def _escape(self) -> bool:
         if self._pending_import is not None:
             self._pending_import = None
         elif self._pv_due is not None:
@@ -337,13 +426,71 @@ class ResearchPanel:
         elif self.document.preview_position is not None:
             self.clear_preview()
         elif self.analysis.current_pending or self.analysis.full_pending:
-            self.stop()
+            self._auto_for = self._selection
+            self.analysis.stop()
+        else:
+            return False
+        return True
+
+    def handle(self, event: pygame.event.Event, viewport: Viewport | None = None) -> bool:
+        """Consume research shortcuts and keep input local to an active field."""
+        entry = self._entry
+        if viewport is not None and viewport != self._viewport:
+            self._viewport = viewport
+            if entry is not None:
+                position_text_input(entry.bounds, viewport)
+        if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+            return self._escape() or entry is not None
+        if entry is not None:
+            field = entry.field
+            skin = self._skin
+            if event.type == pygame.TEXTEDITING:
+                if event.text:
+                    skin.focus = entry.key
+                field.composition = event.text
+            elif event.type == pygame.TEXTINPUT:
+                skin.focus = entry.key
+                field.composition = ""
+                field.insert(event.text)
+            elif event.type == pygame.WINDOWFOCUSLOST:
+                field.composition = ""
+            elif event.type == pygame.KEYDOWN:
+                if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    self._end_text(save=skin.focus != "research-cancel-text")
+                elif event.key == pygame.K_TAB:
+                    if not field.composition:
+                        skin.focus = entry.key if skin.focus == "research-cancel-text" else "research-cancel-text"
+                elif skin.focus != "research-cancel-text":
+                    self._run(lambda: field.key(event))
+            elif event.type == pygame.KEYUP:
+                pass
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                point = viewport.logical(event.pos) if viewport is not None else event.pos
+                over_field = any(button.rect.collidepoint(point) for button in skin.buttons
+                                 if button.key in (entry.key, "research-cancel-text"))
+                return not over_field and not self._end_text(save=True)
+            else:
+                return False
+            return True
+        if event.type != pygame.KEYDOWN or getattr(event, "mod", 0) & (
+            pygame.KMOD_CTRL | pygame.KMOD_ALT | pygame.KMOD_GUI | pygame.KMOD_SHIFT
+        ):
+            return False
+        if event.key == pygame.K_v:
+            self._toggle_evaluation()
+        elif event.key == pygame.K_a:
+            self._toggle_current()
+        elif event.key == pygame.K_m:
+            self._return_to_mainline()
+        elif event.key in (pygame.K_PAGEUP, pygame.K_PAGEDOWN):
+            self._step_history(-1 if event.key == pygame.K_PAGEUP else 1)
         else:
             return False
         return True
 
     def draw(self, surface: pygame.Surface, skin: Skin, bounds: pygame.Rect) -> None:
         bounds = pygame.Rect(bounds)
+        self._skin = skin
         t = skin.language
         self._buttons(surface, skin, bounds, 0, (
             ("analysis", t("解析", "Analysis"), lambda: self._set_tab("analysis")),
@@ -362,26 +509,31 @@ class ResearchPanel:
                 surface, skin, bounds, save=lambda: self._run(self.save),
                 open_study=(lambda identity: self._run(lambda: self._open_library_study(identity)))
                 if self._on_open is not None else None,
-                edit=self._start_text, editing_value=self._editing_value,
+                edit_button=partial(self._text_button, surface, skin),
                 finish_edit=lambda: self._end_text(save=True),
             )
-        if self.notice:
-            skin.text(surface, self.notice, (bounds.x, bounds.bottom - 20), size=14, width=bounds.width)
+        if self._entry is not None:
+            help_text = t("Enterで確定 · Tabで取消ボタンへ", "Enter to apply · Tab to Cancel")
+        else:
+            help_text = t("V 評価 · A 解析 · PgUp/PgDn 前後 · M 本譜 · Esc 停止",
+                          "V Eval · A Analyze · PgUp/PgDn Browse · M Main line · Esc Stop")
+        skin.text(surface, self.notice or help_text, (bounds.x, bounds.bottom - 20),
+                  size=14, width=bounds.width, color=palette.LIGHT_STONE if self.notice else palette.TEXT_MUTED)
 
     def _set_tab(self, tab: str) -> None:
-        if self._entry is not None:
-            self._end_text(save=False)
+        if not self._end_text(save=True):
+            return
         self._tab = tab
         self.notice = ""
         if tab == "library":
             self._run(self._library_view.refresh)
 
-    def _buttons(self, surface, skin, area, offset, choices, *, selected=None):
+    def _buttons(self, surface, skin, area, offset, choices, *, selected=None, primary=None):
         width = (area.width - 5 * (len(choices) - 1)) // len(choices)
         for index, (key, label, action, *enabled) in enumerate(choices):
             skin.button(
                 surface, f"research-{key}", label, (area.x + index * (width + 5), area.y + offset, width, 28),
-                action, enabled=not enabled or enabled[0], selected=key == selected,
+                action, enabled=not enabled or enabled[0], selected=key == selected, primary=key == primary,
             )
 
     def _draw_analysis(self, surface, skin, area):
@@ -389,34 +541,44 @@ class ResearchPanel:
         profile = self.document.analysis_profile
         reply = self.analysis.current_reply
         cached = self.analysis.selected_evaluation()
-        result = reply.result if reply is not None else cached.result if cached is not None else None
+        visible = self.document.analysis_config.visible
+        result = None
+        if visible:
+            result = reply.result if reply is not None else cached.result if cached is not None else None
         finished, total = self.analysis.progress
+        engine = ENGINE_LABELS[profile.engine_id]
+        if profile.engine_id is EngineId.EGAROUCID and reply is not None and reply.status.startswith("unsupported"):
+            engine += " → EX"
         self._buttons(surface, skin, area, 33, (
-            ("engine", profile.engine_id.value.upper(), self._change_engine),
-            ("difficulty", DIFFICULTY_LABELS[profile.difficulty_id], self._change_difficulty),
+            ("engine", engine, self._change_engine),
+            ("difficulty", _difficulty(skin, profile.difficulty_id), self._change_difficulty),
             ("current", t("停止", "Stop") if self.analysis.current_pending else t("局面解析", "Analyze position"),
              self._toggle_current),
-        ))
+        ), primary="current")
         self._buttons(surface, skin, area, 65, (
-            ("full", t("全局停止", "Stop full analysis") if self.analysis.full_pending
-             else t("全局解析", "Analyze main line"), self._toggle_full),
-            ("candidates", t("上位3", "Top 3") if self._full_candidates else t("全候補", "All candidates"),
-             self._toggle_candidates),
-            ("book", t("探索で再評価", "Search without book") if profile.book_enabled else t("bookを参照", "Use book"),
+            ("full", t("全局停止", "Stop full") if self.analysis.full_pending
+             else t("全局解析", "Analyze full"), self._toggle_full),
+            ("visibility", t("評価を隠す", "Hide eval") if visible else t("評価を表示", "Show eval"),
+             self._toggle_evaluation),
+            ("candidates", t("上位3", "Top 3") if self._full_candidates else t("全候補", "All moves"),
+             self._toggle_candidates, visible),
+            ("book", t("定石帳なしで探索", "Skip book") if profile.book_enabled else t("定石帳を参照", "Use book"),
              self._toggle_book, resolve_profile(profile.engine_id, profile.difficulty_id).book_enabled),
         ))
-        if self.analysis.current_pending:
+        if not visible:
+            status = t("評価は非表示です", "Evaluation hidden")
+        elif self.analysis.current_pending:
             status = t("現局面を解析中", "Analyzing position")
         elif reply is not None:
-            status = reply.error or reply.status
+            status = _reply_label(skin, reply.status, reply.error)
         else:
-            status = t("未計算", "Uncomputed") if result is None else result.status
+            status = _term(skin, "uncomputed" if result is None else result.status)
         if total:
             issues = self.analysis.issues
             status += f"  |  {finished}/{total}"
             if issues:
                 issue = issues[-1]
-                status += f"  |  {len(issues)}: {issue.error or issue.status}"
+                status += f"  |  {len(issues)} · {_reply_label(skin, issue.status, issue.error)}"
         skin.text(surface, status, (area.x, area.y + 99), size=15, width=area.width)
 
         node = self.document.selected_node
@@ -428,38 +590,51 @@ class ResearchPanel:
         if result is not None and result.score is not None:
             counts = count_discs(node.position)
             score = score_for(result.score, result.perspective, self._view)
-            label = f"{self._view.name} {score:+d} {score_unit(result)} · {result.value_kind}"
+            color = color_label(skin, self._view)
+            label = f"{t(f'{color}視点', f'{color} view')} · {evaluation_label(skin, result, score)}"
             if result.source == "rules":
                 terminal = resolve_turn(node.position).result
-                outcome = terminal.winner.name if terminal and terminal.winner is not None else t("引分", "Draw")
-                label = t(f"{outcome}  黒 {counts.black} / 白 {counts.white} · {label}",
-                          f"{outcome}  B {counts.black} / W {counts.white} · {label}")
+                if terminal and terminal.winner is not None:
+                    winner = color_label(skin, terminal.winner)
+                    outcome = t(f"{winner}の勝ち", f"{winner} wins")
+                else:
+                    outcome = t("引き分け", "Draw")
+                label = f"{outcome} · {label}"
+                skin.text(surface, t(f"実石数 黒 {counts.black} / 白 {counts.white}",
+                                     f"Actual discs B {counts.black} / W {counts.white}"),
+                          (area.x, area.y + 164), size=14, width=area.width, color=palette.TEXT_MUTED)
             skin.text(surface, label, (area.x, area.y + 120), size=15, width=area.width)
-            meta = f"{result.scoring_id} · {result.source} · depth {result.depth} · {result.bound} · {result.completeness}"
+            detail = (_term(skin, result.scoring_id), _term(skin, result.source), _term(skin, result.completeness))
+            meta = " · ".join(dict.fromkeys(detail))
+            depth = result.depth if result.depth is not None else "–"
+            bounds = t(f"深さ {depth}", f"Depth {depth}") + f" · {_term(skin, result.bound)}"
             selectivity = getattr(result, "mpc_percent", None)
             if selectivity is not None:
-                meta += f" · MPC {selectivity}%"
+                bounds += f" · MPC {selectivity}%"
             if result.passed is not None:
-                meta = f"{result.passed.name.lower()} pass · {meta}"
-            skin.text(surface, meta, (area.x, area.y + 141), size=14, width=area.width, color=palette.TEXT_MUTED)
+                color = color_label(skin, result.passed)
+                bounds += t(f" · {color}はパス", f" · {color} passed")
+            skin.text(surface, meta, (area.x, area.y + 140), size=14, width=area.width, color=palette.TEXT_MUTED)
+            skin.text(surface, bounds, (area.x, area.y + 157), size=14, width=area.width, color=palette.TEXT_MUTED)
         page_size = 3
         page_count = max(1, (len(candidates) + page_size - 1) // page_size)
         page = self._candidate_page % page_count if self._full_candidates else 0
         shown = candidates[page * page_size:(page + 1) * page_size]
         replay_options = ()
         if shown:
-            self._buttons(surface, skin, area, 162, tuple(
+            self._buttons(surface, skin, area, 179, tuple(
                 (f"candidate-{candidate.move}", f"{page * page_size + rank}. {square_name(candidate.move)} "
                  f"{score_for(candidate.score, result.perspective, self._view):+d}",
                  lambda move=candidate.move: self.preview_move(move))
                 for rank, candidate in enumerate(shown, 1)
-            ))
+            ), selected=f"candidate-{self._active_candidate}")
             selected = next((item for item in candidates if item.move == self._active_candidate), candidates[0])
             if selected.pv:
                 sources = getattr(selected, "pv_sources", ()) or (result.source,)
-                source = "/".join(dict.fromkeys(sources))
+                source = "/".join(_term(skin, key) for key in dict.fromkeys(sources))
                 line = " ".join(map(square_name, selected.pv))
-                skin.text(surface, f"PV ({source})  {line}", (area.x, area.y + 194), size=14, width=area.width)
+                skin.text(surface, t(f"読み筋 ({source})  {line}", f"PV ({source})  {line}"),
+                          (area.x, area.y + 211), size=14, width=area.width)
                 if len(selected.pv) > 1:
                     label = t("PVを停止", "Stop PV") if self._pv_due is not None else t("PVを再生", "Play PV")
                     replay_options = (("pv", label, lambda: self._run(lambda: self._toggle_pv(selected.pv))),)
@@ -469,12 +644,12 @@ class ResearchPanel:
                  lambda: setattr(self, "_candidate_page", page + 1)),
             )
         if replay_options:
-            self._buttons(surface, skin, area, 215, replay_options)
+            self._buttons(surface, skin, area, 230, replay_options)
         if self._full_candidates and not getattr(result, "all_candidates", True):
-            skin.text(surface, t("全候補の探索は未完了", "Candidate coverage is partial"),
-                      (area.right, area.y + 146), size=13, color=palette.TEXT_MUTED, width=area.width // 2, align="topright")
-        self._draw_branch_actions(surface, skin, area, 249)
-        self._draw_openings(surface, skin, area, 315)
+            skin.text(surface, t("候補は一部のみ", "Partial candidates"),
+                      (area.right, area.y + 264), size=13, color=palette.TEXT_MUTED, align="topright")
+        self._draw_branch_actions(surface, skin, area, 283)
+        self._draw_openings(surface, skin, area, 349)
 
     def _draw_branch_actions(self, surface, skin, area, offset):
         t = skin.language
@@ -483,7 +658,7 @@ class ResearchPanel:
             ("branch", t("分岐を作る", "Keep as branch"), self.create_branch, preview),
             ("clear-preview", t("プレビュー解除", "Clear preview"), self.clear_preview, preview),
             ("mainline", t("本譜へ戻る", "Return to main line"), self._return_to_mainline),
-        ))
+        ), primary="branch")
         self._buttons(surface, skin, area, offset + 32, (
             ("edit", t("表示局面を編集", "Edit shown board"), lambda: self._derive(for_match=False),
              self._on_edit is not None),
@@ -517,41 +692,47 @@ class ResearchPanel:
         if self._chart_revision != revision:
             evaluations = self.analysis.evaluations
             self._series = evaluation_series(self.document, evaluations, view=self._view)
+            self._series_profiles = {entry.profile.fingerprint: entry.profile for entry in evaluations}
             self._improvements = improvements(self.document, evaluations)
             self._chart_revision = revision
         group = ()
-        if self._series:
+        visible = self.document.analysis_config.visible
+        if self._series and visible:
             head = self._series[self._series_page % len(self._series)]
             second = next((entry for entry in self._series if entry != head and entry.key[-4:] == head.key[-4:]), None)
             group = (head, second) if second is not None else (head,)
         self._buttons(surface, skin, area, 33, (
             ("view", t("黒視点", "Black view") if self._view is Cell.BLACK else t("白視点", "White view"), self._flip_view),
             ("series", t("次の系列", "Next series"), lambda: setattr(self, "_series_page", self._series_page + 1),
-             len(self._series) > 1),
+             visible and len(self._series) > 1),
         ))
         for index, item in enumerate(group):
-            skin.text(surface, f"{item.label} ({item.unit})", (area.x, area.y + 65 + index * 18), size=13,
-                      width=area.width, color=palette.ACCENT if index == 0 else "#e4ad68")
+            fingerprint, _, _, _, _, scoring, source, _ = item.key
+            profile = self._series_profiles[fingerprint]
+            label = (f"{ENGINE_LABELS[profile.engine_id]} {_difficulty(skin, profile.difficulty_id)} · "
+                     f"{_term(skin, scoring)} · {_term(skin, source)} · {profile.budget_ms} ms · {profile.engine_version}")
+            skin.text(surface, f"{label} ({_term(skin, item.unit)})", (area.x, area.y + 65 + index * 18),
+                      size=13, width=area.width, color=palette.ACCENT if index == 0 else "#e4ad68")
         node_id = self.document.selected_node.node_id
         draw_graph(
             surface, skin, pygame.Rect(area.x, area.y + 105, area.width, 116), group,
-            len(self.document.mainline), node_id, self.select_node,
+            len(self.document.mainline), node_id, self.select_node, visible=visible,
         )
-        if self._improvements:
+        if self._improvements and visible:
             suggestion = self._improvements[self._improvement_page % len(self._improvements)]
             label = (f"{suggestion.node_id} · {square_name(suggestion.played)} → {square_name(suggestion.better)} "
-                     f"({suggestion.difference} {suggestion.unit}, {suggestion.scoring_id})")
+                     f"({suggestion.difference} {_term(skin, suggestion.unit)}, {_term(skin, suggestion.scoring_id)})")
             self._buttons(surface, skin, area, 228, (
                 ("improvement", label, lambda: self.select_node(suggestion.node_id)),
                 ("next-improvement", t("次の改善候補", "Next improvement"),
                  lambda: setattr(self, "_improvement_page", self._improvement_page + 1), len(self._improvements) > 1),
             ))
         self._draw_branch_actions(surface, skin, area, 261)
-        note = self._editing_value("annotation")
-        label = note if note is not None else self.document.selected_node.annotation or t("注釈を入力", "Add annotation")
-        self._buttons(surface, skin, area, 326, (
-            ("annotation", label, self._start_annotation if note is None else lambda: self._end_text(save=True)),
-        ))
+        node = self.document.selected_node
+        label = node.annotation.splitlines()[0] if node.annotation else t("注釈を入力", "Add annotation")
+        self._text_button(surface, skin, "research-annotation", label, (area.x, area.y + 326, area.width, 28),
+                          node.annotation, lambda text: self.document.set_annotation(text, node_id=node.node_id),
+                          multiline=True)
         branch_count = len(self.document.nodes) - len(self.document.mainline)
         if branch_count:
             page = self._branch_page % ((branch_count + 2) // 3)
@@ -576,11 +757,11 @@ class ResearchPanel:
             ("save", t("研究を保存", "Save study"), lambda: self._run(self.save)),
             ("load", t("研究を読む", "Load study"), lambda: self._run(lambda: self._prepare_import("study")), can_open),
             ("clear-cache", t("解析値を消去", "Clear analysis"), lambda: self._run(self._clear_analysis)),
-        ))
+        ), primary="save")
         self._buttons(surface, skin, area, 65, tuple(
-            (f"import-{kind}", "Egaroucid" if kind == "egaroucid" else path,
+            (f"import-{kind}", t(*labels),
              lambda key=kind: self._run(lambda: self._prepare_import(key)), can_open)
-            for kind, path in _IMPORT_FILES.items()
+            for kind, labels in _IMPORT_LABELS.items()
         ))
         standard_board = is_standard_position(self.document.displayed_position)
         self._buttons(surface, skin, area, 97, (
@@ -599,15 +780,20 @@ class ResearchPanel:
             self._buttons(surface, skin, area, 170, (
                 ("accept-import", t("この研究を開く", "Open this study"), lambda: self._run(self._commit_import), can_open),
                 ("cancel-import", t("戻る", "Cancel"), lambda: setattr(self, "_pending_import", None)),
-            ))
+            ), primary="accept-import")
             position = imported.displayed_position
-            preview = pygame.Rect(area.x + 36, area.y + 237, area.width - 72, 110)
+            topology = position.topology
+            name = imported.name or t("無題", "Untitled")
+            skin.text(surface, f"{name} · {topology.width}×{topology.height}",
+                      (area.x, area.y + 208), width=area.width, size=15)
+            preview = pygame.Rect(area.x + 36, area.y + 237, area.width - 72, 140)
             geometry = BoardGeometry.fit(position.topology, preview)
             _draw_static_board(surface, skin, geometry, position)
         else:
             skin.text(surface, str(self._save_dir), (area.x, area.y + 172), size=14, width=area.width)
-            skin.text(surface, t("Egaroucid対局JSONは egaroucid.json から読込", "Place Egaroucid game JSON in egaroucid.json."),
-                      (area.x, area.y + 194), size=14, width=area.width, color=palette.TEXT_MUTED)
+            files = " · ".join(_IMPORT_FILES.values())
+            skin.paragraph(surface, t(f"読込ファイル  {files}", f"Import files  {files}"),
+                           pygame.Rect(area.x, area.y + 194, area.width, 40), size=14)
 
 
 def _draw_static_board(surface, skin, geometry, position) -> None:

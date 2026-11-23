@@ -13,7 +13,7 @@ from reversi_ex.application.game import GameSession
 from reversi_ex.domain import Cell, Mode, legal_moves
 from reversi_ex.editor import BoardDraft
 from reversi_ex.presentation.editor import EditorScreen, copy_board_text
-from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
+from reversi_ex.presentation.widgets import CANVAS_SIZE, Skin, Viewport
 from reversi_ex.storage.board_records import BoardLibrary
 from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
 from tests.pygame_support import init_dummy_display
@@ -22,12 +22,12 @@ from tests.pygame_support import init_dummy_display
 class EditorScreenTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if os.environ.get("REVERSI_EDITOR_NATIVE_VIDEO"):
+        if os.environ.get("REVERSI_EDITOR_NATIVE_VIDEO") or os.environ.get("REVERSI_RX07_NATIVE_VIDEO"):
             pygame.display.init()
         else:
             init_dummy_display()
         pygame.font.init()
-        pygame.display.set_mode((960, 600))
+        pygame.display.set_mode((1024, 720))
 
     @classmethod
     def tearDownClass(cls):
@@ -209,6 +209,47 @@ class EditorScreenTests(unittest.TestCase):
         self.assertTrue(all(self.draft.position.cell_at((x, 3)) is Cell.BLACK for x in range(2, 8)))
         self.button("undo")
         self.assertFalse(self.draft.can_undo)
+
+    def test_keyboard_shortcuts_during_a_stroke_only_allow_escape(self):
+        self.button("stamp")
+        self.button("line")
+        before = self.draft.state
+        geometry = self.screen.board.geometry
+        start, end = (geometry.bounds(square).center for square in ((0, 0), (4, 0)))
+        self.send(pygame.MOUSEBUTTONDOWN, pos=start, button=1)
+        self.send(pygame.MOUSEMOTION, pos=end, buttons=(1, 0, 0))
+        for key, mods in ((pygame.K_z, pygame.KMOD_CTRL), (pygame.K_TAB, 0),
+                          (pygame.K_RETURN, 0), (pygame.K_SPACE, 0)):
+            self.key(key, mods)
+            self.assertTrue(self.draft.painting)
+            self.assertIsNone(self.screen.skin.focus)
+        self.key(pygame.K_ESCAPE)
+        self.send(pygame.MOUSEBUTTONUP, pos=end, button=1)
+        self.assertIs(self.draft.state, before)
+        self.assertEqual(self.exits, 0)
+        self.key(pygame.K_z, pygame.KMOD_CTRL)
+        self.assertIs(self.draft.position.cell_at((4, 3)), Cell.EMPTY)
+
+    def test_bilingual_modal_focus_and_visible_ime_at_1024(self):
+        for language, title in (("ja", "盤面作成"), ("en", "Board editor")):
+            with self.subTest(language=language):
+                self.screen.skin = Skin(language=language)
+                with patch.object(self.screen.skin, "text", wraps=self.screen.skin.text) as draw_text:
+                    self.button("save")
+                    self.assertTrue(self.send(pygame.TEXTEDITING, text="研究盤", start=0, length=3))
+                    self.draw()
+                    labels = [call.args[1] for call in draw_text.call_args_list]
+                    self.assertIn(title, labels)
+                    self.assertIn("研究盤", labels)
+                self.key(pygame.K_TAB)
+                self.key(pygame.K_ESCAPE)
+                self.key(pygame.K_RETURN)
+                self.assertEqual(self.screen.skin.focus, "dialog-field-0")
+                self.text(f"研究盤 {language}")
+                self.key(pygame.K_TAB)
+                self.assertEqual(self.screen.skin.focus, "dialog-confirm")
+                self.key(pygame.K_RETURN)
+        self.assertEqual({record.name for record in self.library.listing().records}, {"研究盤 ja", "研究盤 en"})
 
     def test_trial_rejection_and_callback_failure_leave_the_editor_usable(self):
         self.button("try")

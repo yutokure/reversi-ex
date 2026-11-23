@@ -5,36 +5,56 @@ from dataclasses import dataclass, field
 import pygame
 
 from . import palette
-from .widgets import Skin
+from .widgets import CANVAS_SIZE, Skin, Viewport
+
+
+def position_text_input(bounds: pygame.Rect, viewport: Viewport | None) -> None:
+    if viewport is not None:
+        view = viewport.window_rect
+        bounds = pygame.Rect(
+            view.x + bounds.x * view.width // CANVAS_SIZE[0],
+            view.y + bounds.y * view.height // CANVAS_SIZE[1],
+            max(1, bounds.width * view.width // CANVAS_SIZE[0]),
+            max(1, bounds.height * view.height // CANVAS_SIZE[1]),
+        )
+    pygame.key.set_text_input_rect(bounds)
 
 
 @dataclass(slots=True)
 class EditorField:
     label: str
-    limit: int
+    limit: int | None
     text: str = ""
     numeric: bool = False
     composition: str = ""
     cursor: int = field(init=False)
     selected: bool = True
+    multiline: bool = False
 
     def __post_init__(self) -> None:
         self.cursor = len(self.text)
 
     def insert(self, text: str) -> None:
-        filtered = "".join(char for char in text if char.isprintable() and (not self.numeric or char in "0123456789"))
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if self.numeric:
+            filtered = "".join(char for char in text if char in "0123456789")
+        else:
+            filtered = "".join(char for char in text if char.isprintable() or (self.multiline and char == "\n"))
         if not filtered:
             return
         before = self.text[:self.cursor] if not self.selected else ""
         after = self.text[self.cursor:] if not self.selected else ""
-        inserted = filtered[:self.limit - len(before) - len(after)]
+        available = None if self.limit is None else max(0, self.limit - len(before) - len(after))
+        inserted = filtered[:available]
         self.text = before + inserted + after
         self.cursor = len(before) + len(inserted)
         self.selected = False
 
     def key(self, event: pygame.event.Event) -> None:
+        if self.composition:
+            return
         key = event.key
-        if event.mod & pygame.KMOD_CTRL:
+        if getattr(event, "mod", 0) & pygame.KMOD_CTRL:
             if key == pygame.K_a:
                 self.selected = True
             elif key == pygame.K_v:
@@ -57,19 +77,27 @@ class EditorField:
                 self.cursor = max(0, self.cursor - 1)
             else:
                 self.cursor = min(len(self.text), self.cursor + 1)
+        else:
+            return
         self.selected = False
 
     def draw(self, surface: pygame.Surface, skin: Skin, bounds: pygame.Rect, *, focused: bool) -> None:
-        skin.text(surface, self.label, (bounds.x, bounds.y - 19), size=15, color=palette.TEXT_MUTED)
+        if self.label:
+            skin.text(surface, self.label, (bounds.x, bounds.y - 19), size=15, color=palette.TEXT_MUTED)
         pygame.draw.rect(surface, palette.CONTROL_HOVER if focused and self.selected else palette.CONTROL,
                          bounds, border_radius=6)
-        pygame.draw.rect(surface, palette.ACCENT if focused else palette.EDGE, bounds, width=1, border_radius=6)
-        left = self.text[:self.cursor]
-        right = self.text[self.cursor:]
+        pygame.draw.rect(surface, palette.ACCENT if focused else palette.EDGE, bounds,
+                         width=2 if focused else 1, border_radius=6)
+        left = self.text[:self.cursor].replace("\n", " ")
+        right = self.text[self.cursor:].replace("\n", " ")
         composition = self.composition if focused else ""
+        if composition and self.selected:
+            left = right = ""
         font = skin.font(17, False)
         while left and font.size(left + composition)[0] > bounds.width - 18:
             left = left[1:]
+        while composition and font.size(composition)[0] > bounds.width - 18:
+            composition = composition[1:]
         point = bounds.x + 8, bounds.centery
         previous_clip = surface.get_clip()
         surface.set_clip(previous_clip.clip(bounds.inflate(-8, -2)))
@@ -78,7 +106,7 @@ class EditorField:
         if composition:
             skin.text(surface, composition, (x, point[1]), size=17, align="midleft", color=palette.ACCENT)
             x += font.size(composition)[0]
-        if focused and not self.selected:
+        if focused and (composition or not self.selected):
             pygame.draw.line(surface, palette.ACCENT, (x, bounds.y + 6), (x, bounds.bottom - 6))
         skin.text(surface, right, (x + 1, point[1]), size=17, align="midleft")
         surface.set_clip(previous_clip)
