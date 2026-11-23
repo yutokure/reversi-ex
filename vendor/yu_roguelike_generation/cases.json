@@ -1,0 +1,8 @@
+[
+  {"generator_id": "field", "seed": 5602, "width": 8, "height": 8},
+  {"generator_id": "rooms", "seed": 7640, "width": 25, "height": 17},
+  {"generator_id": "grid", "seed": 843, "width": 11, "height": 9},
+  {"generator_id": "structure-mosaic", "seed": 774, "width": 23, "height": 17},
+  {"generator_id": "geo-fixed-labyrinth", "seed": 5805, "width": 11, "height": 9},
+  {"generator_id": "axis-gallery", "seed": 2897, "width": 17, "height": 13}
+]
