@@ -103,6 +103,10 @@ def capability_reason(position: Position, profile: EngineProfile, scoring_id: st
 
 def _prepare(request: SearchRequest) -> TurnResolution | SearchReply:
     position = request.position
+    if request.profile.engine_id is EngineId.EX and request.profile.engine_version in EX_ENGINE_VERSIONS:
+        # EX resolves the root with the same bitboard used by all descendants.
+        # Keep that work in the worker's deadline along with geometry setup.
+        return TurnResolution(position)
     resolution = resolve_turn(position)
     if resolution.result is not None:
         if request.profile.engine_id is EngineId.EGAROUCID:
@@ -168,6 +172,8 @@ def _execute(
 def _result_reply(request: SearchRequest, resolution: TurnResolution, result: EngineResult) -> SearchReply:
     if result.perspective is not resolution.position.side_to_move:
         return SearchReply(request, "failed", error="The engine returned the wrong score perspective.")
+    if request.profile.engine_id is EngineId.EX and result.candidate_range is not request.candidate_range:
+        return SearchReply(request, "failed", error="EX returned the wrong candidate range.")
     if (request.scoring_id is not None and result.candidates
             and result.scoring_id != request.scoring_id):
         return SearchReply(request, "incomplete", error="No result was computed with the requested scoring policy.")
@@ -180,7 +186,10 @@ def _result_reply(request: SearchRequest, resolution: TurnResolution, result: En
             score=None if result.score is None else -result.score,
             bound={"upper": "lower", "lower": "upper"}.get(result.bound, result.bound),
         )
-    return SearchReply(request, result.status, result)
+    terminal = None
+    if request.profile.engine_id is EngineId.EX and result.source == "rules":
+        terminal = resolve_turn(request.position).result
+    return SearchReply(request, result.status, result, terminal=terminal)
 
 
 def _guarded_search(

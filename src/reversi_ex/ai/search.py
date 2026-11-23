@@ -1,82 +1,151 @@
-"""Budgeted EX search using the domain's legal moves and turn rules."""
+"""Budgeted EX search over the shared arbitrary-size board."""
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+from sys import getsizeof
 from time import monotonic
 from typing import NamedTuple
 
 from ..domain.board import Cell, Color, Coordinate, Position, Victory, opponent
-from ..domain.rules import Move, move_at
-from .profiles import EX_ENGINE_VERSIONS, DifficultyId, EngineId, EngineProfile
+from ..domain.rules import iter_legal_moves
+from .bitboard import BitBoard
+from .evaluation import WEIGHTS_ID, Evaluation
+from .profiles import (
+    EX_ENGINE_VERSION, EX_ENGINE_VERSIONS, DifficultyId, EngineId, EngineProfile, ex_evaluation_version,
+    resolve_profile,
+)
 from .result import EX_POINT_LIMIT, Candidate, CandidateRange, EngineResult, ExCandidate
 
 _WIN_VALUE = EX_POINT_LIMIT + 1
 _INFINITY = 16384
 _TABLE_LIMIT = 8192
 _TABLE_BOARD_BYTES = 2 * 1024 * 1024
+_MAX_DEPTH = 128
 _DISC_SCORING = "actual_discs"
-# Opposite directions in BoardTopology.neighbors.
-_AXES = ((0, 1), (2, 3), (4, 7), (5, 6))
+_WDL_SCORING = "wdl"
+_UPPER = (DifficultyId.VERY_HARD, DifficultyId.MASTER)
 
 
-def _terminal_value(utility: int) -> int:
-    if utility:
-        return utility + (_WIN_VALUE if utility > 0 else -_WIN_VALUE)
-    return 0
+@dataclass(slots=True)
+class SearchMetrics:
+    nodes: int = 0
+    tt_hits: int = 0
+    tt_replacements: int = 0
+    tt_entries: int = 0
+    tt_bytes: int = 0
+    preprocess_ms: float = 0
+    completed_ms: float | None = None
 
 
-def _disc_difference(value: int, victory: Victory) -> int:
-    if value:
-        value -= _WIN_VALUE if value > 0 else -_WIN_VALUE
-    return -value if victory is Victory.LEAST else value
+class _Variation(NamedTuple):
+    square: int
+    tail: "_Variation | None"
 
 
 class _Line(NamedTuple):
     utility: int
-    pv: tuple[Coordinate, ...]
+    pv: _Variation | None
     terminal: bool
     solved: bool
+    pv_complete: bool
 
 
-@dataclass(frozen=True, slots=True)
-class _Entry:
+class _Entry(NamedTuple):
+    key: tuple[int, int, Color]
     depth: int
-    line: _Line
+    utility: int
+    square: int
     bound: str
+    terminal: bool
+    solved: bool
+    generation: int
+
+
+class _Table:
+    """Two slots per bucket, compared by the full state after hashing.
+
+    A table belongs to a single scoring phase of a single search. Position,
+    topology, victory, root evaluation context, profile and root purpose
+    cannot be mixed across jobs or between WDL and disc-margin searches.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.slots: list[_Entry | None] = [None] * limit
+        self.buckets = (limit + 1) // 2
+        self.hits = self.replacements = self.used = 0
+        self.generation = 0
+
+    def _indices(self, key: tuple[int, int, Color]) -> range:
+        start = 2 * (hash(key) % self.buckets)
+        return range(start, min(start + 2, len(self.slots)))
+
+    def get(self, key: tuple[int, int, Color]) -> _Entry | None:
+        for index in self._indices(key):
+            entry = self.slots[index]
+            if entry is not None and entry.key == key:
+                self.hits += 1
+                return entry
+        return None
+
+    def put(self, entry: _Entry) -> None:
+        chosen = None
+        victim_rank = None
+        for index in self._indices(entry.key):
+            current = self.slots[index]
+            if current is None or current.key == entry.key:
+                chosen = index
+                break
+            rank = (current.generation == self.generation, current.depth, current.bound == "exact")
+            if victim_rank is None or rank < victim_rank:
+                chosen, victim_rank = index, rank
+        assert chosen is not None
+        current = self.slots[chosen]
+        if (current is not None and current.key == entry.key and current.generation == self.generation
+                and (current.depth, current.bound == "exact") > (entry.depth, entry.bound == "exact")):
+            return
+        if current is None:
+            self.used += 1
+        elif current.key != entry.key:
+            self.replacements += 1
+        self.slots[chosen] = entry
+
+    def memory_bytes(self) -> int:
+        return getsizeof(self.slots) + sum(
+            getsizeof(entry) + getsizeof(entry.key) + getsizeof(entry.key[0]) + getsizeof(entry.key[1])
+            for entry in self.slots if entry is not None
+        )
 
 
 class _SearchStopped(Exception):
     pass
 
 
+def _bits(bits: int) -> Iterator[int]:
+    while bits:
+        bit = bits & -bits
+        yield bit
+        bits ^= bit
+
+
 class _Search:
     def __init__(
         self, position: Position, deadline: float, cancelled: Callable[[], bool] | None,
-        *, legacy_evaluation: bool,
+        version: int, table_limit: int | None,
     ) -> None:
-        self.topology = position.topology
-        self.stones = bytearray(position.stones)
-        self.victory = position.victory
         self.deadline = deadline
         self.cancelled = cancelled
-        self.legacy_evaluation = legacy_evaluation
-        width, height = self.topology.width, self.topology.height
-        self.corners = (0, width - 1, width * (height - 1), width * height - 1)
-        self.anchors: set[int] = set()
-        self.frontier: set[int] = set()
-        for index, neighbors in enumerate(self.topology.neighbors):
-            if index % 64 == 0:
-                self.check_cancelled()
-            if self.topology.wall_mask[index]:
-                continue
-            # A capture needs room on both sides along at least one axis.
-            if all(neighbors[a] == -1 or neighbors[b] == -1 for a, b in _AXES):
-                self.anchors.add(index)
-            if self.stones[index]:
-                self.frontier.update(n for n in neighbors if n != -1 and not self.stones[n])
-        # Geometry, rules and evaluation settings are fixed for this search.
-        self.table: dict[tuple[bytes, Color], _Entry] = {}
-        self.table_limit = min(_TABLE_LIMIT, _TABLE_BOARD_BYTES // len(self.stones))
+        self.victory = position.victory
+        self.version = version
+        self.wdl = False
+        self.nodes = 0
+        self.board = BitBoard(position, check_stop=self.check_stop)
+        self.limit = max(0, min(
+            _TABLE_LIMIT if table_limit is None else table_limit,
+            _TABLE_BOARD_BYTES // (224 + 2 * getsizeof(self.board.geometry.playable)),
+        ))
+        self.table = _Table(self.limit)
+        self.previous_tables: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self.eval: Evaluation
 
     def check_cancelled(self) -> None:
         if self.cancelled is not None and self.cancelled():
@@ -87,191 +156,261 @@ class _Search:
         if monotonic() >= self.deadline:
             raise _SearchStopped("timeout")
 
-    def iter_moves(self, side: Color, *, fallback: bool = False) -> Iterator[Move]:
-        # The root must settle passes/terminal states and find one legal fallback
-        # even if the budget is already exhausted. This scan remains cancellable.
-        check = self.check_cancelled if fallback else self.check_stop
-        for offset, index in enumerate(sorted(self.frontier)):
-            if offset % 16 == 0:
-                check()
-            move = move_at(self.topology, self.stones, self.topology.coordinates(index), side)
-            if move is not None:
-                yield move
-        check()
+    def disc_difference(self, side: Color) -> int:
+        difference = self.board.black_count - self.board.white_count
+        return difference if side is Cell.BLACK else -difference
 
-    def moves(self, side: Color) -> list[Move]:
-        return list(self.iter_moves(side))
+    def _table_stats(self) -> tuple[int, int, int, int]:
+        return (self.table.hits, self.table.replacements, self.table.used, self.table.memory_bytes())
 
-    def disc_difference(self, side: Color, other: Color) -> int:
-        return self.stones.count(side) - self.stones.count(other)
+    def set_scale(self, wdl: bool, collect_metrics: bool) -> None:
+        if self.wdl == wdl:
+            return
+        if collect_metrics:
+            a, b, c, d = self.previous_tables
+            hits, replacements, used, memory = self._table_stats()
+            self.previous_tables = a + hits, b + replacements, max(c, used), max(d, memory)
+        self.wdl = wdl
+        self.table = _Table(self.limit)
 
-    def evaluate(self, side: Color, other: Color, mobility: int) -> int:
-        own_count, other_count = self.stones.count(side), self.stones.count(other)
-        discs = own_count - other_count
-        if self.legacy_evaluation:
-            corners = sum(
-                (self.stones[index] == side) - (self.stones[index] == other)
-                for index in self.corners
-            )
-            if self.victory is Victory.LEAST:
-                value = -2 * discs - 18 * corners + 3 * mobility
-            else:
-                value = discs + 24 * corners + 8 * mobility
-        else:
-            value = self.evaluate_features(side, other, mobility, discs, own_count + other_count)
-        return max(-EX_POINT_LIMIT, min(EX_POINT_LIMIT, value))
+    def export_metrics(self, metrics: SearchMetrics) -> None:
+        a, b, c, d = self.previous_tables
+        hits, replacements, used, memory = self._table_stats()
+        metrics.nodes = self.nodes
+        metrics.tt_hits, metrics.tt_replacements = a + hits, b + replacements
+        metrics.tt_entries, metrics.tt_bytes = max(c, used), max(d, memory)
 
-    def evaluate_features(self, side: Color, other: Color, mobility: int, discs: int, occupied: int) -> int:
-        anchors = sum(
-            (self.stones[index] == side) - (self.stones[index] == other)
-            for index in self.anchors
-        )
-        exposure = potential = anchor_risk = 0
-        for offset, index in enumerate(self.frontier):
-            if offset % 32 == 0:
-                self.check_stop()
-            neighbors = [self.stones[n] for n in self.topology.neighbors[index] if n != -1]
-            own, theirs = neighbors.count(side), neighbors.count(other)
-            exposure += own - theirs
-            potential += (theirs > 0) - (own > 0)
-            if index in self.anchors:
-                anchor_risk += own - theirs
-
-        # The occupied area and its frontier govern the phase, including on
-        # edited maps with large empty regions disconnected by walls.
-        active = occupied + 2 * len(self.frontier)
+    def ordered(self, moves: int, first: int = 0) -> Iterator[int]:
+        first &= moves
+        if first:
+            yield first
+        moves ^= first
+        geometry = self.board.geometry
+        favored = moves & geometry.anchors
         if self.victory is Victory.LEAST:
-            disc_weight = 4 + 3 * occupied // active
-            # Give the opponent accessible discs and avoid keeping permanent ones.
-            # Some mobility lets us choose how many discs we have to take.
-            return -disc_weight * discs - 50 * anchors + exposure + 8 * mobility
-        disc_weight = 1 + 3 * occupied // active
-        return disc_weight * discs + 24 * anchors - exposure + potential + 8 * mobility - 2 * anchor_risk
+            yield from _bits(moves ^ favored)
+            yield from _bits(favored)
+        else:
+            yield from _bits(favored)
+            quiet = moves ^ favored
+            if self.version == 3:
+                edge = quiet & geometry.edges
+                yield from _bits(edge)
+                quiet ^= edge
+            yield from _bits(quiet)
 
-    def move_priority(self, move: Move) -> bool:
-        anchored = self.topology.index_at(move.coordinate) in self.anchors
-        return anchored == (self.victory is Victory.LEAST)
-
-    def play(
-        self, move: Move, side: Color, other: Color, depth: int, alpha: int, beta: int
-    ) -> _Line:
-        index = self.topology.index_at(move.coordinate)
-        flipped = move.flipped_indices
-        added = {
-            n for n in self.topology.neighbors[index]
-            if n != -1 and not self.stones[n] and n not in self.frontier
-        }
-        # Flips preserve occupancy. Only the placement changes the frontier.
-        self.frontier.remove(index)
-        self.frontier.update(added)
-        self.stones[index] = side
-        for square in flipped:
-            self.stones[square] = side
+    def play(self, move: int, side: Color, other: Color, depth: int, alpha: int, beta: int) -> _Line:
+        board = self.board
+        undo = board.make(side, move, board.flips(side, move))
         try:
             line = self.negamax(other, depth - 1, -beta, -alpha)
         finally:
-            self.stones[index] = Cell.EMPTY
-            for square in flipped:
-                self.stones[square] = other
-            self.frontier.difference_update(added)
-            self.frontier.add(index)
-        return _Line(-line.utility, (move.coordinate, *line.pv), line.terminal, line.solved)
+            board.unmake(undo)
+        return _Line(-line.utility, _Variation(move.bit_length() - 1, line.pv),
+                     line.terminal, line.solved, line.pv_complete)
 
     def negamax(
-        self, side: Color, depth: int, alpha: int, beta: int, moves: list[Move] | None = None
+        self, side: Color, depth: int, alpha: int, beta: int, moves: int | None = None,
     ) -> _Line:
         self.check_stop()
+        self.nodes += 1
+        board = self.board
         other = opponent(side)
-        # Only cache branching subtrees. Leaves use the live buffer directly.
-        key = (bytes(self.stones), side) if depth >= 2 else None
+        key = board.key(side) if self.table.buckets and depth >= 2 else None
         entry = self.table.get(key) if key is not None else None
-        if entry is not None and entry.depth == depth and (
-            entry.bound == "exact"
-            or (entry.bound == "lower" and entry.line.utility >= beta)
-            or (entry.bound == "upper" and entry.line.utility <= alpha)
-        ):
-            return entry.line
+        # Read stored values on scouts; on the PV, search a full window to
+        # retain a legal continuation. Ordering can use a different depth.
+        if (entry is not None and entry.depth == depth and beta - alpha == 1
+                and (entry.bound == "exact"
+                     or entry.bound == "lower" and entry.utility >= beta
+                     or entry.bound == "upper" and entry.utility <= alpha)):
+            return _Line(entry.utility, _Variation(entry.square, None), entry.terminal, entry.solved, False)
 
         if moves is None:
-            moves = self.moves(side)
+            moves = board.legal(side)
         if not moves:
-            other_moves = self.moves(other)
+            other_moves = board.legal(other)
             if other_moves:
                 line = self.negamax(other, depth, -beta, -alpha, other_moves)
-                return _Line(-line.utility, line.pv, line.terminal, line.solved)
-            difference = self.disc_difference(side, other)
-            utility = -difference if self.victory is Victory.LEAST else difference
-            return _Line(_terminal_value(utility), (), True, True)
-        if depth == 0:
-            mobility = len(moves) - len(self.moves(other))
-            return _Line(self.evaluate(side, other, mobility), (), False, False)
+                return line._replace(utility=-line.utility)
+            utility = self.disc_difference(side)
+            if self.victory is Victory.LEAST:
+                utility = -utility
+            if self.wdl:
+                utility = (utility > 0) - (utility < 0)
+            elif utility:
+                utility += _WIN_VALUE if utility > 0 else -_WIN_VALUE
+            return _Line(utility, None, True, True, True)
+        if not depth:
+            return _Line(self.eval.score(side, moves, board.legal(other)), None, False, False, True)
 
-        if entry is None:
-            moves.sort(key=self.move_priority)
-        else:
-            moves.sort(key=lambda move: (move.coordinate != entry.line.pv[0], self.move_priority(move)))
         original_alpha = alpha
-        best = _Line(-_INFINITY, (), False, True)
+        best = _Line(-_INFINITY, None, False, True, True)
         solved = True
-        for move in moves:
-            line = self.play(move, side, other, depth, alpha, beta)
+        first = 1 << entry.square if entry is not None else 0
+        for move in self.ordered(moves, first):
+            line = self.pvs(move, side, other, depth, alpha, beta, best.pv is None)
             if line.utility > best.utility:
                 best = line
-            # Every visited branch can affect the proof, including a TT bound.
-            solved = solved and line.solved
+            solved &= line.solved
             alpha = max(alpha, best.utility)
             if alpha >= beta:
                 break
 
-        best = _Line(best.utility, best.pv, best.terminal, solved)
-        if key is not None and (entry is not None or len(self.table) < self.table_limit):
-            bound = "exact"
-            if best.utility <= original_alpha:
-                bound = "upper"
-            elif best.utility >= beta:
-                bound = "lower"
-            self.table[key] = _Entry(depth, best, bound)
-        return best
+        if key is not None:
+            assert best.pv is not None
+            self.table.put(_Entry(
+                key, depth, best.utility, best.pv.square, _bound(best.utility, original_alpha, beta),
+                best.terminal, solved, self.table.generation,
+            ))
+        return best._replace(solved=solved) if solved != best.solved else best
+
+    def pvs(
+        self, move: int, side: Color, other: Color, depth: int, alpha: int, beta: int, first: bool,
+    ) -> _Line:
+        if first or beta - alpha == 1:
+            return self.play(move, side, other, depth, alpha, beta)
+        trial = self.play(move, side, other, depth, alpha, alpha + 1)
+        if alpha < trial.utility < beta:
+            return self.play(move, side, other, depth, alpha, beta)
+        return trial
+
+    def root(
+        self, moves: int, side: Color, other: Color, depth: int,
+        candidate_range: CandidateRange, previous: tuple[int, ...],
+    ) -> tuple[list[_Line], tuple[int, ...], bool]:
+        self.table.generation += 1
+        order = previous or tuple(self.ordered(moves))
+        lines = []
+        alpha = -_INFINITY
+        best_move = candidate_range is CandidateRange.BEST_MOVE
+        for move in order:
+            self.check_stop()
+            if best_move:
+                line = self.pvs(move, side, other, depth, alpha, _INFINITY, not lines)
+                alpha = max(alpha, line.utility)
+            else:
+                line = self.play(move, side, other, depth, -_INFINITY, _INFINITY)
+            lines.append(line)
+        solved = all(line.solved for line in lines)
+        # In best-move mode a tied fail-low may only have an upper bound.
+        ranked = sorted(zip(order, lines), key=lambda item: -item[1].utility)
+        subsequent = tuple(move for move, _ in ranked)
+        if best_move:
+            return [ranked[0][1]], subsequent, solved
+        lines = [line for _, line in sorted(ranked, key=lambda item: (-item[1].utility, item[0]))]
+        return lines, subsequent, solved
+
+
+def _bound(value: int, alpha: int, beta: int) -> str:
+    if value <= alpha:
+        return "upper"
+    return "lower" if value >= beta else "exact"
 
 
 def _root_candidate(
-    line: _Line, depth: int, sign: int, victory: Victory, point_scoring: str,
+    line: _Line, search: _Search, depth: int, sign: int,
 ) -> ExCandidate:
-    if line.terminal:
+    geometry = search.board.geometry
+    tail = line.pv
+    pv: list[Coordinate] = []
+    while tail is not None:
+        pv.append(geometry.coordinates(tail.square))
+        tail = tail.tail
+    if search.wdl:
+        kind, scoring_id, score = "win_draw_loss", _WDL_SCORING, line.utility
+    elif line.terminal:
         kind = "exact_disc_difference" if line.solved else "terminal_line_disc_difference"
         scoring_id = _DISC_SCORING
-        score = _disc_difference(line.utility, victory)
+        score = line.utility
+        if score:
+            score -= _WIN_VALUE if score > 0 else -_WIN_VALUE
+        if search.victory is Victory.LEAST:
+            score = -score
     else:
-        kind, scoring_id, score = "ex_points", point_scoring, line.utility
+        kind, scoring_id, score = "ex_points", search.eval.scoring_id, line.utility
     return ExCandidate(
-        line.pv[0], sign * score, line.pv, value_kind=kind, scoring_id=scoring_id, depth=depth,
+        pv[0], sign * score, tuple(pv), value_kind=kind, scoring_id=scoring_id, depth=depth,
         bound="exact" if line.solved or not line.terminal else None,
-        completeness="exact" if line.solved else "estimated",
+        completeness="exact" if line.solved else "estimated", pv_complete=line.pv_complete,
     )
 
 
 def _iteration_result(
     lines: list[_Line], depth: int, solved: bool, position: Position, passed: Color | None,
-    point_scoring: str, requested_scoring: str | None, candidate_range: CandidateRange,
-    legal_count: int,
+    search: _Search, requested_scoring: str | None, candidate_range: CandidateRange, legal_count: int,
 ) -> EngineResult:
     sign = -1 if passed is not None else 1
-    lines.sort(key=lambda line: -line.utility)
-    candidates = tuple(_root_candidate(line, depth, sign, position.victory, point_scoring) for line in lines)
+    candidates = tuple(_root_candidate(line, search, depth, sign) for line in lines)
     best = candidates[0]
     kind, scoring, score, bound = best.value_kind, best.scoring_id, best.score, best.bound
     if kind == "exact_disc_difference" and not solved:
         kind, bound = "terminal_line_disc_difference", None
     status = "complete"
     completeness = "exact" if solved else "estimated"
-    if requested_scoring == _DISC_SCORING and not solved:
+    if requested_scoring in (_DISC_SCORING, _WDL_SCORING) and scoring != requested_scoring:
         status = "incomplete"
-        if kind == "ex_points":
-            kind, scoring, score, bound, completeness = "uncomputed", _DISC_SCORING, None, None, "uncomputed"
+        kind, scoring, score, bound, completeness = "uncomputed", requested_scoring, None, None, "uncomputed"
+    elif requested_scoring == _DISC_SCORING and not solved:
+        status = "incomplete"
     return EngineResult(
         candidates, kind, position.side_to_move, scoring, "search", status, depth,
-        score=score, passed=passed, bound=bound, completeness=completeness, asset_id="builtin",
-        candidate_range=candidate_range, legal_count=legal_count,
+        score=score, passed=passed, bound=bound, completeness=completeness,
+        asset_id=WEIGHTS_ID if search.version == 3 else "builtin",
+        candidate_range=candidate_range, legal_count=legal_count, pv_complete=best.pv_complete,
+    )
+
+
+def _endgame_scale(
+    *, empties: int, depth: int, last_ms: float, nodes: int, previous_nodes: int,
+    time_left_ms: float, legal_count: int, master: bool, allow_wdl: bool,
+) -> str | None:
+    if empties <= depth:
+        return None
+    # Start the small solves directly. Beyond that, project the observed
+    # last-iteration cost and growth. Predictions never certify a result.
+    if empties <= (10 if master else 9):
+        return _DISC_SCORING
+    if depth < 3 or empties > (22 if master else 17) or previous_nodes == 0:
+        return None
+    growth = max(1.45, min(9.0, nodes / previous_nodes))
+    forecast = max(0.05, last_ms) * growth ** (empties - depth)
+    if forecast <= 0.65 * time_left_ms:
+        return _DISC_SCORING
+    if allow_wdl and legal_count > 1 and forecast <= 3.0 * time_left_ms:
+        return _WDL_SCORING
+    return None
+
+
+def _terminal(position: Position, candidate_range: CandidateRange, difference: int) -> EngineResult:
+    return EngineResult(
+        (), "terminal_disc_difference", position.side_to_move, _DISC_SCORING, "rules", "complete", 0,
+        score=difference, bound="exact", completeness="exact",
+        candidate_range=candidate_range, legal_count=0, pv_complete=True,
+    )
+
+
+def _fallback(
+    position: Position, candidate_range: CandidateRange, scoring: str, status: str,
+    coordinate: Coordinate | None, passed: Color | None, legal_count: int | None,
+) -> EngineResult:
+    # Geometry construction may exhaust the budget. The rules-only fallback
+    # discovers one placement and does no scored search or PV work.
+    if status != "cancelled" and coordinate is None:
+        side = position.side_to_move
+        move = next(iter_legal_moves(position.topology, position.stones, side), None)
+        if move is None:
+            move = next(iter_legal_moves(position.topology, position.stones, opponent(side)), None)
+            if move is None:
+                diff = position.stones.count(side) - position.stones.count(opponent(side))
+                return _terminal(position, candidate_range, diff)
+            passed = side
+        coordinate = move.coordinate
+    candidates = (Candidate(coordinate, 0),) if coordinate is not None and status != "cancelled" else ()
+    return EngineResult(
+        candidates, "uncomputed", position.side_to_move, scoring, "fallback" if candidates else "search",
+        status, None, passed=passed, completeness="uncomputed",
+        candidate_range=candidate_range, legal_count=legal_count, pv_complete=False,
     )
 
 
@@ -284,104 +423,100 @@ def search_ex(
     scoring_id: str | None = None,
     on_checkpoint: Callable[[float, EngineResult], None] | None = None,
     candidate_range: CandidateRange = CandidateRange.ALL_CANDIDATES,
+    fixed_depth: int | None = None,
+    evaluation_version: int | None = None,
+    table_limit: int | None = None,
+    metrics: SearchMetrics | None = None,
+    deadline: float | None = None,
 ) -> EngineResult:
-    """Return comparable candidates from the last completed depth.
-
-    Rank them for the player who can move, and express their scores from the
-    original turn's perspective. The caller owns any seeded game selection.
-    A timeout before that point returns one unscored legal fallback. An opt-in
-    cooperative stop returns the last complete iteration with status partial.
-    Without a checkpoint, cancellation returns an uncomputed result. Checkpoint
-    timestamps use the monotonic clock and mark completion of all root moves.
-    An actual-disc request retains the candidates of unresolved iterations
-    without promoting an estimated best move to an exact root value.
-    """
+    """Search one position with a shared deadline and complete root checkpoints."""
     if profile.engine_id is not EngineId.EX:
         raise ValueError("EX search requires an EX profile.")
     if profile.engine_version not in EX_ENGINE_VERSIONS:
         raise ValueError("Unknown EX engine version.")
-
-    deadline = monotonic() + profile.budget_ms / 1000
-    perspective = position.side_to_move
-    legacy = profile.engine_version == "ex-v1"
-    point_scoring = f"ex_pt_v{1 if legacy else 2}_{position.victory.value}"
-    passed = None
-    first = None
-    completed: list[_Line] = []
-    completed_depth = None
-    last_checkpoint = None
-    solved = False
+    if fixed_depth is not None and not 1 <= fixed_depth <= _MAX_DEPTH:
+        raise ValueError(f"Fixed depth must be between 1 and {_MAX_DEPTH} placements.")
+    candidate_range = CandidateRange(candidate_range)
+    started = monotonic()
+    own_deadline = started + profile.budget_ms / 1000
+    deadline = own_deadline if deadline is None else min(deadline, own_deadline)
+    version = ex_evaluation_version(profile) if evaluation_version is None else evaluation_version
+    requested = scoring_id or f"ex_pt_v{version}_{position.victory.value}"
+    passed = first = last = search = legal_count = None
     status = "complete"
-    legal_count = None
     try:
-        search = _Search(position, deadline, cancelled, legacy_evaluation=legacy)
-        side, other = perspective, opponent(perspective)
-        first = next(search.iter_moves(side, fallback=True), None)
-        if first is None:
-            first = next(search.iter_moves(other, fallback=True), None)
-            if first is None:
-                return EngineResult(
-                    (), "terminal_disc_difference", perspective, _DISC_SCORING, "rules", "complete", 0,
-                    score=search.disc_difference(side, other), bound="exact", completeness="exact",
-                    candidate_range=candidate_range, legal_count=0, pv_complete=True,
-                )
-            passed = side
-            side, other = other, side
-
-        empties = position.stones.count(Cell.EMPTY) - position.topology.wall_mask.count(1)
-        max_depth = empties if profile.level is None else min(profile.level, empties)
-        moves = search.moves(side)
-        legal_count = len(moves)
-        if profile.difficulty_id is DifficultyId.VERY_HARD and profile.level == 8 and empties <= 10:
-            max_depth = empties
-        first = min(moves, key=search.move_priority)
-        for depth in range(1, max_depth + 1):
-            iteration = []
-            alpha = -_INFINITY
-            for move in moves:
-                search.check_stop()
-                line = search.play(move, side, other, depth, alpha, _INFINITY)
-                iteration.append(line)
-                if candidate_range is CandidateRange.BEST_MOVE:
-                    alpha = max(alpha, line.utility)
+        search = _Search(position, deadline, cancelled, version, table_limit)
+        board = search.board
+        side = position.side_to_move
+        other = opponent(side)
+        moves, opposing = board.legal(side), board.legal(other)
+        if not moves:
+            if not opposing:
+                return _terminal(position, candidate_range, search.disc_difference(side))
+            passed, side, other, moves, opposing = side, other, side, opposing, moves
+        legal_count = moves.bit_count()
+        first = board.geometry.coordinates(next(search.ordered(moves)).bit_length() - 1)
+        search.eval = Evaluation(board, position.victory, version, moves, opposing, check_stop=search.check_stop)
+        empties = (board.empty & search.eval.active).bit_count()
+        cap = min(empties, fixed_depth or profile.level or 80, _MAX_DEPTH)
+        preset = resolve_profile(profile.engine_id, profile.difficulty_id)
+        adaptive = (
+            fixed_depth is None and profile.engine_version == EX_ENGINE_VERSION
+            and profile.difficulty_id in _UPPER and profile.level == preset.level
+            and profile.search_mode == preset.search_mode and scoring_id != _WDL_SCORING
+        )
+        master = profile.difficulty_id is DifficultyId.MASTER
+        depth, previous, previous_nodes = 1, (), 0
+        next_scale = _WDL_SCORING if scoring_id == _WDL_SCORING and empties <= _MAX_DEPTH else None
+        if metrics is not None:
+            metrics.preprocess_ms = (monotonic() - started) * 1000
+        while depth <= cap or next_scale is not None:
+            exact_attempt = next_scale is not None
+            current_depth = empties if exact_attempt else depth
+            search.set_scale(next_scale == _WDL_SCORING, metrics is not None)
+            iteration_start, before_nodes = monotonic(), search.nodes
+            lines, previous, solved = search.root(moves, side, other, current_depth, candidate_range, previous)
+            output = _iteration_result(lines, current_depth, solved, position, passed, search, scoring_id,
+                                       candidate_range, legal_count)
             completed_at = monotonic()
             if completed_at >= deadline:
                 raise _SearchStopped("timeout")
-            completed, completed_depth = iteration, depth
-            solved = all(line.solved for line in completed)
-            if candidate_range is CandidateRange.BEST_MOVE:
-                best_index = max(range(len(iteration)), key=lambda index: iteration[index].utility)
-                completed = [iteration[best_index]]
-                moves.insert(0, moves.pop(best_index))
-            if on_checkpoint is not None:
-                last_checkpoint = _iteration_result(
-                    completed, depth, solved, position, passed, point_scoring, scoring_id, candidate_range, legal_count,
-                )
-                on_checkpoint(completed_at, last_checkpoint)
+            if not (search.wdl and not solved):
+                last = output
+                if metrics is not None:
+                    metrics.completed_ms = (completed_at - started) * 1000
+                if on_checkpoint is not None:
+                    on_checkpoint(completed_at, last)
             search.check_cancelled()
+            if exact_attempt:
+                if search.wdl and scoring_id != _WDL_SCORING:
+                    next_scale = _DISC_SCORING
+                    continue
+                break
             if solved:
                 break
+            nodes = search.nodes - before_nodes
+            if adaptive:
+                next_scale = _endgame_scale(
+                    empties=empties, depth=depth, last_ms=(completed_at - iteration_start) * 1000,
+                    nodes=nodes, previous_nodes=previous_nodes, time_left_ms=(deadline - completed_at) * 1000,
+                    legal_count=legal_count, master=master,
+                    allow_wdl=candidate_range is CandidateRange.BEST_MOVE and scoring_id is None,
+                )
+            previous_nodes = nodes
+            depth += 1
     except _SearchStopped as stop:
         status = stop.args[0]
+    finally:
+        if metrics is not None and search is not None:
+            search.export_metrics(metrics)
 
-    if status == "cancelled" and (not retain_completed_on_cancel or completed_depth is None):
-        return EngineResult(
-            (), "uncomputed", perspective, scoring_id or point_scoring, "search", status, None,
-            passed=passed, completeness="uncomputed",
-            candidate_range=candidate_range, legal_count=legal_count,
-        )
-    if completed_depth is None:
-        return EngineResult(
-            (Candidate(first.coordinate, 0),), "uncomputed", perspective, scoring_id or point_scoring,
-            "fallback", status, None, passed=passed, completeness="uncomputed",
-            candidate_range=candidate_range, legal_count=legal_count,
-        )
-
-    result = last_checkpoint or _iteration_result(
-        completed, completed_depth, solved, position, passed, point_scoring, scoring_id, candidate_range, legal_count,
-    )
+    if status == "cancelled" and not retain_completed_on_cancel:
+        last = None
+    if last is None:
+        return _fallback(position, candidate_range, requested, status, first, passed, legal_count)
     if status == "cancelled":
-        return replace(result, status="partial")
-    if status == "timeout" and result.status != "incomplete":
-        return replace(result, status="timeout")
-    return result
+        return replace(last, status="partial")
+    if status == "timeout" and last.status != "incomplete":
+        return replace(last, status="timeout")
+    return last

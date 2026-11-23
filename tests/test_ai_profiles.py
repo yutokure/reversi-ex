@@ -1,7 +1,7 @@
 from dataclasses import FrozenInstanceError, replace
 import unittest
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
+from reversi_ex.ai.profiles import EX_ENGINE_VERSION, EX_PROFILE_VERSION, DifficultyId, EngineId, resolve_profile
 
 
 class EngineProfileTest(unittest.TestCase):
@@ -11,7 +11,7 @@ class EngineProfileTest(unittest.TestCase):
             (DifficultyId.EASY, 200, 2, 200, 3, False),
             (DifficultyId.NORMAL, 400, 4, 400, 6, False),
             (DifficultyId.HARD, 1200, 6, 1200, 10, False),
-            (DifficultyId.VERY_HARD, 2400, 8, 2400, 18, True),
+            (DifficultyId.VERY_HARD, 2400, 12, 2400, 18, True),
             (DifficultyId.MASTER, 6000, None, 3000, None, True),
         )
         fingerprints = set()
@@ -26,6 +26,7 @@ class EngineProfileTest(unittest.TestCase):
                 )
                 self.assertEqual(ex.search_mode, "depth_capped" if depth else "time_iterative")
                 self.assertEqual((ex.book_enabled, ex.book_accuracy), (False, None))
+                self.assertEqual((ex.engine_version, ex.profile_version), (EX_ENGINE_VERSION, EX_PROFILE_VERSION))
                 self.assertEqual(
                     (native.engine_id, native.difficulty_id, native.budget_ms, native.level),
                     (EngineId.EGAROUCID, difficulty, native_budget, level),
@@ -33,8 +34,8 @@ class EngineProfileTest(unittest.TestCase):
                 self.assertEqual(native.search_mode, "level_capped" if level else "time_iterative")
                 self.assertEqual((native.book_enabled, native.book_accuracy), (book, 0 if book else None))
                 self.assertEqual(native.engine_version, "0c1b84ef12829b68b6d178deb35e2630e7ab5a18")
+                self.assertEqual(native.profile_version, 1)
                 for profile in (ex, native):
-                    self.assertEqual(profile.profile_version, 1)
                     fingerprints.add(profile.fingerprint)
         self.assertEqual(len(fingerprints), 12)
 
