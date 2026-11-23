@@ -1,7 +1,11 @@
 """Save and replay versioned study documents using the shared JSON writer."""
 
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
+from datetime import date
+from hashlib import sha256
 from pathlib import Path
+from time import time_ns
+from unicodedata import normalize
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile
 from reversi_ex.ai.result import Candidate, EngineResult
@@ -10,22 +14,40 @@ from reversi_ex.analysis.series import legal_candidates
 from reversi_ex.analysis.study_analysis import NodeEvaluation
 from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.application.match import MatchSession
-from reversi_ex.domain import Cell, Coordinate, Position, Victory
+from reversi_ex.domain import Cell, Coordinate, Mode, Position, Victory
 from reversi_ex.storage.json_files import read_json, write_json
 from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
-from reversi_ex.study import StudyDocument, StudyNode
+from reversi_ex.study import StudyDocument, StudyMetadata, StudyNode
 
 _SCHEMA_VERSION = 1
+_FIXED_STUDY = "study.rexstudy.json"
+_OLD_STUDY = "study.json"
+_STUDY_SUFFIX = ".rexstudy.json"
+
+_MODE_LABELS = {
+    Mode.NORMAL: "通常 normal",
+    Mode.CORNER_WALLS: "四隅壁 corner walls",
+    Mode.LEAST: "少数勝利 least",
+    Mode.RIVER64: "リバー river",
+    Mode.SANDBOX: "サンドボックス sandbox",
+    Mode.DUNGEON: "ダンジョン dungeon",
+}
+_VICTORY_LABELS = {Victory.MOST: "多数勝利 most discs", Victory.LEAST: "少数勝利 least discs"}
 
 
 def save_study(path: Path | str, document: StudyDocument) -> None:
     """Save the confirmed tree, cursor and effective settings in one replacement."""
+    write_json(path, _study_record(document))
+
+
+def _study_record(document: StudyDocument) -> dict:
     position = document.initial_position
     config = document.analysis_config
     profile = config.profile
     nodes = document.nodes
     mainline = document.mainline
-    write_json(path, {
+    metadata = document.metadata
+    return {
         "type": "study",
         "schema_version": _SCHEMA_VERSION,
         "rules_id": RULES_ID,
@@ -33,6 +55,8 @@ def save_study(path: Path | str, document: StudyDocument) -> None:
         "source_match_id": document.source_match_id,
         "mode": document.mode,
         "name": document.name,
+        "saved_at_ns": time_ns(),
+        "metadata": {**asdict(metadata), "played_on": metadata.played_on.isoformat() if metadata.played_on else None},
         "initial_position": {
             "board": serialize_legacy_board(position),
             "side_to_move": position.side_to_move.name.lower(),
@@ -54,7 +78,7 @@ def save_study(path: Path | str, document: StudyDocument) -> None:
             "scoring_id": config.scoring_id,
             "profile": {**asdict(profile), "fingerprint": profile.fingerprint},
         },
-    })
+    }
 
 
 def load_study(path: Path | str) -> StudyDocument:
@@ -64,6 +88,130 @@ def load_study(path: Path | str) -> StudyDocument:
         return _read_study(value)
     except KeyError as error:
         raise ValueError(f"Missing study field: {error.args[0]!r}.") from error
+
+
+@dataclass(frozen=True, slots=True)
+class StudySummary:
+    document_id: str
+    source_match_id: str | None
+    name: str
+    metadata: StudyMetadata
+    mode: Mode | None
+    victory: Victory
+    size: Coordinate
+    saved_at_ns: int
+
+    def matches(self, terms: tuple[str, ...]) -> bool:
+        if not terms:
+            return True
+        info = self.metadata
+        width, height = self.size
+        words = (
+            self.name, info.played_on.isoformat() if info.played_on else "", info.black_player, info.white_player,
+            *info.tags, info.memo, _VICTORY_LABELS[self.victory], self.victory.value, RULES_ID,
+            _MODE_LABELS.get(self.mode, ""), self.mode.value if self.mode is not None else "",
+            f"{width}×{height}", f"{width}x{height}",
+        )
+        searchable = _normalize_text(" ".join(words))
+        return all(term in searchable for term in terms)
+
+
+class StudyLibrary:
+    """Use the study document ID for durable saves and the match ID for lookup."""
+
+    def __init__(self, save_dir: Path | str) -> None:
+        self._root = Path(save_dir)
+        self._archive = self._root / "studies"
+        self._fixed = (self._root / _FIXED_STUDY, self._root / _OLD_STUDY)
+
+    def _path(self, document_id: str) -> Path:
+        identity = sha256(_nonempty_text(document_id, "document ID").encode("utf-8")).hexdigest()
+        return self._archive / (identity + _STUDY_SUFFIX)
+
+    def _read_entry(self, path: Path) -> tuple[StudySummary, dict] | None:
+        try:
+            record = _object(read_json(path), "study document")
+            return _study_summary(record, path), record
+        except (OSError, KeyError, ValueError):
+            return None
+
+    def save(self, document: StudyDocument) -> Path:
+        """Preserve the outgoing fixed-slot study, then update the current one."""
+        path = self._path(document.document_id)
+        fixed = self._fixed[0]
+        previous = self._read_entry(fixed)
+        if previous is not None and previous[0].document_id != document.document_id:
+            summary, old_record = previous
+            old_path = self._path(summary.document_id)
+            if not old_path.exists():
+                # Validate the full tree before adopting an old compatibility record.
+                _read_study(old_record)
+                write_json(old_path, {**old_record, "saved_at_ns": summary.saved_at_ns})
+        record = _study_record(document)
+        write_json(path, record)
+        write_json(fixed, record)
+        return path
+
+    def load(self, document_id: str) -> StudyDocument:
+        path = self._path(document_id)
+        try:
+            study = load_study(path)
+        except FileNotFoundError:
+            for slot in self._fixed:
+                previous = self._read_entry(slot)
+                if previous is not None and previous[0].document_id == document_id:
+                    return _read_study(previous[1])
+            raise FileNotFoundError(f"No saved study with ID {document_id!r}.") from None
+        if study.document_id != document_id:
+            raise ValueError("Saved study does not match its library entry.")
+        return study
+
+    def search(self, query: str = "", *, source_match_id: str | None = None) -> tuple[StudySummary, ...]:
+        terms = tuple(_normalize_text(query).split())
+        entries: dict[str, StudySummary] = {}
+        for path in self._archive.glob(f"*{_STUDY_SUFFIX}"):
+            saved = self._read_entry(path)
+            if saved is not None and self._path(saved[0].document_id) == path:
+                entries[saved[0].document_id] = saved[0]
+        for path in self._fixed:
+            saved = self._read_entry(path)
+            if saved is not None:
+                entries.setdefault(saved[0].document_id, saved[0])
+        return tuple(sorted(
+            (entry for entry in entries.values() if entry.matches(terms)
+             and (source_match_id is None or entry.source_match_id == source_match_id)),
+            key=lambda entry: (-entry.saved_at_ns, entry.document_id),
+        ))
+
+    def open_for_match(self, match_id: str) -> StudyDocument | None:
+        entries = self.search(source_match_id=_nonempty_text(match_id, "match ID"))
+        if not entries:
+            return None
+        study = self.load(entries[0].document_id)
+        if study.source_match_id != match_id:
+            raise ValueError("Saved study no longer matches its source match.")
+        return study
+
+
+def _normalize_text(value: str) -> str:
+    return normalize("NFKC", value).casefold()
+
+
+def _study_summary(value: dict, path: Path) -> StudySummary:
+    _check_header(value)
+    source = value["source_match_id"]
+    position = _read_position(value["initial_position"])
+    name = value["name"]
+    if not isinstance(name, str):
+        raise ValueError("Study name must be text.")
+    saved_at = value.get("saved_at_ns")
+    return StudySummary(
+        _nonempty_text(value["document_id"], "document ID"),
+        None if source is None else _nonempty_text(source, "source match ID"),
+        name, _read_metadata(value), None if value.get("mode") is None else Mode(value["mode"]),
+        position.victory, (position.topology.width, position.topology.height),
+        path.stat().st_mtime_ns if saved_at is None else _integer(saved_at, "save timestamp"),
+    )
 
 
 def save_study_analysis(
@@ -168,6 +316,12 @@ def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation
         score=_score(saved["score"]), passed=None if passed is None else Cell(passed),
         bound=_optional_text(saved["bound"], "bound"), completeness=_optional_text(saved["completeness"], "completeness"),
     )
+    asset_id = _nonempty_text(item["asset_id"], "asset identity")
+    result_asset_id = _optional_text(saved.get("asset_id"), "result asset identity")
+    if result_asset_id is not None:
+        if result_asset_id != asset_id:
+            raise ValueError("Result asset identity does not match the analysis entry.")
+        kwargs["asset_id"] = result_asset_id
     if "all_candidates" in saved:
         from reversi_ex.ai.native import NativeResult
 
@@ -192,7 +346,7 @@ def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation
     return NodeEvaluation(
         node_id, node.position.position_hash, _read_profile(item["profile"]),
         _optional_text(item["requested_scoring_id"], "requested scoring policy"),
-        RULES_ID, _nonempty_text(item["asset_id"], "asset identity"), result,
+        RULES_ID, asset_id, result,
     )
 
 
@@ -202,11 +356,34 @@ def _score(value: object) -> int:
     return value
 
 
-def _read_study(value: dict) -> StudyDocument:
+def _check_header(value: dict) -> None:
     if value["type"] != "study" or _integer(value["schema_version"], "schema_version") != _SCHEMA_VERSION:
         raise ValueError("Unsupported study document type or schema version.")
     if value["rules_id"] != RULES_ID:
         raise ValueError("Unsupported study rules version.")
+
+
+def _read_metadata(value: dict) -> StudyMetadata:
+    if "metadata" not in value:
+        return StudyMetadata()
+    data = _object(value["metadata"], "study metadata")
+    played_on = data["played_on"]
+    if played_on is not None:
+        if not isinstance(played_on, str):
+            raise ValueError("Study date must use YYYY-MM-DD.")
+        parsed = date.fromisoformat(played_on)
+        if parsed.isoformat() != played_on:
+            raise ValueError("Study date must use YYYY-MM-DD.")
+    else:
+        parsed = None
+    return StudyMetadata(
+        played_on=parsed, black_player=data["black_player"], white_player=data["white_player"],
+        tags=tuple(_array(data["tags"], "study tags")), memo=data["memo"],
+    )
+
+
+def _read_study(value: dict) -> StudyDocument:
+    _check_header(value)
     initial_position = _read_position(value["initial_position"])
     analysis = _object(value["analysis"], "analysis")
     config = AnalysisConfig(
@@ -222,6 +399,7 @@ def _read_study(value: dict) -> StudyDocument:
         "analysis_config": config,
         "analysis_revision": _integer(analysis["revision"], "analysis revision"),
         "mode": value.get("mode"),
+        "metadata": _read_metadata(value),
     }
     moves = tuple(
         _coordinate(action["move"])

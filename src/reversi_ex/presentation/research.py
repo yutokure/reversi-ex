@@ -1,7 +1,7 @@
 """Research controls embeddable beside the shared Pygame board."""
 
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -14,7 +14,7 @@ from reversi_ex.analysis.export import export_analysis_csv
 from reversi_ex.analysis.series import evaluation_series, improvements, legal_candidates, score_for, score_unit
 from reversi_ex.domain import Cell, Coordinate, count_discs, resolve_turn
 from reversi_ex.storage.legacy_board import parse_legacy_board
-from reversi_ex.storage.study_records import load_study, load_study_analysis, save_study, save_study_analysis
+from reversi_ex.storage.study_records import StudyLibrary, load_study, load_study_analysis, save_study_analysis
 from reversi_ex.study import StudyDocument, StudyOrigin
 from reversi_ex.study.openings import OpeningTable
 from reversi_ex.study.standard import (
@@ -25,12 +25,22 @@ from reversi_ex.study.standard import (
 from . import palette
 from .board_view import BoardGeometry, draw_board, square_name
 from .research_graph import draw_graph
+from .research_library import ResearchLibraryView
 from .table_view import DIFFICULTY_LABELS
 from .widgets import Skin
 
 
 _STUDY_FILE = "study.rexstudy.json"
 _IMPORT_FILES = {"transcript": "transcript.txt", "position": "position.txt", "legacy": "board.txt"}
+
+
+@dataclass(slots=True)
+class _TextEntry:
+    field: str
+    text: str
+    apply: Callable[[str], None]
+    composition: str = ""
+    select_all: bool = False
 
 
 class ResearchPanel:
@@ -65,9 +75,9 @@ class ResearchPanel:
         self._series = ()
         self._improvements = ()
         self._pending_import: StudyDocument | None = None
-        self._annotation_buffer: str | None = None
-        self._annotation_node: int | None = None
-        self._composition = ""
+        self._entry: _TextEntry | None = None
+        self._library = StudyLibrary(self._save_dir)
+        self._library_view = ResearchLibraryView(self._library, document)
         self.notice = ""
         try:
             self.analysis.restore(load_study_analysis(self._cache_path, document))
@@ -103,8 +113,8 @@ class ResearchPanel:
         self._auto_for = self._selection
         self._pv_due = None
         self.analysis.stop()
-        if self._annotation_buffer is not None:
-            self._end_annotation(save=False)
+        if self._entry is not None:
+            self._end_text(save=False)
 
     def select_node(self, node_id: int) -> None:
         self.document.select_node(node_id)
@@ -198,14 +208,21 @@ class ResearchPanel:
             self.notice = str(exc)
 
     def save(self) -> None:
-        save_study(self._save_dir / _STUDY_FILE, self.document)
+        if self._entry is not None and not self._end_text(save=True):
+            raise ValueError(self.notice)
+        path = self._library.save(self.document)
         save_study_analysis(self._cache_path, self.document, self.analysis.evaluations)
-        self.notice = str(self._save_dir / _STUDY_FILE)
+        if self._tab == "library":
+            self._library_view.refresh()
+        self.notice = str(path)
 
     def _prepare_import(self, kind: str) -> None:
         self._pending_import = None
         if kind == "study":
-            self._pending_import = load_study(self._save_dir / _STUDY_FILE)
+            try:
+                self._pending_import = load_study(self._save_dir / _STUDY_FILE)
+            except FileNotFoundError:
+                self._pending_import = load_study(self._save_dir / "study.json")
             return
         file = self._save_dir / _IMPORT_FILES[kind]
         text = file.read_text(encoding="utf-8-sig")
@@ -220,6 +237,12 @@ class ResearchPanel:
             candidate = self._pending_import
             self._on_open(candidate)
             self._pending_import = None
+
+    def _open_library_study(self, document_id: str) -> None:
+        if self._on_open is not None:
+            # The active document may contain unsaved changes since its last save.
+            if document_id != self.document.document_id:
+                self._on_open(self._library.load(document_id))
 
     def _export(self, kind: str, skin: Skin) -> None:
         self._save_dir.mkdir(parents=True, exist_ok=True)
@@ -249,34 +272,55 @@ class ResearchPanel:
         self._auto_for = self._selection
 
     def _start_annotation(self) -> None:
-        self._annotation_buffer = self.document.selected_node.annotation
-        self._annotation_node = self.document.selected_node.node_id
-        self._composition = ""
+        node = self.document.selected_node
+        self._start_text("annotation", node.annotation, lambda text: self.document.set_annotation(text, node_id=node.node_id))
+
+    def _start_text(self, field: str, text: str, apply: Callable[[str], None]) -> None:
+        if self._entry is not None:
+            if self._entry.field == field or not self._end_text(save=True):
+                return
+        self._entry = _TextEntry(field, text, apply)
         pygame.key.start_text_input()
 
-    def _end_annotation(self, *, save: bool) -> None:
-        if save and self._annotation_buffer is not None:
-            self.document.set_annotation(self._annotation_buffer, node_id=self._annotation_node)
-        self._annotation_buffer = None
-        self._annotation_node = None
-        self._composition = ""
+    def _end_text(self, *, save: bool) -> bool:
+        if self._entry is None:
+            return True
+        if save:
+            try:
+                self._entry.apply(self._entry.text)
+            except (OSError, ValueError) as exc:
+                self.notice = str(exc)
+                return False
+            self.notice = ""
+        self._entry = None
         pygame.key.stop_text_input()
+        return True
+
+    def _editing_value(self, field: str) -> str | None:
+        entry = self._entry
+        if entry is None or entry.field != field:
+            return None
+        return entry.text.replace("\n", " ") + entry.composition + (" ▏" if not entry.select_all else " ▌")
 
     def handle(self, event: pygame.event.Event) -> bool:
-        """Consume active annotation input and research-level Escape actions."""
-        if self._annotation_buffer is not None:
+        """Consume text-editing input and research-level Escape actions."""
+        if (entry := self._entry) is not None:
             if event.type == pygame.TEXTEDITING:
-                self._composition = event.text
+                entry.composition = event.text
             elif event.type == pygame.TEXTINPUT:
-                self._annotation_buffer += event.text
-                self._composition = ""
+                entry.text = event.text if entry.select_all else entry.text + event.text
+                entry.select_all = False
+                entry.composition = ""
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
-                    self._end_annotation(save=False)
-                elif event.key == pygame.K_RETURN and not self._composition:
-                    self._end_annotation(save=True)
-                elif event.key == pygame.K_BACKSPACE and not self._composition:
-                    self._annotation_buffer = self._annotation_buffer[:-1]
+                    self._end_text(save=False)
+                elif event.key == pygame.K_RETURN and not entry.composition:
+                    self._end_text(save=True)
+                elif event.key == pygame.K_BACKSPACE and not entry.composition:
+                    entry.text = "" if entry.select_all else entry.text[:-1]
+                    entry.select_all = False
+                elif event.key == pygame.K_a and getattr(event, "mod", 0) & pygame.KMOD_CTRL:
+                    entry.select_all = True
             else:
                 return False
             return True
@@ -299,21 +343,34 @@ class ResearchPanel:
         t = skin.language
         self._buttons(surface, skin, bounds, 0, (
             ("analysis", t("解析", "Analysis"), lambda: self._set_tab("analysis")),
-            ("timeline", t("形勢・棋譜", "Graph and moves"), lambda: self._set_tab("timeline")),
+            ("timeline", t("形勢・棋譜", "Timeline"), lambda: self._set_tab("timeline")),
             ("files", t("保存・入出力", "Study files"), lambda: self._set_tab("files")),
+            ("library", t("研究一覧", "Library"), lambda: self._set_tab("library")),
         ), selected=self._tab)
         if self._tab == "analysis":
             self._draw_analysis(surface, skin, bounds)
         elif self._tab == "timeline":
             self._draw_timeline(surface, skin, bounds)
-        else:
+        elif self._tab == "files":
             self._draw_files(surface, skin, bounds)
+        else:
+            self._library_view.draw(
+                surface, skin, bounds, save=lambda: self._run(self.save),
+                open_study=(lambda identity: self._run(lambda: self._open_library_study(identity)))
+                if self._on_open is not None else None,
+                edit=self._start_text, editing_value=self._editing_value,
+                finish_edit=lambda: self._end_text(save=True),
+            )
         if self.notice:
             skin.text(surface, self.notice, (bounds.x, bounds.bottom - 20), size=14, width=bounds.width)
 
     def _set_tab(self, tab: str) -> None:
+        if self._entry is not None:
+            self._end_text(save=False)
         self._tab = tab
         self.notice = ""
+        if tab == "library":
+            self._run(self._library_view.refresh)
 
     def _buttons(self, surface, skin, area, offset, choices, *, selected=None):
         width = (area.width - 5 * (len(choices) - 1)) // len(choices)
@@ -486,13 +543,10 @@ class ResearchPanel:
                  lambda: setattr(self, "_improvement_page", self._improvement_page + 1), len(self._improvements) > 1),
             ))
         self._draw_branch_actions(surface, skin, area, 261)
-        note = self._annotation_buffer
-        label = (
-            note + self._composition + "▏" if note is not None
-            else self.document.selected_node.annotation or t("注釈を入力", "Add annotation")
-        )
+        note = self._editing_value("annotation")
+        label = note if note is not None else self.document.selected_node.annotation or t("注釈を入力", "Add annotation")
         self._buttons(surface, skin, area, 326, (
-            ("annotation", label, self._start_annotation if note is None else lambda: self._end_annotation(save=True)),
+            ("annotation", label, self._start_annotation if note is None else lambda: self._end_text(save=True)),
         ))
         branch_count = len(self.document.nodes) - len(self.document.mainline)
         if branch_count:

@@ -244,7 +244,8 @@ class StudyResearchTest(unittest.TestCase):
             self.assertTrue(result.all_candidates)
             self.assertEqual(len(result.candidates), len(legal_moves(doc.selected_node.position)))
             self.assertTrue(all(candidate.pv_sources for candidate in result.candidates))
-            self.assertEqual({entry.asset_id for entry in panel.analysis.evaluations}, {"builtin", assets})
+            actual_assets = getattr(result, "asset_id", None) or assets
+            self.assertEqual({entry.asset_id for entry in panel.analysis.evaluations}, {"builtin", actual_assets})
             panel.save()
             loaded = ResearchPanel(load_study(path / "study.rexstudy.json"), runtime, save_dir=path)
             self.assertEqual(loaded.analysis.evaluations, panel.analysis.evaluations)

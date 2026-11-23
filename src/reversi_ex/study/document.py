@@ -1,6 +1,7 @@
 """Own a study tree independently of the live match and analysis jobs."""
 
 from dataclasses import dataclass, replace
+from datetime import date
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -10,6 +11,8 @@ from reversi_ex.application.match import MatchEnded, MatchSession, MoveApplied, 
 from reversi_ex.domain import (
     MODE_DEFINITIONS, Cell, Color, Coordinate, MatchResult, Mode, Position, Victory, apply_move, resolve_turn,
 )
+
+from .metadata import StudyMetadata
 
 if TYPE_CHECKING:
     from reversi_ex.application.game import GameSession
@@ -65,6 +68,7 @@ class StudyDocument:
         document_id: str | None = None,
         analysis_revision: int = 0,
         mode: Mode | None = None,
+        metadata: StudyMetadata | None = None,
     ) -> None:
         if document_id is not None and (not isinstance(document_id, str) or not document_id.strip()):
             raise ValueError("A study document ID must be non-empty text.")
@@ -80,6 +84,7 @@ class StudyDocument:
         self._validate_analysis_config(analysis_config)
 
         self.name = name
+        self.set_metadata(StudyMetadata(played_on=date.today()) if metadata is None else metadata)
         self._document_id = uuid4().hex if document_id is None else document_id
         self._source_match_id: str | None = None
         self._mode = None if mode is None else Mode(mode)
@@ -107,12 +112,13 @@ class StudyDocument:
         document_id: str | None = None,
         analysis_revision: int = 0,
         mode: Mode | None = None,
+        metadata: StudyMetadata | None = None,
     ) -> "StudyDocument":
         """Copy the public rule history, selecting the source's displayed board."""
         document = cls(
             session.initial_position, name=name, analysis_profile=analysis_profile,
             analysis_config=analysis_config, document_id=document_id,
-            analysis_revision=analysis_revision, mode=getattr(session, "mode", mode),
+            analysis_revision=analysis_revision, mode=getattr(session, "mode", mode), metadata=metadata,
         )
         document._source_match_id = session.match_id
         displayed_sequence = session.displayed.sequence
@@ -168,6 +174,15 @@ class StudyDocument:
         if not isinstance(name, str):
             raise ValueError("Study name must be text.")
         self._name = name
+
+    @property
+    def metadata(self) -> StudyMetadata:
+        return self._metadata
+
+    def set_metadata(self, metadata: StudyMetadata) -> None:
+        if not isinstance(metadata, StudyMetadata):
+            raise ValueError("Study metadata is invalid.")
+        self._metadata = metadata
 
     @property
     def initial_position(self) -> Position:
