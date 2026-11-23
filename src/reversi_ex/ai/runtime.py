@@ -213,7 +213,7 @@ class SearchRuntime:
         self._replies: dict[str, SearchReply] = {}
         self._active: _Job | None = None
         self._preparations: dict[tuple[SearchKind, str], SearchRequest] = {}
-        self._warm_failures: dict[bool, str] = {}
+        self._warm_failures: dict[EngineProfile, str] = {}
         self._warming: _Job | None = None
         self._prepared_only = False
         self._releasing_native = False
@@ -245,20 +245,18 @@ class SearchRuntime:
         with self._condition:
             if self._closed:
                 return "cancelled"
-            book = profile.book_enabled
             if retry:
-                self._warm_failures.pop(book, None)
-            ready = self._warming is None and not self._releasing_native and self._native.ready_for(profile)
+                self._warm_failures.pop(profile, None)
+            status = self._native_preparation_status(profile)
             owner = self._owner(request)
-            if ready or book not in self._warm_failures:
+            if status in (None, "native_preparing"):
                 if self._preparations.get(owner) != request or retry:
                     self._supersede(request)
                     self._preparations[owner] = request
                     self._reschedule()
-                return None if ready else "native_preparing"
-            if self._release_preparation(request):
+            elif self._release_preparation(request):
                 self._reschedule()
-            return self._warm_failures[book]
+            return status
 
     def native_asset_id(self, profile: EngineProfile) -> str | None:
         """Return a verified asset ID only while the installed resources still match."""
@@ -281,10 +279,17 @@ class SearchRuntime:
             self._active.discard = True
             self._active.stopped.set()
 
+    def _native_preparation_status(self, profile: EngineProfile) -> str | None:
+        # Called under the condition. A bridge being warmed or reaped cannot prove readiness.
+        if self._warming is None and not self._releasing_native and self._native.ready_for(profile):
+            self._warm_failures.pop(profile, None)
+            return None
+        return self._warm_failures.get(profile, "native_preparing")
+
     def _working_preparations(self) -> tuple[SearchRequest, ...]:
         return tuple(
             request for request in self._preparations.values()
-            if request.profile.book_enabled not in self._warm_failures
+            if request.profile not in self._warm_failures or self._native_preparation_status(request.profile) is None
         )
 
     @staticmethod
@@ -402,19 +407,21 @@ class SearchRuntime:
                         self._releasing_native = True
                         break
                     if job is not None:
-                        if job.needs_native_ready and not self._native.ready_for(job.request.profile):
-                            failure = self._warm_failures.get(job.request.profile.book_enabled)
-                            if failure is None:
-                                self._warming = _Job(job.request)
-                                job = None
-                                break
-                            del self._pending[job.request.job_id]
-                            self._replies[job.request.job_id] = SearchReply(job.request, failure)
-                            continue
+                        if job.needs_native_ready:
+                            status = self._native_preparation_status(job.request.profile)
+                            if status is not None:
+                                if status == "native_preparing":
+                                    self._warming = _Job(job.request)
+                                    job = None
+                                    break
+                                del self._pending[job.request.job_id]
+                                self._replies[job.request.job_id] = SearchReply(job.request, status)
+                                continue
                         del self._pending[job.request.job_id]
                         self._active = job
                         break
-                    if preparation is not None and not self._native.ready_for(preparation.profile):
+                    if (preparation is not None
+                            and self._native_preparation_status(preparation.profile) == "native_preparing"):
                         self._warming = _Job(preparation)
                         break
                     # A ready higher-priority request keeps the slot until its owner claims or cancels it.
@@ -490,12 +497,15 @@ class SearchRuntime:
             status = "launch_failed"
         with self._condition:
             cancelled = preparation.stopped.is_set()
-            if not cancelled:
-                if status is not None:
-                    self._warm_failures[profile.book_enabled] = status
-                self._prepared_only = status is None
             self._warming = None
             self._releasing_native = cancelled
+            if not cancelled:
+                if status is not None:
+                    self._warm_failures[profile] = status
+                else:
+                    for failed_profile in tuple(self._warm_failures):
+                        self._native_preparation_status(failed_profile)
+                self._prepared_only = status is None
         if cancelled:
             # A last-moment invalidation can arrive after the bridge reports ready.
             self._native.close()
@@ -509,16 +519,21 @@ class SearchRuntime:
         ready = context.Event()
         stopped = context.Event()
         process = context.Process(target=_ex_worker, args=(job.request, resolution, ready, stopped, child))
-        checkpoint = None
+        checkpoint: tuple[float, EngineResult] | None = None
 
-        def stopped_reply() -> SearchReply:
-            if checkpoint is not None and checkpoint.result is not None and checkpoint.has_checkpoint():
-                return SearchReply(job.request, "partial", replace(checkpoint.result, status="partial"))
-            return SearchReply(job.request, "cancelled")
+        def interrupted_reply() -> SearchReply:
+            cutoff = job.checkpoint_cutoff
+            if cutoff is None and job.stopped.is_set():
+                return SearchReply(job.request, "cancelled")
+            if checkpoint is not None and (cutoff is None or checkpoint[0] <= cutoff):
+                status = "timeout" if cutoff is None else "partial"
+                return SearchReply(job.request, status, replace(checkpoint[1], status=status))
+            return SearchReply(job.request, "timeout" if cutoff is None else "cancelled")
 
         with parent, child:
             try:
-                startup_by = monotonic() + _EX_STARTUP_TIMEOUT
+                started_at = monotonic()
+                startup_by = started_at + _EX_STARTUP_TIMEOUT
                 process.start()
                 child.close()
                 reap_by = None
@@ -529,7 +544,7 @@ class SearchRuntime:
                         stopped.set()
                         cancel_by = now + _STOP_GRACE
                     if cancel_by is not None and now >= cancel_by:
-                        return stopped_reply()
+                        return interrupted_reply()
                     if reap_by is None:
                         if ready.is_set():
                             # The engine owns its soft deadline and returns a completed iteration.
@@ -537,22 +552,31 @@ class SearchRuntime:
                         elif now >= startup_by:
                             return SearchReply(job.request, "startup_timeout")
                     if reap_by is not None and now >= reap_by:
-                        return (stopped_reply() if job.checkpoint_cutoff is not None
-                                else SearchReply(job.request, "timeout"))
+                        return interrupted_reply()
                     if parent.poll(0.005):
                         try:
-                            completed_at, reply = parent.recv()
+                            message = parent.recv()
                         except EOFError:
+                            message = None
+                        received_at = monotonic()
+                        if ((reap_by is not None and received_at >= reap_by)
+                                or (cancel_by is not None and received_at >= cancel_by)):
+                            return interrupted_reply()
+                        if message is None:
                             if job.checkpoint_cutoff is not None:
-                                return stopped_reply()
+                                return interrupted_reply()
                             return SearchReply(job.request, "failed", error="EX worker exited without a reply.")
+                        completed_at, reply = message
                         if reply.request != job.request:
                             return SearchReply(job.request, "failed", error="EX worker returned the wrong request.")
                         cutoff = job.checkpoint_cutoff
                         if completed_at is None:
-                            return stopped_reply() if cutoff is not None else reply
-                        if cutoff is None or completed_at <= cutoff:
-                            checkpoint = reply
+                            return interrupted_reply() if cutoff is not None else reply
+                        if (reply.result is not None and reply.has_checkpoint()
+                                and started_at <= completed_at <= received_at
+                                and (cutoff is None or completed_at <= cutoff)
+                                and (checkpoint is None or completed_at > checkpoint[0])):
+                            checkpoint = completed_at, reply.result
             finally:
                 if process.pid is not None:
                     process.join(0.02)

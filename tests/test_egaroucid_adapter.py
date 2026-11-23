@@ -409,6 +409,67 @@ if stay_open:
                     self.assertEqual(wait_for_runtime_reply(runtime, request).status, "complete")
                 self.assertEqual(events, ["warm", game, current, queued])
 
+    def test_verified_book_warm_supersedes_a_failure_for_a_book_off_reservation(self):
+        board = position()
+        book_off = profile(DifficultyId.NORMAL)
+        failed = native_request(board, book_off)
+        incompatible = native_request(board, profile(DifficultyId.HARD), owner="other-study")
+        book_on = native_request(board, profile(DifficultyId.MASTER), SearchKind.FULL_ANALYSIS)
+        high = native_request(board, book_off, SearchKind.GAME, "match")
+        queued = native_request(board, resolve_profile("ex", "normal"))
+
+        for claim in (True, False):
+            with self.subTest(claim=claim), TemporaryDirectory() as folder:
+                root = Path(folder)
+                lock, _ = self.pinned_files(root)
+                exe = root / "test.exe"
+                exe.touch()
+                hello = READY | {"levels": [6, 18]}
+                with (patch.object(native, "_ASSET_LOCK_PATH", lock), self.bridge(verify=True, hello=hello) as children,
+                      self.assert_runtime(exe) as runtime):
+                    real_warm = runtime._native.warm
+                    lower_started = Event()
+                    order = []
+
+                    def execute(request, *_):
+                        order.append(request)
+                        if request == queued:
+                            lower_started.set()
+                        if request == high:
+                            self.assertIsNone(children[0].poll())
+                        elif not claim:
+                            self.assertIsNotNone(children[0].poll())
+                        return SearchReply(request, "complete")
+
+                    with (patch.object(runtime._native, "warm", side_effect=["startup_timeout", "unsupported_level"])
+                          as warm,
+                          patch("reversi_ex.ai.runtime._guarded_search", side_effect=execute),
+                          patch.object(runtime, "_run_ex", side_effect=lambda job, _: execute(job.request))):
+                        self.assertEqual(wait_for_native(runtime, failed), "startup_timeout")
+                        self.assertEqual(wait_for_native(runtime, incompatible), "unsupported_level")
+                        warm.side_effect = real_warm
+                        self.assertIsNone(wait_for_native(runtime, book_on))
+                        self.assertIsNotNone(runtime.native_asset_id(book_off))
+                        with runtime._condition:
+                            self.assertIsNone(runtime.prepare_native(high))
+                            self.assertEqual(runtime.prepare_native(incompatible), "unsupported_level")
+                            runtime.cancel(book_on)
+                            self.assertTrue(runtime.submit(queued))
+                        self.assertFalse(lower_started.wait(0.05))
+                        self.assertIsNone(children[0].poll())
+                        if claim:
+                            self.assertTrue(runtime.submit(high))
+                            self.assertEqual(wait_for_runtime_reply(runtime, high).status, "complete")
+                        else:
+                            runtime.cancel(high)
+                        self.assertEqual(wait_for_runtime_reply(runtime, queued).status, "complete")
+                        self.assertEqual(order, [high, queued] if claim else [queued])
+                        self.assertEqual(warm.call_count, 3)
+                        if not claim:
+                            warm.side_effect = ["launch_failed"]
+                            self.assertEqual(wait_for_native(runtime, high), "launch_failed")
+                            self.assertEqual(warm.call_count, 4)
+
     def test_ex_replacement_preempts_stale_current_preparation(self):
         board = position()
         current = native_request(board, profile(DifficultyId.VERY_HARD))
