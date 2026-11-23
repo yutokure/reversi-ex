@@ -3,7 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 
-from reversi_ex.ai.result import Candidate, EngineResult
+from reversi_ex.ai.result import Candidate, EngineResult, ExCandidate
 from reversi_ex.domain import Cell, Color, IllegalMove, Position, Victory, apply_move, resolve_turn
 from reversi_ex.study import StudyDocument
 
@@ -20,7 +20,51 @@ _UNITS = {
 
 
 def score_unit(result: EngineResult) -> str:
-    return _UNITS.get(result.value_kind, result.value_kind)
+    return _score_unit(result.value_kind)
+
+
+def _score_unit(value_kind: str) -> str:
+    if value_kind == "terminal_line_disc_difference":
+        return "discs"
+    return _UNITS.get(value_kind, value_kind)
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateEvaluation:
+    score: int
+    value_kind: str
+    unit: str
+    perspective: Color
+    scoring_id: str
+    source: str
+    status: str
+    depth: int | None
+    bound: str | None
+    completeness: str | None
+    asset_id: str | None
+    mpc_percent: float | None
+    pv_sources: tuple[str, ...]
+
+
+def candidate_evaluation(result: EngineResult, candidate: Candidate) -> CandidateEvaluation:
+    """Resolve a candidate's score and PV metadata, including older root-typed results."""
+    kind = getattr(candidate, "value_kind", result.value_kind)
+    source = getattr(candidate, "source", result.source)
+    return CandidateEvaluation(
+        score=candidate.score,
+        value_kind=kind,
+        unit=_score_unit(kind),
+        perspective=result.perspective,
+        scoring_id=getattr(candidate, "scoring_id", result.scoring_id),
+        source=source,
+        status="complete" if isinstance(candidate, ExCandidate) else getattr(candidate, "status", result.status),
+        depth=getattr(candidate, "depth", result.depth),
+        bound=getattr(candidate, "bound", result.bound),
+        completeness=getattr(candidate, "completeness", result.completeness),
+        asset_id=getattr(candidate, "asset_id", result.asset_id),
+        mpc_percent=getattr(candidate, "mpc_percent", getattr(result, "mpc_percent", None)),
+        pv_sources=getattr(candidate, "pv_sources", (source,) * len(candidate.pv)),
+    )
 
 
 def score_for(score: int, perspective: Color, view: Color) -> int:
@@ -141,12 +185,13 @@ def improvements(document: StudyDocument, evaluations: tuple[NodeEvaluation, ...
         actual = next((candidate for candidate in candidates if candidate.move == played), None)
         if actual is None or best.move == played:
             continue
+        best_value, actual_value = (candidate_evaluation(result, candidate) for candidate in (best, actual))
         if any(
-            getattr(candidate, "bound", result.bound) != result.bound
-            or getattr(candidate, "depth", None) not in (None, result.depth)
-            or getattr(candidate, "source", None) not in (None, result.source)
-            or getattr(candidate, "mpc_percent", None) != getattr(result, "mpc_percent", None)
-            for candidate in (best, actual)
+            value.value_kind != result.value_kind or value.scoring_id != result.scoring_id
+            or value.bound != result.bound or value.depth not in (None, result.depth)
+            or value.source != result.source or value.completeness != result.completeness
+            or value.asset_id != result.asset_id or value.mpc_percent != getattr(result, "mpc_percent", None)
+            for value in (best_value, actual_value)
         ):
             continue
         mover = resolve_turn(node.position).position.side_to_move

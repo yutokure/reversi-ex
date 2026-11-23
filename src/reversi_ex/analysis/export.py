@@ -6,7 +6,7 @@ from pathlib import Path
 from reversi_ex.domain import Cell, Color, Coordinate
 from reversi_ex.study import StudyDocument
 
-from .series import legal_candidates, score_for, score_unit
+from .series import candidate_evaluation, legal_candidates, score_for, score_unit
 from .study_analysis import NodeEvaluation
 
 
@@ -42,20 +42,18 @@ def export_analysis_csv(
                 document.document_id, node.node_id, entry.position_hash, entry.rules_id, node.position.victory.value,
                 profile.engine_id.value, profile.engine_version, entry.asset_id, profile.difficulty_id.value,
                 profile.fingerprint, profile.budget_ms, profile.book_enabled, entry.requested_scoring_id,
-                result.scoring_id, result.value_kind, score_unit(result), view.name.lower(), result.source,
-                result.status,
             )
             for rank, candidate in enumerate(legal_candidates(node.position, result), 1):
+                value = candidate_evaluation(result, candidate)
                 writer.writerow((
-                    *metadata[:-2], getattr(candidate, "source", result.source), result.status,
-                    getattr(candidate, "depth", result.depth), getattr(candidate, "bound", result.bound),
-                    getattr(candidate, "completeness", result.completeness), getattr(candidate, "mpc_percent", None),
-                    rank, _coordinate(candidate.move), score_for(candidate.score, result.perspective, view),
-                    " ".join(map(_coordinate, candidate.pv)),
-                    " ".join(getattr(candidate, "pv_sources", (result.source,) * len(candidate.pv))),
+                    *metadata, value.scoring_id, value.value_kind, value.unit, view.name.lower(), value.source,
+                    value.status, value.depth, value.bound, value.completeness, value.mpc_percent,
+                    rank, _coordinate(candidate.move), score_for(value.score, value.perspective, view),
+                    " ".join(map(_coordinate, candidate.pv)), " ".join(value.pv_sources),
                 ))
             if result.score is not None:
                 writer.writerow((
-                    *metadata, result.depth, result.bound, result.completeness, getattr(result, "mpc_percent", None),
+                    *metadata, result.scoring_id, result.value_kind, score_unit(result), view.name.lower(), result.source,
+                    result.status, result.depth, result.bound, result.completeness, getattr(result, "mpc_percent", None),
                     None, None, score_for(result.score, result.perspective, view), None, None,
                 ))

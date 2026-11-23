@@ -9,6 +9,7 @@ from unittest.mock import patch
 from reversi_ex.ai.profiles import resolve_profile
 from reversi_ex.ai.runtime import RULES_ID
 from reversi_ex.ai.search import search_ex
+from reversi_ex.analysis.series import candidate_evaluation
 from reversi_ex.analysis.study_analysis import NodeEvaluation
 from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.application.match import MatchSession
@@ -171,3 +172,30 @@ class StudyRecordsTest(unittest.TestCase):
         save_study_analysis(cache_path, loaded, ())
         self.assertEqual(load_study_analysis(cache_path, loaded), ())
         self.assertEqual(self.path.read_bytes(), saved_tree)
+
+    def test_mixed_ex_scores_round_trip_and_legacy_v1_cache_remains_readable(self):
+        profile = resolve_profile("ex", "very_easy")
+        document = StudyDocument(parse_legacy_board("#.###\nBW.WB\n#B###\n#####"))
+        node = document.selected_node
+        result = search_ex(node.position, profile)
+        entry = NodeEvaluation(node.node_id, node.position.position_hash, profile, None, RULES_ID, "builtin", result)
+        path = self.path.with_suffix(".analysis.json")
+        save_study_analysis(path, document, (entry,))
+        self.assertEqual(load_study_analysis(path, document), (entry,))
+
+        legacy = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(legacy["schema_version"], 1)
+        for typed in ("value_kind", "scoring_id", "depth", "bound", "completeness"):
+            for candidate in legacy["evaluations"][0]["result"]["candidates"]:
+                del candidate[typed]
+        saved = legacy["evaluations"][0]["result"]
+        saved.update(value_kind="ex_points", scoring_id="ex_pt_v2_most", score=8198, bound="exact")
+        saved["candidates"][0]["score"] = 8198
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+        restored, = load_study_analysis(path, document)
+        migrated = restored.result
+        self.assertEqual((migrated.score, migrated.value_kind, migrated.bound),
+                         (6, "terminal_line_disc_difference", None))
+        exact_line, heuristic = (candidate_evaluation(migrated, candidate) for candidate in migrated.candidates)
+        self.assertEqual((exact_line.score, exact_line.unit, exact_line.completeness), (6, "discs", "estimated"))
+        self.assertEqual((heuristic.score, heuristic.value_kind, heuristic.scoring_id), (114, "ex_points", "ex_pt_v2_most"))

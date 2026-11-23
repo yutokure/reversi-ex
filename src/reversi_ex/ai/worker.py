@@ -1,12 +1,27 @@
-"""One-shot spawn workers for the startup probes."""
+"""One-shot worker entry points for startup probes and EX searches."""
 
 import json
 import os
+from collections.abc import Callable
 from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Literal, TypedDict
+from typing import TYPE_CHECKING, Literal, TypedDict
+
+if TYPE_CHECKING:
+    from ..domain.board import Position
+    from .profiles import EngineProfile
+    from .result import EngineResult
+
+
+def search_ex_checkpoint(
+    position: "Position", profile: "EngineProfile", *, cancelled: Callable[[], bool],
+) -> "EngineResult":
+    """Compute an EX worker reply; the supervisor decides whether to deliver it."""
+    from .search import search_ex
+
+    return search_ex(position, profile, cancelled=cancelled, retain_completed_on_cancel=True)
 
 type ProbeKind = Literal["spawn", "miniracer", "generation"]
 

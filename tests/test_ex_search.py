@@ -8,7 +8,9 @@ from unittest.mock import patch
 
 from reversi_ex.ai.profiles import DifficultyId, resolve_profile
 from reversi_ex.ai.runtime import SearchRuntime
-from reversi_ex.ai.search import search_ex
+from reversi_ex.ai.search import _Search, search_ex
+from reversi_ex.ai.worker import search_ex_checkpoint
+from reversi_ex.analysis.series import candidate_evaluation
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings
 from reversi_ex.application.game import GameSession
 from reversi_ex.application.match import MoveApplied
@@ -163,6 +165,53 @@ class ExSearchTest(unittest.TestCase):
         result = search_ex(position, resolve_profile("ex", "very_easy"))
         self.assertEqual((result.value_kind, result.depth, result.score), ("exact_disc_difference", 1, 3))
         self.assert_legal_variations(position, result)
+
+    def test_mixed_candidates_keep_raw_exact_margin_and_their_search_rank(self):
+        profile = resolve_profile("ex", "very_easy")
+        fixtures = (
+            (".B..\nBWW.\n....\n....", (3, 1), (1, 2), 5, 3),
+            ("#.###\nBW.WB\n#B###\n#####", (2, 1), (1, 0), 6, 114),
+        )
+        for board, exact_move, shallow_move, margin, points in fixtures:
+            position = parse_legacy_board(board)
+            with self.subTest(board=board):
+                result = search_ex(position, profile)
+                exact = candidate_evaluation(result, result.candidates[0])
+                self.assertEqual(result.candidates[0].move, exact_move)
+                self.assertEqual((exact.score, exact.value_kind, exact.unit), (margin, "exact_disc_difference", "discs"))
+                self.assertEqual((exact.bound, exact.completeness, exact.depth), ("exact", "exact", 1))
+                self.assertEqual((exact.status, exact.source, exact.asset_id, exact.pv_sources),
+                                 ("complete", "search", "builtin", ("search",)))
+                self.assertEqual((result.value_kind, result.score, result.bound, result.completeness),
+                                 ("terminal_line_disc_difference", margin, None, "estimated"))
+                shallow = next(candidate for candidate in result.candidates if candidate.move == shallow_move)
+                estimate = candidate_evaluation(result, shallow)
+                self.assertEqual((estimate.score, estimate.value_kind, estimate.unit), (points, "ex_points", "pt"))
+
+                least = search_ex(replace(position, victory=Victory.LEAST), profile)
+                self.assertEqual(least.candidates[-1].move, exact_move)
+                self.assertEqual(least.candidates[-1].score, margin)
+                self.assertEqual(least.candidates[-1].value_kind, "exact_disc_difference")
+                self.assertEqual(least.value_kind, "ex_points")
+
+                passed = search_ex(position.with_turn(Cell.WHITE), profile)
+                self.assertIs(passed.passed, Cell.WHITE)
+                self.assertEqual(passed.candidates[0].move, exact_move)
+                self.assertEqual(passed.candidates[0].score, -margin)
+                self.assertIs(candidate_evaluation(passed, passed.candidates[0]).perspective, Cell.WHITE)
+
+    def test_terminal_pv_with_unresolved_replies_is_only_a_terminal_line(self):
+        position = parse_legacy_board("...B\n.WBB\n.BWB\n...W")
+        result = search_ex(position, replace(resolve_profile("ex", "very_easy"), level=2))
+        candidate = result.candidates[0]
+        self.assertEqual((candidate.move, candidate.score, candidate.pv), ((1, 3), 8, ((1, 3), (0, 0))))
+        self.assertEqual((candidate.value_kind, candidate.completeness, candidate.bound),
+                         ("terminal_line_disc_difference", "estimated", None))
+        child, _ = apply_move(position, candidate.move)
+        self.assertTrue(any(
+            resolve_turn(apply_move(resolve_turn(child).position, reply.coordinate)[0]).result is None
+            for reply in legal_moves(resolve_turn(child).position)
+        ))
 
     def test_least_evaluation_changes_the_choice_and_preserves_legacy_scale(self):
         position = initial_position()
@@ -345,6 +394,32 @@ class ExSearchTest(unittest.TestCase):
             result = search_ex(position, profile, cancelled=cancelled)
             self.assertEqual((result.status, result.candidates, result.depth), ("cancelled", (), None))
             self.assertEqual(result.value_kind, "uncomputed")
+
+    def test_worker_stop_returns_only_the_last_complete_root_iteration(self):
+        position = parse_legacy_board(".B..\nBWW.\n....\n....")
+        profile = resolve_profile("ex", "normal")
+        expected = search_ex(position, replace(profile, level=1))
+        original_play = _Search.play
+        stopped = False
+
+        def play(search, move, side, other, depth, alpha, beta):
+            nonlocal stopped
+            line = original_play(search, move, side, other, depth, alpha, beta)
+            if depth == 2:
+                stopped = True
+            return line
+
+        with (
+            patch.object(_Search, "play", play),
+            patch("reversi_ex.ai.search.monotonic", return_value=0.0),
+        ):
+            result = search_ex_checkpoint(position, profile, cancelled=lambda: stopped)
+        self.assertTrue(stopped)
+        self.assertEqual(result, replace(expected, status="partial"))
+        self.assertEqual(candidate_evaluation(result, result.candidates[0]).status, "complete")
+
+        inactive = search_ex_checkpoint(position, profile, cancelled=lambda: True)
+        self.assertEqual((inactive.status, inactive.score, inactive.candidates), ("cancelled", None, ()))
 
     def test_8_by_8_master_returns_a_legal_ex_result(self):
         # A standard-sized late game position keeps this MASTER check bounded.

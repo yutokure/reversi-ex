@@ -8,7 +8,7 @@ from time import time_ns
 from unicodedata import normalize
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile
-from reversi_ex.ai.result import Candidate, EngineResult
+from reversi_ex.ai.result import EX_POINT_LIMIT, Candidate, EngineResult, ExCandidate
 from reversi_ex.ai.runtime import RULES_ID
 from reversi_ex.analysis.series import legal_candidates
 from reversi_ex.analysis.study_analysis import NodeEvaluation
@@ -276,6 +276,15 @@ def _read_candidate(candidate: dict) -> Candidate:
         _coordinate(candidate["move"]), _score(candidate["score"]),
         tuple(_coordinate(move) for move in _array(candidate["pv"], "PV")),
     )
+    if "value_kind" in candidate:
+        return ExCandidate(
+            *args,
+            value_kind=_nonempty_text(candidate["value_kind"], "candidate value kind"),
+            scoring_id=_nonempty_text(candidate["scoring_id"], "candidate scoring policy"),
+            depth=_integer(candidate["depth"], "candidate depth"),
+            bound=_optional_text(candidate["bound"], "candidate bound"),
+            completeness=_nonempty_text(candidate["completeness"], "candidate completeness"),
+        )
     if "pv_sources" not in candidate:
         return Candidate(*args)
     from reversi_ex.ai.native import NativeCandidate
@@ -289,6 +298,47 @@ def _read_candidate(candidate: dict) -> Candidate:
         _optional_percent(candidate["mpc_percent"], "candidate MPC"),
         _nonempty_text(candidate["bound"], "candidate bound"),
         _nonempty_text(candidate["completeness"], "candidate completeness"), sources,
+    )
+
+
+def _restore_legacy_ex_scores(result: EngineResult) -> EngineResult:
+    """Decode terminal PV values saved in the old mixed EX point scale."""
+    scoring_id = result.scoring_id
+    if (
+        result.value_kind != "ex_points" or result.depth is None or result.score is None
+        or scoring_id not in ("ex_pt_v1_most", "ex_pt_v1_least", "ex_pt_v2_most", "ex_pt_v2_least")
+    ):
+        return result
+
+    def legacy_margin(score: int) -> int:
+        utility = abs(score) - (EX_POINT_LIMIT + 1)
+        return utility if (score > 0) != scoring_id.endswith("_least") else -utility
+
+    candidates = tuple(
+        ExCandidate(
+            candidate.move, legacy_margin(candidate.score), candidate.pv,
+            value_kind="terminal_line_disc_difference", scoring_id="actual_discs",
+            depth=result.depth, bound=None, completeness="estimated",
+        )
+        if type(candidate) is Candidate and abs(candidate.score) > EX_POINT_LIMIT
+        else candidate
+        for candidate in result.candidates
+    )
+    if abs(result.score) <= EX_POINT_LIMIT:
+        return replace(result, candidates=candidates)
+    # Other candidates still use the old root point metadata. Keep it on
+    # each candidate explicitly before changing the root's own scale.
+    candidates = tuple(
+        ExCandidate(
+            candidate.move, candidate.score, candidate.pv, value_kind=result.value_kind,
+            scoring_id=scoring_id, depth=result.depth, bound=result.bound, completeness="estimated",
+        )
+        if type(candidate) is Candidate else candidate
+        for candidate in candidates
+    )
+    return replace(
+        result, candidates=candidates, score=legacy_margin(result.score),
+        value_kind="terminal_line_disc_difference", scoring_id="actual_discs", bound=None,
     )
 
 
@@ -340,7 +390,7 @@ def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation
             comparison_mpc_percent=_optional_percent(saved["comparison_mpc_percent"], "comparison MPC"),
         )
     else:
-        result = EngineResult(*args, **kwargs)
+        result = _restore_legacy_ex_scores(EngineResult(*args, **kwargs))
     if legal_candidates(node.position, result) != result.candidates:
         raise ValueError(f"Invalid candidates or principal variation at node {node_id}.")
     return NodeEvaluation(
