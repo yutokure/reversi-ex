@@ -1,4 +1,4 @@
-"""RX01 integration tests. See native/egaroucid_bridge/README.md to build and opt in."""
+"""RX10 integration tests. See native/egaroucid_bridge/README.md to build and opt in."""
 
 import hashlib
 import json
@@ -22,6 +22,7 @@ INITIAL = "." * 27 + "WB......BW" + "." * 27
 WHITE_TRANSCRIPT = ("f5", "f6", "e6", "f4", "g6", "d7", "c3")
 WHITE = "..................B........BWW.....BBW......WBB....W............"
 SLOW = ".WWWW...WWWW.....WBWW...W.WBW....WWWBB...BWBW...WBBBBB..WB.BW..."
+MIXED_BOOK = "...........................WB......WB......WB..................."
 
 
 class BridgeProbe:
@@ -125,6 +126,8 @@ class NativeBridgeTest(unittest.TestCase):
             raise AssertionError("Rebuild with the pinned Generic build recipe")
         checks = {
             BRIDGE_DIR / "bridge.cpp": manifest["bridge_source_sha256"],
+            BRIDGE_DIR / "build.ps1": manifest["bridge_recipe_sha256"],
+            BUILD / "upstream-src/engine/common.hpp": manifest["bridge_engine_common_sha256"],
             BRIDGE_DIR / "console_reference.cpp": manifest["console_adapter_sha256"],
             BRIDGE: manifest["binaries"][BRIDGE.name],
             CONSOLE: manifest["binaries"][CONSOLE.name],
@@ -136,26 +139,36 @@ class NativeBridgeTest(unittest.TestCase):
 
     def assert_ready(self, probe):
         self.assertEqual(probe.receive(), {
-            "event": "ready", "protocol": 1, "engine_id": "egaroucid",
+            "event": "ready", "protocol": 2, "engine_id": "egaroucid",
             "engine_version": self.lock["upstream"]["commit"], "cpu_target": "Generic",
-            "levels": [1, 3, 18], "book_loaded": True,
+            "levels": [1, 3, 6, 10, 18], "time_iterative": True,
         })
 
-    def search(self, probe, job, board, turn, level):
-        deadline = monotonic() + 8
-        probe.send(op="analyze", job_id=job, board=board, turn=turn, level=level)
+    def start_search(self, probe, job, board, turn, level, budget_ms):
+        use_book = level in (None, 18)
+        if use_book:
+            probe.send(op="prepare", job_id=job, book=True)
+            self.assertEqual(probe.receive(), {"event": "prepared", "job_id": job, "book": True})
+        method = "time_iterative" if level is None else "level_capped"
+        profile = {"method": method, "level": level, "book": use_book,
+                   "book_accuracy": 0 if use_book else None}
+        probe.send(op="analyze", job_id=job, board=board, turn=turn, level=level, method=method,
+                   budget_ms=budget_ms)
+        self.assertEqual(probe.receive(), {"event": "started", "job_id": job, "profile": profile})
+        return profile
+
+    def search(self, probe, job, board, turn, level, budget_ms=4000, status="complete"):
+        profile = self.start_search(probe, job, board, turn, level, budget_ms)
+        deadline = monotonic() + (budget_ms / 1000) + 1
         completed = []
-        for stage in ([1, 18] if level == 18 else [level]):
-            self.assertEqual(probe.receive(deadline), {
-                "event": "started", "job_id": job, "level": stage, "book": stage == 18,
-            })
+        while True:
             result = probe.receive(deadline)
-            self.assertEqual((result["event"], result["job_id"]), ("completed", job))
-            self.assertEqual(result["profile"], {
-                "method": "level_capped", "level": stage, "book": stage == 18,
-            })
+            self.assertEqual(result["job_id"], job)
+            if result["event"] == "done":
+                self.assertEqual(result["status"], status)
+                break
+            self.assertEqual((result["event"], result["profile"]), ("completed", profile))
             completed.append(result)
-        self.assertEqual(probe.receive(deadline), {"event": "done", "job_id": job})
         return completed
 
     def test_fixed_console_position_search_and_book(self):
@@ -175,11 +188,16 @@ class NativeBridgeTest(unittest.TestCase):
                 position = probe.receive()
                 self.assertEqual((position["event"], position["job_id"]), ("position", turn))
                 self.assertEqual(set(position["legal_moves"]), set(expected.lower().split()))
-            for level in (1, 3):
+            for level in (1, 3, 6, 10):
                 with self.subTest(level=level):
-                    [result] = self.search(probe, f"level-{level}", WHITE, "W", level)
+                    result, comparison = self.search(probe, f"level-{level}", WHITE, "W", level)
                     self.assertEqual(result["depth"], level)
                     self.assertEqual(result["mpc_percent"], 100)
+                    self.assertTrue(comparison["all_candidates"])
+                    self.assertEqual({item["move"] for item in comparison["candidates"]},
+                                     set(white_legal.lower().split()))
+                    self.assertEqual({(item["depth"], item["mpc_percent"]) for item in comparison["candidates"]},
+                                     {(level, 100)})
                     expected_move, expected_value = console(
                         [f"setboard {WHITE} W", "go"],
                         "-q", "-showvalue", "-m", "3", "-nobook", "-l", str(level),
@@ -196,7 +214,7 @@ class NativeBridgeTest(unittest.TestCase):
                     self.assertEqual(result["after_board"], gtp_board(after))
                     self.assertEqual((result["after_turn"], side), ("B", "black"))
 
-            shallow, book = self.search(probe, "book", INITIAL, "B", 18)
+            [book] = self.search(probe, "book", INITIAL, "B", 18)
             expected_move, expected_value = console(
                 ["go"], "-q", "-showvalue", "-m", "3", "-l", "18",
             ).split()
@@ -204,11 +222,12 @@ class NativeBridgeTest(unittest.TestCase):
             self.assertIn(expected_move, first.lower().split())
             self.assertIn(book["move"], first.lower().split())
             self.assertEqual(book["score"]["value"], int(expected_value))
-            self.assertEqual((shallow["score"]["source"], book["score"]["source"]), ("search", "book"))
-            self.assertIsNone(book["depth"])
-            [after_book] = self.search(probe, "clear-after-book", INITIAL, "B", 1)
-            self.assertEqual(after_book["depth"], 1)
-            self.assertEqual(after_book["score"], shallow["score"])
+            self.assertEqual(book["score"]["source"], "book")
+            self.assertEqual((book["depth"], book["mpc_percent"]), (None, None))
+            self.assertTrue(all(item["score"]["source"] == "book" for item in book["candidates"]))
+            self.assertTrue(any(len(item["pv"]) > 1 for item in book["candidates"]))
+            [master_book] = self.search(probe, "master-book", INITIAL, "B", None)
+            self.assertEqual(master_book["score"], book["score"])
             self.assertEqual(probe.shutdown(), 0)
 
     def test_rejects_invalid_search_without_losing_protocol_sync(self):
@@ -218,6 +237,8 @@ class NativeBridgeTest(unittest.TestCase):
             ({"board": INITIAL[:-1]}, "invalid_position"),
             ({"level": 2}, "unsupported_level"),
             ({"level": 1.0}, "unsupported_level"),
+            ({"method": "time_iterative"}, "unsupported_level"),
+            ({"budget_ms": 0}, "invalid_budget"),
             ({"score_policy": "actual_disc_difference"}, "invalid_request"),
             ({"board": "BW" + "." * 62}, "outside_eval_domain"),
             ({"board": ".B" + "W" * 62}, "pass_required"),
@@ -231,17 +252,41 @@ class NativeBridgeTest(unittest.TestCase):
             for index, (changes, code) in enumerate(cases):
                 with self.subTest(code=code, changes=changes):
                     job = f"rejected-{index}"
-                    request = {"op": "analyze", "job_id": job, "board": INITIAL, "turn": "B", "level": 1}
+                    request = {"op": "analyze", "job_id": job, "board": INITIAL, "turn": "B",
+                               "level": 1, "method": "level_capped", "budget_ms": 100}
                     probe.send(**(request | changes))
                     self.assertEqual(probe.receive(), {"event": "error", "job_id": job, "code": code})
             self.search(probe, "valid-after-errors", INITIAL, "B", 1)
             self.assertEqual(probe.shutdown(), 0)
 
-    def test_missing_assets_fail_before_ready(self):
+    def test_book_accuracy_zero_compares_outside_matches(self):
+        with BridgeProbe() as probe:
+            self.assert_ready(probe)
+            shallow, result = self.search(probe, "mixed", MIXED_BOOK, "B", 18, budget_ms=9000)
+            self.assertTrue(shallow["preliminary"])
+            self.assertFalse(result["preliminary"])
+            expected_move, expected_value = console(
+                [f"setboard {MIXED_BOOK} B", "go"], "-q", "-showvalue", "-m", "3", "-l", "18",
+            ).split()
+            self.assertEqual((result["move"], result["score"]["value"]), (expected_move, int(expected_value)))
+            self.assertEqual(result["score"]["source"], "book")
+            outside = [item for item in result["candidates"] if item["score"]["source"] == "search"]
+            self.assertGreater(len(outside), 1)
+            self.assertEqual({(item["depth"], item["mpc_percent"]) for item in outside}, {(18, 74)})
+
+    def test_level18_deadline_preserves_a_shallow_comparison(self):
+        with BridgeProbe() as probe:
+            self.assert_ready(probe)
+            stages = self.search(probe, "capped", SLOW, "W", 18, budget_ms=250, status="timeout")
+            self.assertTrue(stages[0]["preliminary"])
+            self.assertTrue(stages[0]["all_candidates"])
+            self.assertEqual(stages[0]["depth"], 1)
+            self.assertTrue(all(stage["profile"]["level"] == 18 for stage in stages))
+
+    def test_missing_eval_and_hash_fail_before_ready_and_book_fails_on_request(self):
         stages = [
             ("hash_initialization_failed", ["resources/hash/hash25.eghs"]),
             ("eval_initialization_failed", ["resources/eval.egev2", "resources/eval_move_ordering_end.egev"]),
-            ("book_initialization_failed", []),
         ]
         with tempfile.TemporaryDirectory(dir=BUILD) as directory:
             for code, add_assets in stages:
@@ -256,42 +301,43 @@ class NativeBridgeTest(unittest.TestCase):
                     destination = Path(directory) / asset
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(BUILD / asset, destination)
+            run = subprocess.run(
+                [BRIDGE], cwd=directory, input='{"op":"prepare","job_id":"book","book":true}\n',
+                capture_output=True, encoding="utf-8", timeout=10, check=True,
+            )
+            ready, missing = [json.loads(line) for line in run.stdout.splitlines()]
+            self.assertEqual(ready["event"], "ready")
+            self.assertEqual(missing, {"event": "error", "job_id": "book", "code": "book_initialization_failed"})
 
-    def test_deadline_and_cancel_reap_and_resync(self):
-        for reason in ("deadline", "cancel"):
-            with self.subTest(reason=reason), BridgeProbe() as probe:
-                self.assert_ready(probe)
-                start = monotonic()
-                deadline = start + 1
-                probe.send(op="analyze", job_id=reason, board=SLOW, turn="W", level=18)
-                self.assertEqual(probe.receive(deadline), {
-                    "event": "started", "job_id": reason, "level": 1, "book": False,
-                })
-                checkpoint = probe.receive(deadline)
-                self.assertEqual((checkpoint["event"], checkpoint["job_id"]), ("completed", reason))
-                self.assertEqual(checkpoint["profile"]["level"], 1)
-                self.assertEqual(probe.receive(deadline), {
-                    "event": "started", "job_id": reason, "level": 18, "book": True,
-                })
-                if reason == "deadline":
-                    with self.assertRaises(Empty):
-                        probe.receive(deadline)
-                old_pid = probe.child.pid
-                stop_start = monotonic()
-                self.assertIsNone(probe.child.poll())
-                self.assertNotEqual(probe.reap(), 0)
-                print(f"RX01 {reason} pid={old_pid} checkpoint={checkpoint['move']}"
-                      f" total_ms={(monotonic() - start) * 1000:.0f}"
-                      f" reap_ms={(monotonic() - stop_start) * 1000:.0f}")
+    def test_master_deadline_cooperative_cancel_and_tt_isolation(self):
+        with BridgeProbe() as probe:
+            self.assert_ready(probe)
+            baseline = self.search(probe, "baseline", SLOW, "W", 3)[-1]
+            iterations = self.search(probe, "deadline", SLOW, "W", None, budget_ms=700, status="timeout")
+            depths = [item["depth"] for item in iterations]
+            self.assertEqual(depths, sorted(set(depths)))
+            self.assertGreater(depths[-1], 1)
+            self.assertTrue(all(item["all_candidates"] for item in iterations))
 
-                with BridgeProbe() as restarted:
-                    self.assert_ready(restarted)
-                    self.assertNotEqual(restarted.child.pid, old_pid)
-                    [result] = self.search(restarted, f"after-{reason}", WHITE, "W", 3)
-                    self.assertEqual(result["depth"], 3)
-                    self.assertEqual(result["after_turn"], "B")
-                    self.assertNotEqual(result["after_board"], checkpoint["after_board"])
-                    self.assertEqual(restarted.shutdown(), 0)
+            self.start_search(probe, "cancel", SLOW, "W", None, 5000)
+            checkpoint = probe.receive()
+            self.assertEqual((checkpoint["event"], checkpoint["job_id"]), ("completed", "cancel"))
+            probe.send(op="analyze", job_id="overlap", board=INITIAL, turn="B", level=1,
+                       method="level_capped", budget_ms=1000)
+            while (event := probe.receive())["event"] == "completed":
+                self.assertEqual(event["job_id"], "cancel")
+            self.assertEqual(event, {"event": "error", "job_id": "overlap", "code": "busy"})
+            probe.send(op="cancel", job_id="unrelated")
+            probe.send(op="cancel", job_id="cancel")
+            stop_started = monotonic()
+            while (event := probe.receive(stop_started + 1))["event"] == "completed":
+                self.assertEqual(event["job_id"], "cancel")
+            self.assertEqual(event, {"event": "done", "job_id": "cancel", "status": "cancelled"})
+            print(f"RX10 cooperative cancel ack_ms={(monotonic() - stop_started) * 1000:.0f} depth={depths[-1]}")
+            self.assertIsNone(probe.child.poll())
+            recovered = self.search(probe, "after", SLOW, "W", 3)[-1]
+            self.assertEqual(recovered, baseline | {"job_id": "after"})
+            self.assertEqual(probe.shutdown(), 0)
 
 
 if __name__ == "__main__":

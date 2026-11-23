@@ -33,6 +33,7 @@ try {
         flags = $flags
         upstream_commit = $commit
         bridge_source_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath 'bridge.cpp').Hash.ToLowerInvariant()
+        bridge_recipe_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath 'build.ps1').Hash.ToLowerInvariant()
         console_adapter_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath 'console_reference.cpp').Hash.ToLowerInvariant()
         assets = $lock.assets
         binaries = [ordered]@{}
@@ -49,7 +50,19 @@ try {
     }
 
     # Relative arguments to the linker work when the project path contains Japanese characters.
-    & g++ @flags '-I' "$upstream/src" 'bridge.cpp' '-o' 'build/egaroucid-bridge-generic.exe'
+    # Compile against a private copy. Only the bridge accesses this flag from
+    # a control thread. The reference Console still uses the pinned headers.
+    New-Item -ItemType Directory -Force 'build/upstream-src' | Out-Null
+    Copy-Item -LiteralPath (Join-Path $upstream 'src/engine') -Destination 'build/upstream-src' -Recurse -Force
+    $commonPath = Join-Path (Get-Location).Path 'build/upstream-src/engine/common.hpp'
+    $common = [System.IO.File]::ReadAllText($commonPath)
+    $declaration = 'bool global_searching = true;'
+    if ([regex]::Matches($common, [regex]::Escape($declaration)).Count -ne 1) {
+        throw 'Pinned search flag declaration changed'
+    }
+    [System.IO.File]::WriteAllText($commonPath, $common.Replace($declaration, 'std::atomic_bool global_searching{true};'))
+    $buildId.bridge_engine_common_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $commonPath).Hash.ToLowerInvariant()
+    & g++ @flags '-I' 'build/upstream-src' '-I' "$upstream/src" 'bridge.cpp' '-o' 'build/egaroucid-bridge-generic.exe'
     if ($LASTEXITCODE -ne 0) { throw 'Generic bridge build failed' }
     & g++ @flags '-I' "$upstream/src" 'console_reference.cpp' '-o' 'build/egaroucid-console-generic.exe'
     if ($LASTEXITCODE -ne 0) { throw 'Generic Console build failed' }
