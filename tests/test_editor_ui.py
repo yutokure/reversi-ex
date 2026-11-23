@@ -1,0 +1,235 @@
+"""Exercise the sandbox screen through Pygame and the game application API."""
+
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import pygame
+
+from reversi_ex.application.configuration import MatchSettings
+from reversi_ex.application.game import GameSession
+from reversi_ex.domain import Cell, Mode, legal_moves
+from reversi_ex.editor import BoardDraft
+from reversi_ex.presentation.editor import EditorScreen, copy_board_text
+from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
+from reversi_ex.storage.board_records import BoardLibrary
+from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
+
+
+class EditorScreenTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if os.environ.get("REVERSI_EDITOR_NATIVE_VIDEO"):
+            pygame.display.init()
+        else:
+            with patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}):
+                pygame.display.init()
+        pygame.font.init()
+        pygame.display.set_mode((960, 600))
+
+    @classmethod
+    def tearDownClass(cls):
+        pygame.quit()
+
+    def setUp(self):
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.library = BoardLibrary(self.directory)
+        self.draft = BoardDraft()
+        self.game = None
+        self.exits = 0
+        self.screen = EditorScreen(self.draft, self.library, on_trial=self.start_trial, on_exit=self.exit_editor)
+        self.canvas = pygame.Surface(CANVAS_SIZE)
+        self.display = pygame.display.get_surface()
+        self.viewport = Viewport.fit(self.display.size)
+
+    def start_trial(self, trial):
+        self.game = GameSession.start(trial.position, mode=Mode.SANDBOX,
+                                     settings=MatchSettings(black=None, white=None), animate=False)
+
+    def exit_editor(self):
+        self.exits += 1
+
+    def draw(self):
+        self.screen.draw(self.canvas)
+        self.display.blit(pygame.transform.scale(self.canvas, self.viewport.rect.size), self.viewport.rect)
+        pygame.display.flip()
+
+    def send(self, kind, **data):
+        if "pos" in data:
+            x, y = data["pos"]
+            rect = self.viewport.rect
+            data["pos"] = (rect.x + x * rect.width // CANVAS_SIZE[0], rect.y + y * rect.height // CANVAS_SIZE[1])
+        return self.screen.handle_event(pygame.event.Event(kind, **data), self.viewport)
+
+    def button(self, key):
+        self.draw()
+        buttons = {button.key: button for button in self.screen.skin.buttons}
+        self.assertIn(key, buttons)
+        point = buttons[key].rect.center
+        self.assertTrue(self.send(pygame.MOUSEBUTTONDOWN, pos=point, button=1))
+        self.send(pygame.MOUSEBUTTONUP, pos=point, button=1)
+
+    def key(self, key, mod=0):
+        self.assertTrue(self.send(pygame.KEYDOWN, key=key, mod=mod))
+
+    def text(self, text):
+        self.assertTrue(self.send(pygame.TEXTINPUT, text=text))
+
+    def drag(self, start, end):
+        geometry = self.screen.board.geometry
+        start = geometry.bounds(start).center
+        end = geometry.bounds(end).center
+        self.assertTrue(self.send(pygame.MOUSEBUTTONDOWN, pos=start, button=1))
+        self.send(pygame.MOUSEMOTION, pos=end, buttons=(1, 0, 0))
+        self.send(pygame.MOUSEBUTTONUP, pos=end, button=1)
+
+    def test_legacy_clipboard_trial_displayed_export_and_edit_then_undo(self):
+        old_text = "x 0 _ -\r\n . w b .\r\n . b w .\r\n e . . .\r\n"
+        pygame.scrap.put_text(old_text)
+        self.button("paste")
+        self.assertEqual(self.draft.position, parse_legacy_board(old_text))
+        pygame.scrap.put_text("bad board")
+        self.button("paste")
+        self.assertEqual(self.draft.position, parse_legacy_board(old_text))
+        self.assertTrue(self.screen.notice)
+        self.button("paint-wall")
+        self.drag((3, 0), (3, 0))
+        self.button("player")
+        draft_before_play = self.draft.state
+        self.button("try")
+        self.assertEqual(self.game.mode, Mode.SANDBOX)
+        self.assertEqual(self.game.initial_position.side_to_move, Cell.WHITE)
+        for _ in range(2):
+            self.game.submit_move(legal_moves(self.game.latest.position)[0].coordinate)
+        latest = self.game.latest
+        past = self.game.show_sequence(1)
+        self.assertNotEqual(past.position.stones, latest.position.stones)
+        copy_board_text(self.game.displayed.position)
+        clipboard = pygame.scrap.get_text()
+        self.assertEqual(serialize_legacy_board(past.position), clipboard.replace("\r\n", "\n"))
+        self.assertEqual(parse_legacy_board(clipboard).stones, past.position.stones)
+        self.draft.edit_displayed(self.game.displayed.position)
+        self.assertEqual(self.draft.position, past.position)
+        self.assertIs(self.game.latest, latest)
+        self.button("undo")
+        self.assertIs(self.draft.state, draft_before_play)
+        self.button("copy")
+        self.assertEqual(parse_legacy_board(pygame.scrap.get_text()).stones, draft_before_play.position.stones)
+
+    def test_drawing_tools_confirmation_preview_and_one_stroke_undo(self):
+        self.button("paint-wall")
+        self.button("rectangle")
+        self.drag((1, 1), (6, 6))
+        self.button("paint-white")
+        self.button("fill")
+        self.drag((2, 2), (2, 2))
+        self.assertEqual(self.draft.position.cell_at((5, 5)), Cell.WHITE)
+        self.assertEqual(self.draft.position.cell_at((0, 0)), Cell.EMPTY)
+        self.button("brush")
+        self.button("paint-black")
+        self.button("mirror-x")
+        self.drag((0, 0), (0, 7))
+        self.assertEqual(self.draft.position.cell_at((7, 5)), Cell.BLACK)
+        self.button("undo")
+        self.assertEqual(self.draft.position.cell_at((0, 4)), Cell.EMPTY)
+        self.assertEqual(self.draft.position.cell_at((7, 5)), Cell.EMPTY)
+        self.button("redo")
+        self.button("paint-empty")
+        self.button("line")
+        self.drag((0, 2), (0, 5))
+        self.assertEqual(self.draft.position.cell_at((0, 3)), Cell.EMPTY)
+        self.button("stamp")
+        self.assertEqual(self.draft.position.cell_at((4, 3)), Cell.BLACK)
+        before_resize = self.draft.position
+        self.button("resize")
+        self.text("5")
+        self.key(pygame.K_TAB)
+        self.text("7")
+        self.button("dialog-confirm")
+        self.assertIs(self.draft.position, before_resize)
+        self.assertTrue(self.screen.notice)
+        self.button("dialog-confirm")
+        self.assertEqual((self.draft.position.topology.width, self.draft.position.topology.height), (5, 7))
+        self.assertEqual(self.draft.position.cell_at((1, 5)), Cell.WALL)
+        self.button("undo")
+        self.assertIs(self.draft.position, before_resize)
+
+    def test_named_board_ime_save_thumbnail_open_and_confirmed_delete(self):
+        self.button("stamp")
+        self.button("save")
+        self.assertTrue(self.send(pygame.TEXTEDITING, text="どうくつ", start=0, length=4))
+        self.key(pygame.K_RETURN)
+        self.assertEqual(self.library.listing().records, ())
+        self.text("洞窟盤面")
+        self.key(pygame.K_z, pygame.KMOD_CTRL)
+        self.key(pygame.K_RETURN)
+        record, = self.library.listing().records
+        self.assertEqual((record.name, record.state), ("洞窟盤面", self.draft.state))
+        self.assertFalse(self.draft.dirty)
+        self.draw()
+        preview_color = self.canvas.get_at((1000, 460))
+        self.assertNotEqual(preview_color, self.canvas.get_at((1060, 471)))
+
+        self.drag((0, 0), (0, 0))
+        self.assertTrue(self.draft.dirty)
+        self.button(f"record-{record.record_id}")
+        self.button("load")
+        self.assertEqual(self.draft.state, record.state)
+        self.button("delete")
+        self.button("dialog-cancel")
+        self.assertEqual(self.library.listing().records, (record,))
+        self.button("delete")
+        self.button("dialog-confirm")
+        self.assertEqual(self.library.listing().records, ())
+
+    def test_overview_press_only_zooms_then_focus_loss_cancels_drag(self):
+        self.draft.resize(64, 64)
+        self.button("fit")
+        self.drag((63, 63), (62, 63))
+        self.assertEqual(self.draft.position.cell_at((63, 63)), Cell.EMPTY)
+        self.assertGreaterEqual(self.screen.board.geometry.tile, 20)
+        square = self.screen.board.geometry.bounds((63, 63)).center
+        self.assertTrue(self.send(pygame.MOUSEBUTTONDOWN, pos=square, button=1))
+        self.assertTrue(self.draft.painting)
+        self.assertTrue(self.send(pygame.WINDOWFOCUSLOST))
+        self.assertFalse(self.draft.painting)
+        self.drag((63, 63), (62, 63))
+        self.assertEqual(self.draft.position.cell_at((63, 63)), Cell.BLACK)
+        self.assertEqual(self.draft.position.cell_at((62, 63)), Cell.BLACK)
+
+    def test_fast_motion_outside_board_paints_through_the_visible_edge(self):
+        geometry = self.screen.board.geometry
+        start = geometry.bounds((2, 3)).center
+        outside = geometry.rect.right + 18, start[1]
+        self.assertTrue(self.send(pygame.MOUSEBUTTONDOWN, pos=start, button=1))
+        self.send(pygame.MOUSEMOTION, pos=outside, buttons=(1, 0, 0))
+        self.send(pygame.MOUSEBUTTONUP, pos=outside, button=1)
+        self.assertTrue(all(self.draft.position.cell_at((x, 3)) is Cell.BLACK for x in range(2, 8)))
+        self.button("undo")
+        self.assertFalse(self.draft.can_undo)
+
+    def test_trial_rejection_and_callback_failure_leave_the_editor_usable(self):
+        self.button("try")
+        self.assertIsNone(self.game)
+        self.assertTrue(self.screen.notice)
+        self.assertFalse(self.draft.in_trial)
+        self.button("stamp")
+        unsaved = self.draft.state
+        with patch.object(self.screen, "on_trial", side_effect=ValueError("Could not start trial")):
+            self.button("try")
+        self.assertFalse(self.draft.in_trial)
+        self.assertIs(self.draft.state, unsaved)
+        self.assertEqual(self.screen.notice, "Could not start trial")
+        self.draw()
+        play = next(button for button in self.screen.skin.buttons if button.key == "try")
+        self.assertTrue(self.send(pygame.MOUSEBUTTONDOWN, pos=play.rect.center, button=1))
+        self.assertFalse(self.draft.in_trial)
+        self.assertTrue(self.send(pygame.MOUSEBUTTONUP, pos=play.rect.center, button=1))
+        self.assertTrue(self.draft.in_trial)
+        self.draft.return_to_draft()
+        self.assertIs(self.draft.state, unsaved)
+        self.assertTrue(self.draft.dirty)
+        self.button("exit")
+        self.assertEqual(self.exits, 1)

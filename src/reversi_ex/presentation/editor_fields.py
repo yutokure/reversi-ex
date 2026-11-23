@@ -1,0 +1,84 @@
+"""Single-line editor fields with SDL text input and IME composition."""
+
+from dataclasses import dataclass, field
+
+import pygame
+
+from . import palette
+from .widgets import Skin
+
+
+@dataclass(slots=True)
+class EditorField:
+    label: str
+    limit: int
+    text: str = ""
+    numeric: bool = False
+    composition: str = ""
+    cursor: int = field(init=False)
+    selected: bool = True
+
+    def __post_init__(self) -> None:
+        self.cursor = len(self.text)
+
+    def insert(self, text: str) -> None:
+        filtered = "".join(char for char in text if char.isprintable() and (not self.numeric or char in "0123456789"))
+        if not filtered:
+            return
+        before = self.text[:self.cursor] if not self.selected else ""
+        after = self.text[self.cursor:] if not self.selected else ""
+        inserted = filtered[:self.limit - len(before) - len(after)]
+        self.text = before + inserted + after
+        self.cursor = len(before) + len(inserted)
+        self.selected = False
+
+    def key(self, event: pygame.event.Event) -> None:
+        key = event.key
+        if event.mod & pygame.KMOD_CTRL:
+            if key == pygame.K_a:
+                self.selected = True
+            elif key == pygame.K_v:
+                self.insert(pygame.scrap.get_text())
+            return
+        if key in (pygame.K_BACKSPACE, pygame.K_DELETE):
+            if self.selected:
+                self.text, self.cursor = "", 0
+            elif key == pygame.K_BACKSPACE and self.cursor:
+                self.text = self.text[:self.cursor - 1] + self.text[self.cursor:]
+                self.cursor -= 1
+            elif key == pygame.K_DELETE:
+                self.text = self.text[:self.cursor] + self.text[self.cursor + 1:]
+        elif key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_HOME, pygame.K_END):
+            if key == pygame.K_HOME or (self.selected and key == pygame.K_LEFT):
+                self.cursor = 0
+            elif key == pygame.K_END or (self.selected and key == pygame.K_RIGHT):
+                self.cursor = len(self.text)
+            elif key == pygame.K_LEFT:
+                self.cursor = max(0, self.cursor - 1)
+            else:
+                self.cursor = min(len(self.text), self.cursor + 1)
+        self.selected = False
+
+    def draw(self, surface: pygame.Surface, skin: Skin, bounds: pygame.Rect, *, focused: bool) -> None:
+        skin.text(surface, self.label, (bounds.x, bounds.y - 19), size=15, color=palette.TEXT_MUTED)
+        pygame.draw.rect(surface, palette.CONTROL_HOVER if focused and self.selected else palette.CONTROL,
+                         bounds, border_radius=6)
+        pygame.draw.rect(surface, palette.ACCENT if focused else palette.EDGE, bounds, width=1, border_radius=6)
+        left = self.text[:self.cursor]
+        right = self.text[self.cursor:]
+        composition = self.composition if focused else ""
+        font = skin.font(17, False)
+        while left and font.size(left + composition)[0] > bounds.width - 18:
+            left = left[1:]
+        point = bounds.x + 8, bounds.centery
+        previous_clip = surface.get_clip()
+        surface.set_clip(previous_clip.clip(bounds.inflate(-8, -2)))
+        skin.text(surface, left, point, size=17, align="midleft")
+        x = point[0] + font.size(left)[0]
+        if composition:
+            skin.text(surface, composition, (x, point[1]), size=17, align="midleft", color=palette.ACCENT)
+            x += font.size(composition)[0]
+        if focused and not self.selected:
+            pygame.draw.line(surface, palette.ACCENT, (x, bounds.y + 6), (x, bounds.bottom - 6))
+        skin.text(surface, right, (x + 1, point[1]), size=17, align="midleft")
+        surface.set_clip(previous_clip)
