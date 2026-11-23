@@ -19,6 +19,7 @@ from reversi_ex.domain.board import Cell, Position, Victory
 from reversi_ex.domain.rules import apply_move, legal_moves, resolve_turn
 
 from test_native_bridge import AVX2_BRIDGE, BRIDGE, BUILD, INITIAL, SLOW, WHITE
+from tests.env_support import temporary_env
 
 
 def position(board=INITIAL, *, side=Cell.BLACK, victory=Victory.MOST):
@@ -67,7 +68,7 @@ ROOT_ONLY = COMPLETED | {"all_candidates": False, "candidates": [ROOT]}
 
 class AdapterTest(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"REVERSI_EX_FORCE_GENERIC": "1"}))
+        self.enterContext(temporary_env("REVERSI_EX_FORCE_GENERIC", "1"))
 
     @contextmanager
     def bridge(self, *events, hello=READY, delay=0, stay_open=False, book_error=False, verify=False):
@@ -359,7 +360,7 @@ class NativeSelectionTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(native, "_NATIVE_DIR", root))
-        self.enterContext(patch.dict(os.environ, {"REVERSI_EX_FORCE_GENERIC": "0"}))
+        self.enterContext(temporary_env("REVERSI_EX_FORCE_GENERIC", "0"))
         self.build = root / "build"
         self.build.mkdir()
         self.generic = self.build / native._GENERIC_EXE
@@ -374,7 +375,7 @@ class NativeSelectionTest(unittest.TestCase):
             self.assertEqual(native.select_native_bridge(), self.avx2)
             supports.assert_called_once_with(self.build)
             supports.reset_mock()
-            with patch.dict(os.environ, {"REVERSI_EX_FORCE_GENERIC": "1"}):
+            with temporary_env("REVERSI_EX_FORCE_GENERIC", "1"):
                 self.assertEqual(native.select_native_bridge(), self.generic)
             supports.assert_not_called()
 
@@ -416,7 +417,7 @@ class PinnedBridgeTest(unittest.TestCase):
         supported = native._supports_avx2(BUILD)
         outcomes = []
         for force, expected in (("0", AVX2_BRIDGE if supported else BRIDGE), ("1", BRIDGE)):
-            with self.subTest(force=force), patch.dict(os.environ, {"REVERSI_EX_FORCE_GENERIC": force}):
+            with self.subTest(force=force), temporary_env("REVERSI_EX_FORCE_GENERIC", force):
                 self.assertEqual(native.select_native_bridge(), expected)
                 with patch.object(native, "_start_bridge", wraps=native._start_bridge) as start:
                     self.assertIsNone(native.check_native_startup())
