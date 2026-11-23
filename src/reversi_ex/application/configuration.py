@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
-from reversi_ex.domain import Cell, Color, opponent
+from reversi_ex.domain import MODE_DEFINITIONS, Cell, Color, Mode, Victory, opponent
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,3 +40,24 @@ class MatchSettings:
     def seat(self, color: Color) -> AiSeatConfig | None:
         opponent(color)
         return self.black if color is Cell.BLACK else self.white
+
+
+@dataclass(frozen=True, slots=True)
+class ModeSetup:
+    """The next match's choices, independent of a running match."""
+
+    mode: Mode
+    width: int
+    height: int
+    victory: Victory
+    settings: MatchSettings = field(default_factory=MatchSettings)
+
+    def __post_init__(self) -> None:
+        definition = MODE_DEFINITIONS[self.mode]
+        definition.validate_dimensions(self.width, self.height)
+        definition.select_victory(self.victory)
+
+    @classmethod
+    def defaults(cls, mode: Mode) -> "ModeSetup":
+        definition = MODE_DEFINITIONS[mode]
+        return cls(mode, *definition.default_size, definition.select_victory(None))

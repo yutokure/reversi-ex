@@ -11,9 +11,11 @@ import pygame
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId
 from reversi_ex.ai.runtime import SearchRuntime
+from reversi_ex.application.dungeon import DungeonRuntime
 from reversi_ex.application.game import GameSession, MatchPhase
 from reversi_ex.application.match import AiConfigurationChanged
-from reversi_ex.domain import Cell, Position, count_discs, legal_moves
+from reversi_ex.domain import Cell, Mode, Position, Victory, count_discs, legal_moves
+from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.presentation.game import GameUI, draw_game
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
 
@@ -50,11 +52,16 @@ class GameUITests(unittest.TestCase):
 
     def click(self, key):
         self.draw()
-        buttons = {button.key: button for button in self.game.skin.buttons}
+        skin = self.game.skin
+        if self.game.in_editor and self.game.settings is None:
+            skin = self.game.editor.skin
+        buttons = {button.key: button for button in skin.buttons}
         self.assertIn(key, buttons)
         self.click_at(buttons[key].rect.center)
 
     def click_at(self, point):
+        if self.game.in_editor and self.game.settings is None:
+            self.game.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, pos=point, button=1), self.viewport)
         self.game.handle(pygame.event.Event(pygame.MOUSEBUTTONUP, pos=point, button=1), self.viewport)
 
     def key(self, key):
@@ -74,7 +81,7 @@ class GameUITests(unittest.TestCase):
             if condition():
                 return
             sleep(0.015)
-        self.fail(self.game.study_status if self.game.in_study else self.game.match_status)
+        self.fail(self.game.notice or (self.game.study_status if self.game.in_study else self.game.match_status))
 
     def test_two_players_history_pause_end_and_rematch(self):
         self.click("new")
@@ -152,22 +159,25 @@ class GameUITests(unittest.TestCase):
         self.assertEqual(self.game.analysis_config.profile.difficulty_id, DifficultyId.EASY)
         self.click("review")
         self.assertTrue(self.game.in_study)
-        self.assertEqual(self.game.analysis_reply, reply)
+        self.wait_for(lambda: self.game.analysis_reply is not None)
+        self.assertEqual(self.game.analysis_reply.request.document_id, self.game.study.document_id)
+        self.assertNotEqual(self.game.analysis_reply.request.document_id, reply.request.document_id)
 
         game_position = self.game.session.latest.position
         parent = self.game.study.selected_node
-        self.click("candidate-0")
+        candidate = self.game.analysis_reply.result.candidates[0].move
+        self.click(f"research-candidate-{candidate}")
         self.assertEqual(self.game.study.selected_node, parent)
         self.assertNotEqual(self.game.display.position, parent.position)
         self.assertEqual(self.game.study.nodes, self.game.study.mainline)
-        self.click("create-branch")
+        self.click("research-branch")
         branch = self.game.study.selected_node
         self.assertEqual(branch.parent_id, parent.node_id)
         self.assertEqual(self.game.session.latest.position, game_position)
         self.click("match-tab")
         self.click("review")
         self.assertIn(branch, self.game.study.nodes)
-        self.click(f"branch-{branch.node_id}")
+        self.click("history-3")
         self.click("save")
 
         self.game.show_match()
@@ -177,9 +187,9 @@ class GameUITests(unittest.TestCase):
         self.click("load")
         self.assertEqual(self.game.study.selected_node, branch)
         self.assertEqual(self.game.analysis_config.profile.difficulty_id, DifficultyId.EASY)
-        self.click("mainline")
+        self.click("research-mainline")
         self.assertEqual(self.game.study.selected_node, parent)
-        self.click(f"branch-{branch.node_id}")
+        self.click("history-3")
         self.assertEqual(self.game.study.selected_node, branch)
 
     def test_finish_and_load_a_rewarded_match_without_duplicate_exp(self):
@@ -198,14 +208,18 @@ class GameUITests(unittest.TestCase):
         self.assertEqual(self.game.session.phase, MatchPhase.FINISHED)
         self.assertEqual(self.game.ledger.total, 112)
 
-    def test_unimplemented_native_profile_waits_for_an_explicit_change(self):
+    def test_missing_native_executable_waits_for_an_explicit_change(self):
+        runtime = SearchRuntime(bridge_path=self.directory / "missing-native.exe")
+        self.addCleanup(runtime.wait_closed)
+        self.addCleanup(runtime.close)
+        self.game = GameUI(runtime, self.directory)
         self.click("new")
         self.click("ai-1")
         self.click("human-2")
         self.choose_profile("profile-1", EngineId.EGAROUCID, DifficultyId.MASTER)
         self.click("confirm-setup")
         self.wait_for(lambda: self.game.can_switch_failed_seat)
-        self.assertEqual(self.game.session.ai_reply.status, "unsupported_search_mode")
+        self.assertEqual(self.game.session.ai_reply.status, "bridge_missing")
         self.assertIn("Egaroucid", self.game.match_status)
         self.assertEqual(self.game.session.latest.sequence, 0)
         self.assertEqual(self.game.session.settings.black.profile.engine_id, EngineId.EGAROUCID)
@@ -214,6 +228,189 @@ class GameUITests(unittest.TestCase):
         self.assertEqual(self.game.session.settings.black.profile.engine_id, EngineId.EX)
         self.assertEqual(self.game.session.settings.black.profile.difficulty_id, DifficultyId.MASTER)
         self.assertIsInstance(self.game.session.events[0], AiConfigurationChanged)
+
+    def test_mode_setup_uses_the_preset_and_retains_each_modes_settings(self):
+        self.click("new")
+        self.click("width-dec")
+        self.click("height-inc")
+        self.click("human-2")
+        self.click("victory-least")
+        self.click("mode-corner_walls")
+        self.choose_profile("profile-2", EngineId.EGAROUCID, DifficultyId.HARD)
+        self.click("confirm-setup")
+        self.assertIn("without walls", self.game.settings.issues[Cell.WHITE])
+        self.assertIs(self.game.settings.choices.white.profile.engine_id, EngineId.EGAROUCID)
+        self.click("setup-use-ex")
+        self.assertIs(self.game.session.mode, Mode.CORNER_WALLS)
+        self.assertEqual(self.game.session.initial_position.topology.wall_mask.count(1), 4)
+        self.assertIs(self.game.session.settings.white.profile.difficulty_id, DifficultyId.HARD)
+
+        self.click("new")
+        self.click("mode-normal")
+        self.click("confirm-setup")
+        pos = self.game.session.initial_position
+        self.assertEqual((pos.topology.width, pos.topology.height, pos.victory), (7, 9, Victory.LEAST))
+        self.assertIsNone(self.game.session.settings.white)
+        self.assertEqual(pos.cell_at((2, 3)), Cell.WHITE)
+
+        self.click("new")
+        self.click("mode-least")
+        self.assertIs(self.game.setup.victory, Victory.LEAST)
+        self.game.change_dimensions(5, 8)
+        self.assertEqual(self.game.setup.width, 8)
+        self.game.change_dimensions(8, 33)
+        self.assertEqual(self.game.setup.height, 8)
+        self.click("mode-river64")
+        self.click("confirm-setup")
+        topology = self.game.session.initial_position.topology
+        self.assertEqual((topology.width, topology.height), (64, 32))
+        self.assertEqual([topology.wall_mask[y*64:(y+1)*64].count(0) for y in range(32)],
+                         [0]*12 + [64]*8 + [0]*12)
+        self.click("save")
+        self.game = GameUI(self.runtime, self.directory)
+        self.click("load")
+        self.assertIs(self.game.session.mode, Mode.RIVER64)
+        self.click("new")
+        self.click("mode-normal")
+        self.assertEqual((self.game.setup.width, self.game.setup.height), (7, 9))
+        self.click("defaults")
+        self.assertEqual((self.game.setup.width, self.game.setup.height, self.game.setup.victory),
+                         (8, 8, Victory.MOST))
+
+    def test_editor_trial_past_branch_and_original_draft_are_independent(self):
+        self.click("new")
+        self.click("mode-sandbox")
+        self.click("human-2")
+        self.click("width-inc")
+        self.click("confirm-setup")
+        self.assertTrue(self.game.in_editor)
+        draft = self.game.editor.draft
+        self.click("try")
+        self.assertTrue(self.game.in_editor)
+        self.assertFalse(draft.in_trial)
+        self.click("stamp")
+        original = draft.position
+        self.assertTrue(draft.dirty)
+        self.click("try")
+        self.assertFalse(self.game.in_editor)
+        self.assertTrue(draft.in_trial)
+        parent = self.game.session
+        for _ in range(2):
+            square = legal_moves(self.game.session.latest.position)[0].coordinate
+            self.click_at(self.game.geometry.bounds(square).center)
+            self.key(pygame.K_SPACE)
+        self.click("history-1")
+        shown = parent.displayed
+        self.assertNotEqual(shown.position, parent.latest.position)
+        with patch("pygame.scrap.put_text") as copy:
+            self.click("copy-position")
+            copied, = copy.call_args.args
+        self.assertEqual(parse_legacy_board(copied, side_to_move=shown.position.side_to_move), shown.position)
+        self.click("retry-trial")
+        self.assertNotEqual(parent.match_id, self.game.session.match_id)
+        self.assertEqual(self.game.session.trial_parent.match_id, parent.match_id)
+        self.assertEqual(self.game.session.trial_parent.sequence, shown.sequence)
+        self.assertEqual(self.game.session.latest.position, shown.position)
+        self.assertEqual(len(tuple((self.directory / "matches").glob("*.json"))), 1)
+        self.click("restore-draft")
+        self.assertEqual(draft.position, original)
+        self.assertTrue(draft.dirty)
+        self.click("exit")
+        self.click("edit-position")
+        self.assertEqual(draft.position, shown.position)
+        self.click("undo")
+        self.assertEqual(draft.position, original)
+
+    def test_dungeon_process_cancel_generated_start_and_same_board_rematch(self):
+        dungeon = DungeonRuntime()
+        self.addCleanup(dungeon.wait_closed)
+        self.addCleanup(dungeon.close)
+        self.game.dungeon = dungeon
+        original = self.game.session
+        self.click("editor-tab")
+        draft = self.game.editor.draft
+        self.click("stamp")
+        previous_draft = draft.state
+        self.click("exit")
+        self.click("pause")
+        self.click("new")
+        self.click("mode-dungeon")
+        self.click("confirm-setup")
+        self.assertTrue(self.game.generating)
+        self.click("profile-2")
+        self.assertFalse(self.game.generating)
+        self.assertIs(self.game.session, original)
+        self.click("close-picker")
+        self.click("confirm-setup")
+        self.assertTrue(self.game.generating)
+        self.click("close-setup")
+        self.assertFalse(self.game.generating)
+        self.assertIs(self.game.session, original)
+        self.assertIs(original.phase, MatchPhase.ACTIVE)
+        self.click("new")
+        self.click("width-inc")
+        self.click("victory-least")
+        self.click("human-2")
+        with patch("reversi_ex.presentation.game.randbits", return_value=42):
+            self.click("confirm-setup")
+        self.wait_for(lambda: not self.game.generating)
+        self.assertIsNone(self.game.settings, self.game.notice)
+        game = self.game.session
+        self.assertIs(game.mode, Mode.DUNGEON)
+        self.assertEqual(game.dungeon_source.seed, 42)
+        position = game.initial_position
+        self.assertEqual((position.topology.width, position.topology.height, position.victory),
+                         (17, 16, Victory.LEAST))
+        self.assertTrue(legal_moves(position))
+        self.game.rematch()
+        self.assertNotEqual(game.match_id, self.game.session.match_id)
+        self.assertEqual(position, self.game.session.initial_position)
+        self.assertEqual(game.dungeon_source, self.game.session.dungeon_source)
+        with patch("reversi_ex.presentation.game.randbits", return_value=42):
+            self.click("regenerate")
+        self.wait_for(lambda: not self.game.generating)
+        self.assertIsNone(self.game.settings, self.game.notice)
+        self.assertEqual(self.game.session.dungeon_source.seed, 43)
+        source = self.game.session.dungeon_source
+        generated = self.game.display.position
+        self.click("edit-position")
+        self.assertEqual(draft.position, generated)
+        self.assertEqual((draft.state.generation.generator_id, draft.state.generation.version,
+                          draft.state.generation.seed), (source.generator_id, source.generator_version, 43))
+        self.click("undo")
+        self.assertEqual(draft.state, previous_draft)
+
+    def test_research_starts_from_visible_preview_without_using_study_ai_as_a_seat(self):
+        self.click("new")
+        self.click("mode-corner_walls")
+        self.click("human-2")
+        self.click("confirm-setup")
+        original = self.game.session
+        initial = original.latest.position
+        self.click_at(self.game.geometry.bounds(legal_moves(initial)[0].coordinate).center)
+        self.key(pygame.K_SPACE)
+        self.click("review")
+        self.assertTrue(self.game.in_study)
+        study = self.game.study
+        source = study.selected_node
+        history = original.history
+        preview_move = legal_moves(source.position)[0].coordinate
+        self.click_at(self.game.geometry.bounds(preview_move).center)
+        preview = self.game.display.position
+        self.assertNotEqual(preview, source.position)
+        self.click("research-play")
+        game = self.game.session
+        self.assertEqual(original.history, history)
+        self.assertNotEqual(game.match_id, original.match_id)
+        self.assertIs(game.mode, Mode.CORNER_WALLS)
+        self.assertEqual(game.initial_position, preview)
+        self.assertEqual(game.study_source.document_id, study.document_id)
+        self.assertEqual(game.study_source.node_id, source.node_id)
+        self.assertEqual(game.study_source.preview_move, preview_move)
+        self.assertIsNone(game.settings.black)
+        self.assertIsNone(game.settings.white)
+        self.assertFalse(game.settings.analysis.visible)
+        self.assertIsNone(game.reward)
 
     @unittest.skipUnless(BRIDGE.is_file(), "requires the local Generic Egaroucid build")
     def test_real_native_lower_level_takes_the_black_turn(self):

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from reversi_ex.domain import Cell, Color, MatchResult, Position, TurnResolution, Victory, resolve_turn
 
-from .profiles import EngineId, EngineProfile, resolve_profile
+from .profiles import EX_ENGINE_VERSIONS, EngineId, EngineProfile, resolve_profile
 from .result import EngineResult
 
 RULES_ID = "reversi-ex-v1"
@@ -104,8 +104,12 @@ def _prepare(request: SearchRequest) -> TurnResolution | SearchReply:
     reason = capability_reason(resolution.position, request.profile, request.scoring_id)
     if reason is not None:
         return SearchReply(request, "unsupported", error=reason)
-    installed = resolve_profile(request.profile.engine_id, request.profile.difficulty_id)
-    if request.profile.engine_version != installed.engine_version:
+    profile = request.profile
+    supported_versions = (
+        EX_ENGINE_VERSIONS if profile.engine_id is EngineId.EX
+        else (resolve_profile(profile.engine_id, profile.difficulty_id).engine_version,)
+    )
+    if profile.engine_version not in supported_versions:
         return SearchReply(request, "engine_version_mismatch", error="The saved engine version is unavailable.")
     return resolution
 
@@ -123,6 +127,7 @@ def _execute(
 
         result = search_native(
             resolution.position, request.profile, cancelled=cancelled, bridge_path=bridge_path,
+            scoring_id=request.scoring_id,
         )
     if result.perspective is not resolution.position.side_to_move:
         return SearchReply(request, "failed", error="The engine returned the wrong score perspective.")
@@ -176,6 +181,14 @@ class SearchRuntime:
         self._closed = False
         self._supervisor = Thread(target=self._run, name="reversi-ex-search")
         self._supervisor.start()
+
+    def native_profile_status(self, position: Position, profile: EngineProfile) -> str | None:
+        """Check this installation's native adapter without launching an engine."""
+        if profile.engine_id is not EngineId.EGAROUCID or resolve_turn(position).result is not None:
+            return None
+        from .native import native_capability
+
+        return native_capability(position, profile, bridge_path=self._bridge_path)
 
     @staticmethod
     def _owner(request: SearchRequest) -> tuple[SearchKind, str]:

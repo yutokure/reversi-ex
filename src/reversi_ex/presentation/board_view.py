@@ -26,6 +26,22 @@ def square_name(square: Coordinate) -> str:
     return f"{column_name(square[0])}{square[1] + 1}"
 
 
+@lru_cache(maxsize=24)
+def board_preview(position: Position, size: tuple[int, int]) -> pygame.Surface:
+    image = pygame.Surface(size)
+    image.fill(palette.BACKGROUND)
+    geometry = BoardGeometry.fit(position.topology, image.get_rect())
+    image.blit(board_grid(position.topology.width, position.topology.height, geometry.tile), geometry.rect)
+    for index, stone in enumerate(position.stones):
+        bounds = geometry.bounds(position.topology.coordinates(index))
+        if position.topology.wall_mask[index]:
+            pygame.draw.rect(image, palette.PANEL, bounds)
+        elif stone != Cell.EMPTY:
+            color = palette.LIGHT_STONE if stone == Cell.WHITE else "#151A20"
+            pygame.draw.circle(image, color, bounds.center, max(1, geometry.tile // 3))
+    return image
+
+
 @dataclass(frozen=True, slots=True)
 class BoardGeometry:
     topology: BoardTopology
@@ -122,8 +138,8 @@ def board_grid(width: int, height: int, tile: int) -> pygame.Surface:
 
 def draw_board(
     surface: pygame.Surface, skin: Skin, geometry: BoardGeometry, position: Position, *,
-    legal: frozenset[Coordinate], last: Coordinate | None, focus: Coordinate | None,
-    animation: MoveAnimation | None, now_ms: int,
+    legal: frozenset[Coordinate] = frozenset(), last: Coordinate | None = None, focus: Coordinate | None = None,
+    animation: MoveAnimation | None = None, now_ms: int = 0,
 ) -> None:
     rect, tile = geometry.rect, geometry.tile
     topology = position.topology

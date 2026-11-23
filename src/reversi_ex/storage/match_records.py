@@ -7,8 +7,8 @@ from pathlib import Path
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
 from reversi_ex.ai.runtime import RULES_ID
-from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings
-from reversi_ex.application.game import GameSession, MatchPhase
+from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
+from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase, StudySource, TrialParent
 from reversi_ex.application.match import AiConfigurationChanged, MatchEnded, MatchEvent, MoveApplied, TurnPassed
 from reversi_ex.application.rewards import ExpReward, RewardOutcome
 from reversi_ex.domain import Capture, Cell, Color, DiscCounts, MatchResult, Mode, Move, Victory
@@ -197,7 +197,7 @@ def _read_event(value: object, legacy_ex: bool) -> MatchEvent:
 
 
 def match_to_dict(game: GameSession) -> dict:
-    return _envelope("match") | {
+    record = _envelope("match") | {
         "origin": "reversi_ex",
         "rules_id": RULES_ID,
         "match_id": game.match_id,
@@ -220,6 +220,16 @@ def match_to_dict(game: GameSession) -> dict:
         "events": [_write_event(event) for event in game.events],
         "reward": None if game.reward is None else asdict(game.reward),
     }
+    if game.trial_parent is not None:
+        record["trial_parent"] = asdict(game.trial_parent)
+    if game.dungeon_source is not None:
+        record["dungeon_source"] = asdict(game.dungeon_source)
+    if game.study_source is not None:
+        source = asdict(game.study_source)
+        if game.study_source.preview_move is not None:
+            source["preview_move"] = list(game.study_source.preview_move)
+        record["study_source"] = source
+    return record
 
 
 def match_from_dict(value: object, *, animate: bool = True) -> GameSession:
@@ -229,6 +239,9 @@ def match_from_dict(value: object, *, animate: bool = True) -> GameSession:
     legacy_ex = data["origin"] == "legacy_ex"
     initial = _object(data.get("initial_position"))
     current = _read_settings(data.get("current_settings"), legacy_ex)
+    parent = _object(data["trial_parent"]) if "trial_parent" in data else None
+    dungeon = _object(data["dungeon_source"]) if "dungeon_source" in data else None
+    study = _object(data["study_source"]) if "study_source" in data else None
     game = GameSession.restore(
         _string(data.get("match_id")),
         parse_legacy_board(
@@ -240,6 +253,16 @@ def match_from_dict(value: object, *, animate: bool = True) -> GameSession:
         analysis_revision=_integer(data.get("analysis_revision")), display_sequence=_integer(data.get("display_sequence")),
         phase=MatchPhase(data.get("phase")), mode=Mode(data.get("mode")),
         analysis_used=_boolean(data.get("analysis_used")), animate=animate,
+        trial_parent=None if parent is None else TrialParent(
+            _string(parent.get("match_id")), _integer(parent.get("sequence")),
+        ),
+        dungeon_source=None if dungeon is None else DungeonSource(
+            dungeon.get("seed"), dungeon.get("generator_id"), dungeon.get("generator_version"),
+        ),
+        study_source=None if study is None else StudySource(
+            _string(study.get("document_id")), _integer(study.get("node_id")),
+            None if study.get("preview_move") is None else _pair(study["preview_move"]),
+        ),
     )
     revisions = _object(data.get("controller_revisions"))
     reward = data.get("reward")
@@ -257,6 +280,35 @@ def save_match(path: Path | str, game: GameSession) -> None:
 
 def load_match(path: Path | str, *, animate: bool = True) -> GameSession:
     return match_from_dict(read_json(path), animate=animate)
+
+
+def save_mode_setups(path: Path | str, selected: Mode, setups: dict[Mode, ModeSetup]) -> None:
+    write_json(path, _envelope("mode_setups") | {
+        "selected": selected,
+        "modes": {
+            mode: {
+                "width": setup.width, "height": setup.height, "victory": setup.victory,
+                "settings": _write_settings(setup.settings),
+            }
+            for mode, setup in setups.items()
+        },
+    })
+
+
+def load_mode_setups(path: Path | str) -> tuple[Mode, dict[Mode, ModeSetup]]:
+    data = _read_envelope(read_json(path), "mode_setups")
+    selected = Mode(data.get("selected"))
+    setups = {}
+    for name, item in _object(data.get("modes")).items():
+        mode = Mode(name)
+        item = _object(item)
+        setups[mode] = ModeSetup(
+            mode, _integer(item.get("width")), _integer(item.get("height")), Victory(item.get("victory")),
+            _read_settings(item.get("settings"), legacy_ex=False),
+        )
+    if selected not in setups:
+        raise ValueError("The selected mode has no saved settings.")
+    return selected, setups
 
 
 def _read_reward(value: object) -> ExpReward:

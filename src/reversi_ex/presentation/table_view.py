@@ -36,6 +36,7 @@ def evaluation_label(skin: Skin, result: EngineResult, score: int | None) -> str
         "egaroucid_disc_difference": ("石差・Egaroucid方式", "discs · Egaroucid"),
         "terminal_disc_difference": ("確定石差・実石数", "discs · actual, final"),
         "confirmed_disc_difference": ("確定石差・実石数", "discs · actual, exact"),
+        "exact_disc_difference": ("確定石差・実石数", "discs · actual, exact"),
     }
     unit = units.get(result.value_kind)
     description = skin.language(*unit) if unit else result.value_kind

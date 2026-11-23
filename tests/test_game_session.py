@@ -10,9 +10,10 @@ from reversi_ex.ai.result import Candidate, EngineResult
 from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings
 from reversi_ex.application.game import GameSession, MatchPhase
-from reversi_ex.application.match import AiConfigurationChanged, MatchStateError, MoveApplied
+from reversi_ex.application.match import AiConfigurationChanged, MatchStateError, MoveApplied, TurnPassed
 from reversi_ex.domain import Cell, Mode, Victory, initial_position, legal_moves
 from reversi_ex.storage.legacy_board import parse_legacy_board
+from reversi_ex.storage.match_records import match_from_dict, match_to_dict
 
 
 def _first_move(position):
@@ -45,6 +46,45 @@ class _FakeRuntime:
 
 
 class GameSessionTests(unittest.TestCase):
+    def test_trial_player_color_and_starting_color_are_independent(self):
+        settings = MatchSettings(black=AiSeatConfig.choose("ex", "normal"), white=None)
+        opening = initial_position()
+        game = GameSession.start_trial(opening, settings=settings, animate=False)
+        self.assertIs(game.initial_position.side_to_move, Cell.WHITE)
+        self.assertTrue(game.can_move)
+        game.submit_move(_first_move(game.latest.position))
+        self.assertFalse(game.can_move)
+
+        forced_pass = parse_legacy_board(".BW#\n####\n####\n####")
+        game = GameSession.start_trial(forced_pass, settings=settings, starting_color=Cell.BLACK)
+        self.assertIs(game.initial_position.side_to_move, Cell.BLACK)
+        self.assertIs(game.latest.position.side_to_move, Cell.WHITE)
+        self.assertEqual(game.events, (TurnPassed(game.match_id, 1, Cell.BLACK),))
+        game.submit_move((0, 0))
+        game.show_first()
+        self.assertFalse(game.can_retry_from_displayed)
+        game.show_sequence(1)
+        self.assertTrue(game.can_retry_from_displayed)
+        replay = game.retry_from_displayed()
+        self.assertEqual(replay.events, (TurnPassed(replay.match_id, 1, Cell.BLACK),))
+        self.assertEqual(replay.trial_parent.sequence, 1)
+        self.assertTrue(replay.can_move)
+
+    def test_only_sandbox_history_at_a_human_turn_can_retry(self):
+        for mode in (Mode.NORMAL, Mode.SANDBOX):
+            game = GameSession.start(initial_position(), mode=mode, animate=False)
+            game.submit_move(_first_move(game.latest.position))
+            runtime = _FakeRuntime()
+            game.update(runtime)
+            request = runtime.requests[0]
+            game.accept_ai_reply(_reply(request))
+            game.show_sequence(1)
+            self.assertFalse(game.can_retry_from_displayed)
+            with self.assertRaises(MatchStateError):
+                game.retry_from_displayed()
+            game.show_first()
+            self.assertEqual(game.can_retry_from_displayed, mode is Mode.SANDBOX)
+
     def test_local_moves_only_during_live_turn_and_after_animation(self):
         game = GameSession.start(settings=MatchSettings(white=None))
         runtime = _FakeRuntime()
@@ -203,6 +243,25 @@ class GameSessionTests(unittest.TestCase):
 
 
 class SearchRuntimeTests(unittest.TestCase):
+    def test_saved_ex_v1_and_new_ex_v2_both_run_in_the_search_worker(self):
+        modern = resolve_profile("ex", "easy")
+        for version in ("ex-v1", "ex-v2", "ex-unknown"):
+            with self.subTest(version=version):
+                profile = replace(modern, engine_version=version)
+                game = GameSession.start(settings=MatchSettings(black=AiSeatConfig(profile), white=None))
+                saved = match_from_dict(match_to_dict(game))
+                request = SearchRequest(
+                    SearchKind.GAME, saved.match_id, 0, 0, saved.latest.position,
+                    saved.settings.black.profile, 0, Cell.BLACK,
+                )
+                self.assertTrue(self.runtime.submit(request))
+                reply = self._wait(request)
+                self.assertEqual(reply.request.profile, profile)
+                if version == "ex-unknown":
+                    self.assertEqual(reply.status, "engine_version_mismatch")
+                else:
+                    self.assertEqual(reply.status, "complete")
+                    self.assertTrue(reply.result.candidates)
     def setUp(self):
         self.runtime = SearchRuntime()
         self.addCleanup(self._close_runtime)
@@ -248,7 +307,7 @@ class SearchRuntimeTests(unittest.TestCase):
         analysis = SearchRequest(SearchKind.ANALYSIS, "study", 0, 0, position, native, 0, Cell.BLACK)
         game = SearchRequest(SearchKind.GAME, "match", 0, 0, position, native, 0, Cell.BLACK)
 
-        def search(position, profile, *, cancelled, bridge_path):
+        def search(position, profile, *, cancelled, bridge_path, scoring_id):
             if not started.is_set():
                 started.set()
                 limit = monotonic() + 5

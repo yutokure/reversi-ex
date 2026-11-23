@@ -8,10 +8,10 @@ from unittest.mock import patch
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings
-from reversi_ex.application.game import GameSession, MatchPhase
+from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase, StudySource
 from reversi_ex.application.match import MatchEnded
 from reversi_ex.application.rewards import ExpReward, RewardOutcome, match_reward
-from reversi_ex.domain import Cell, DiscCounts, MatchResult, Mode, Victory, initial_position
+from reversi_ex.domain import Cell, DiscCounts, MatchResult, Mode, Victory, initial_position, legal_moves
 from reversi_ex.storage.json_files import read_json, write_json
 from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.storage.match_records import ExpLedger, load_match, match_from_dict, match_to_dict, save_match
@@ -87,6 +87,38 @@ class MatchRecordTests(unittest.TestCase):
         loaded = match_from_dict(record)
         self.assertEqual(loaded.settings.white.profile.engine_id, EngineId.EX)
         self.assertEqual(loaded.settings.white.profile.difficulty_id, DifficultyId.MASTER)
+
+    def test_extended_match_provenance_round_trips_and_stays_with_the_board(self):
+        path = self.root / "match.json"
+        position = initial_position(Mode.NORMAL, 9, 11, victory=Victory.LEAST)
+        dungeon = GameSession.start(
+            position, mode=Mode.DUNGEON, dungeon_source=DungeonSource(123, "grid", "fixture-v1"),
+        )
+        save_match(path, dungeon)
+        loaded = load_match(path)
+        self.assertEqual(loaded.dungeon_source, dungeon.dungeon_source)
+        self.assertEqual(loaded.initial_position, position)
+        corrupted = read_json(path)
+        corrupted["dungeon_source"]["seed"] = True
+        with self.assertRaises(ValueError):
+            match_from_dict(corrupted)
+
+        trial = GameSession.start_trial(position, settings=MatchSettings(white=None))
+        trial.submit_move(legal_moves(position)[0].coordinate)
+        trial.show_first()
+        child = trial.retry_from_displayed()
+        save_match(path, child)
+        restored = load_match(path)
+        self.assertEqual(restored.trial_parent, child.trial_parent)
+        self.assertEqual(restored.history, child.history)
+        corrupted = read_json(path)
+        corrupted["trial_parent"]["match_id"] = restored.match_id
+        with self.assertRaises(ValueError):
+            match_from_dict(corrupted)
+
+        study = GameSession.start(position, study_source=StudySource("study", 2, (2, 3)))
+        save_match(path, study)
+        self.assertEqual(load_match(path).study_source, study.study_source)
 
     def test_atomic_json_preserves_good_file_and_removes_temporary_file_on_replacement_failure(self):
         path = self.root / "対局.json"

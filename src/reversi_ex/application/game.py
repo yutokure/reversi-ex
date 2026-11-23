@@ -9,7 +9,10 @@ from uuid import uuid4
 
 from reversi_ex.ai.profiles import DifficultyId
 from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime, capability_reason
-from reversi_ex.domain import Cell, Color, Coordinate, Mode, Position, initial_position, move_at, opponent, resolve_turn
+from reversi_ex.domain import (
+    MODE_DEFINITIONS, Cell, Color, Coordinate, Mode, Position, initial_position, legal_moves, move_at, opponent,
+    resolve_turn,
+)
 
 from .configuration import AiSeatConfig, AnalysisConfig, MatchSettings
 from .match import AiConfigurationChanged, HistoryEntry, MatchEnded, MatchEvent, MatchSession, MatchStateError, MoveApplied
@@ -30,14 +33,73 @@ class AnimationToken:
     id: str
 
 
+@dataclass(frozen=True, slots=True)
+class TrialParent:
+    match_id: str
+    sequence: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.match_id, str) or not self.match_id.strip():
+            raise ValueError("A parent match ID is required.")
+        if type(self.sequence) is not int or self.sequence < 0:
+            raise ValueError("The parent sequence must be a nonnegative integer.")
+
+
+@dataclass(frozen=True, slots=True)
+class DungeonSource:
+    seed: int
+    generator_id: str
+    generator_version: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.seed) is not int or not isinstance(self.generator_id, str) or not self.generator_id.strip():
+            raise ValueError("Generation provenance requires an integer seed and a generator ID.")
+        if self.generator_version is not None and (
+            not isinstance(self.generator_version, str) or not self.generator_version.strip()
+        ):
+            raise ValueError("The generator version must be nonempty text.")
+
+
+@dataclass(frozen=True, slots=True)
+class StudySource:
+    document_id: str
+    node_id: int
+    preview_move: Coordinate | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.document_id, str) or not self.document_id.strip():
+            raise ValueError("A source study ID is required.")
+        if type(self.node_id) is not int or self.node_id < 0:
+            raise ValueError("A source study node must be a nonnegative integer.")
+
+
 class GameSession:
     """A single owner for player commands, engine replies and the match history."""
 
-    def __init__(self, match: MatchSession, settings: MatchSettings, mode: Mode, *, animate: bool) -> None:
+    def __init__(
+        self, match: MatchSession, settings: MatchSettings, mode: Mode, *, animate: bool,
+        trial_parent: TrialParent | None = None, dungeon_source: DungeonSource | None = None,
+        study_source: StudySource | None = None,
+    ) -> None:
+        mode = Mode(mode)
+        position = match.initial_position
+        definition = MODE_DEFINITIONS[mode]
+        definition.validate_dimensions(position.topology.width, position.topology.height)
+        definition.select_victory(position.victory)
+        if trial_parent is not None and (
+            mode is not Mode.SANDBOX or trial_parent.match_id == match.match_id
+            or trial_parent.sequence > match.latest.sequence
+        ):
+            raise ValueError("Invalid parent for this sandbox trial.")
+        if dungeon_source is not None and mode is not Mode.DUNGEON:
+            raise ValueError("Only a dungeon match can carry generation provenance.")
         self._match = match
         self._initial_settings = settings
         self._settings = settings
         self._mode = mode
+        self._trial_parent = trial_parent
+        self._dungeon_source = dungeon_source
+        self._study_source = study_source
         self._phase = MatchPhase.ACTIVE
         self._animate = animate
         self._controller_revisions = {Cell.BLACK: 0, Cell.WHITE: 0}
@@ -57,21 +119,38 @@ class GameSession:
     def start(
         cls, position: Position | None = None, *, settings: MatchSettings | None = None,
         match_id: str | None = None, animate: bool = True, mode: Mode = Mode.NORMAL,
+        dungeon_source: DungeonSource | None = None, study_source: StudySource | None = None,
     ) -> "GameSession":
         return cls(
-            MatchSession(uuid4().hex if match_id is None else match_id, position or initial_position()),
-            settings or MatchSettings(), mode, animate=animate,
+            MatchSession(uuid4().hex if match_id is None else match_id, position or initial_position(mode)),
+            settings or MatchSettings(), mode, animate=animate, dungeon_source=dungeon_source,
+            study_source=study_source,
         )
+
+    @classmethod
+    def start_trial(
+        cls, draft: Position, *, settings: MatchSettings, starting_color: Color | None = None,
+        match_id: str | None = None, animate: bool = True,
+    ) -> "GameSession":
+        humans = tuple(color for color in (Cell.BLACK, Cell.WHITE) if settings.seat(color) is None)
+        player_color = humans[0] if len(humans) == 1 else draft.side_to_move
+        match = MatchSession.start_trial(
+            uuid4().hex if match_id is None else match_id, draft,
+            player_color=player_color, starting_color=starting_color,
+        )
+        return cls(match, settings, Mode.SANDBOX, animate=animate)
 
     @classmethod
     def restore(
         cls, match_id: str, position: Position, events: Iterable[MatchEvent], *,
         initial_settings: MatchSettings, analysis: AnalysisConfig, analysis_revision: int,
         display_sequence: int, phase: MatchPhase, mode: Mode, analysis_used: bool = False,
-        animate: bool = True,
+        animate: bool = True, trial_parent: TrialParent | None = None, dungeon_source: DungeonSource | None = None,
+        study_source: StudySource | None = None,
     ) -> "GameSession":
         match = MatchSession.restore(match_id, position, events, display_sequence=display_sequence)
-        game = cls(match, initial_settings, mode, animate=animate)
+        game = cls(match, initial_settings, mode, animate=animate, trial_parent=trial_parent,
+                   dungeon_source=dungeon_source, study_source=study_source)
         if (phase is MatchPhase.FINISHED) != (match.latest.result is not None):
             raise ValueError("Match phase disagrees with the recorded result.")
         game._phase = phase
@@ -101,6 +180,18 @@ class GameSession:
     @property
     def mode(self) -> Mode:
         return self._mode
+
+    @property
+    def trial_parent(self) -> TrialParent | None:
+        return self._trial_parent
+
+    @property
+    def dungeon_source(self) -> DungeonSource | None:
+        return self._dungeon_source
+
+    @property
+    def study_source(self) -> StudySource | None:
+        return self._study_source
 
     @property
     def initial_settings(self) -> MatchSettings:
@@ -222,11 +313,36 @@ class GameSession:
             raise ValueError("A rematch needs a new match ID.")
         game = self.start(
             self.initial_position, settings=settings or self.settings, match_id=match_id,
-            animate=self._animate, mode=self.mode,
+            animate=self._animate, mode=self.mode, dungeon_source=self.dungeon_source, study_source=self.study_source,
         )
         self.pause()
         self._invalidate()
         return game
+
+    @property
+    def can_retry_from_displayed(self) -> bool:
+        entry = self.displayed
+        return (
+            self.mode is Mode.SANDBOX and self.study_source is None and self.phase is not MatchPhase.STOPPED
+            and not self.at_latest and entry.result is None
+            and self.settings.seat(entry.position.side_to_move) is None
+            and bool(legal_moves(entry.position))
+        )
+
+    def retry_from_displayed(self, *, match_id: str | None = None) -> "GameSession":
+        if not self.can_retry_from_displayed:
+            raise MatchStateError("Choose a past sandbox position where a human can move.")
+        new_id = uuid4().hex if match_id is None else match_id
+        sequence = self.displayed.sequence
+        child = self.restore(
+            new_id, self.initial_position,
+            (replace(event, match_id=new_id) for event in self.events[:sequence]),
+            initial_settings=self.initial_settings, analysis=self.settings.analysis, analysis_revision=0,
+            display_sequence=sequence, phase=MatchPhase.ACTIVE, mode=self.mode, animate=self._animate,
+            trial_parent=TrialParent(self.match_id, sequence),
+        )
+        self.pause()
+        return child
 
     def show_sequence(self, sequence: int) -> HistoryEntry:
         previous = self.displayed.sequence
@@ -417,12 +533,17 @@ class GameSession:
         self._poll_analysis(runtime)
         return events
 
-    def start_issue(self) -> str | None:
+    def start_issues(self) -> dict[Color, str]:
         """Explain a selected AI's incompatibility before the first move."""
         start = self.latest.position if self.latest.last_move is None else resolve_turn(self.initial_position).position
-        for seat in (self.settings.black, self.settings.white):
+        issues = {}
+        for color in (Cell.BLACK, Cell.WHITE):
+            seat = self.settings.seat(color)
             if seat is not None:
                 reason = capability_reason(start, seat.profile)
                 if reason is not None:
-                    return reason
-        return None
+                    issues[color] = reason
+        return issues
+
+    def start_issue(self) -> str | None:
+        return next(iter(self.start_issues().values()), None)

@@ -3,23 +3,33 @@
 import os
 import sys
 from dataclasses import dataclass, replace
+from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
+from secrets import randbits
 
 import pygame
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
-from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime
-from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings
-from reversi_ex.application.game import AnimationToken, GameSession, MatchPhase
+from reversi_ex.ai.runtime import SearchReply, SearchRequest, SearchRuntime
+from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
+from reversi_ex.application.dungeon import DungeonReply, DungeonRequest, DungeonRuntime
+from reversi_ex.application.game import AnimationToken, DungeonSource, GameSession, MatchPhase, StudySource
 from reversi_ex.application.match import MatchEvent, MoveApplied, TurnPassed
-from reversi_ex.domain import Cell, Color, Coordinate, MatchResult, Position, Victory, legal_moves
-from reversi_ex.storage.match_records import ExpLedger, load_match, save_match
-from reversi_ex.storage.study_records import load_study, save_study
-from reversi_ex.study import StudyDocument, StudyNode
+from reversi_ex.domain import (
+    MODE_DEFINITIONS, Cell, Color, Coordinate, MatchResult, Mode, Position, Victory, initial_position, legal_moves, opponent,
+)
+from reversi_ex.editor import BoardDraft, GenerationSource, TrialStart
+from reversi_ex.storage.board_records import BoardLibrary
+from reversi_ex.storage.match_records import ExpLedger, load_match, load_mode_setups, save_match, save_mode_setups
+from reversi_ex.storage.study_records import load_study
+from reversi_ex.study import StudyDocument, StudyOrigin
 
 from . import palette
 from .board_view import BoardGeometry, MoveAnimation, square_name
+from .editor import EditorScreen, copy_board_text
 from .game_view import draw_game
+from .research import ResearchPanel
 from .table_view import BOARD_AREA, color_label, profile_label
 from .widgets import CANVAS_SIZE, Skin, Viewport
 
@@ -36,6 +46,9 @@ class SettingsDialog:
     choices: MatchSettings
     live: bool
     resume_on_close: bool
+    issues: dict[Color, str] | None = None
+    trial: TrialStart | None = None
+    study_origin: StudyOrigin | None = None
 
 
 def data_directory() -> Path:
@@ -53,24 +66,41 @@ def _frozen_bridge() -> Path | None:
 
 _ARROWS = {pygame.K_LEFT: (-1, 0), pygame.K_RIGHT: (1, 0), pygame.K_UP: (0, -1), pygame.K_DOWN: (0, 1)}
 _RESULT_STATUSES = {"ok", "complete", "partial", "timeout"}
-_PAGE_SIZE = 4
 
 
-def _standard_position(position: Position) -> bool:
-    topology = position.topology
-    return (topology.width, topology.height) == (8, 8) and not any(topology.wall_mask) and position.victory is Victory.MOST
+@lru_cache(maxsize=24)
+def _preset(mode: Mode, width: int, height: int, victory: Victory) -> Position:
+    return initial_position(mode, width, height, victory=victory)
+
+
+@lru_cache(maxsize=24)
+def _legal_squares(position: Position) -> frozenset[Coordinate]:
+    return frozenset(move.coordinate for move in legal_moves(position))
 
 
 class GameUI:
     """Translate drawing and input into public game, study and storage operations."""
 
-    def __init__(self, runtime: SearchRuntime, save_dir: Path, *, session: GameSession | None = None) -> None:
+    def __init__(
+        self, runtime: SearchRuntime, save_dir: Path, *,
+        session: GameSession | None = None, dungeon: DungeonRuntime | None = None,
+    ) -> None:
         self.runtime = runtime
         self.save_dir = save_dir
         self.ledger = ExpLedger(save_dir / "exp.json")
         self.session = session if session is not None else GameSession.start()
-        self.study: StudyDocument | None = None
+        self.setup_mode = Mode.NORMAL
+        self.mode_setups = {mode: ModeSetup.defaults(mode) for mode in Mode}
+        self.dungeon = dungeon
+        self._generation_request: DungeonRequest | None = None
+        self._prepared_dungeon: DungeonReply | None = None
+        self.research: ResearchPanel | None = None
         self.in_study = False
+        self._match_studies: dict[tuple[str, tuple[Position, ...]], ResearchPanel] = {}
+        self.editor: EditorScreen | None = None
+        self.in_editor = False
+        self._editor_from_study = False
+        self._draft_trial_id: str | None = None
         self.settings: SettingsDialog | None = None
         self.picker: tuple[EngineProfile, Color | None] | None = None
         self.skin = Skin()
@@ -78,16 +108,47 @@ class GameUI:
         self.notice = ""
         self.animation: MoveAnimation | None = None
         self._animation_token: AnimationToken | None = None
-        self._study_request: SearchRequest | None = None
-        self._study_reply: SearchReply | None = None
         self._match_request: SearchRequest | None = None
         self._match_analysis_stopped = False
         self._recorded_reward: str | None = None
         self._reward_error: str | None = None
-        self.preview: Coordinate | None = None
-        self._unsaved_branches = False
-        self._branch_page = 0
         self._now = 0
+        try:
+            self.setup_mode, setups = load_mode_setups(self.save_dir / "mode-setups.json")
+            self.mode_setups.update(setups)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as error:
+            self.notice = self.skin.language(
+                f"対局設定を読み込めませんでした。 {error}", f"Could not load match setup. {error}",
+            )
+
+    @property
+    def setup(self) -> ModeSetup:
+        return self.mode_setups[self.setup_mode]
+
+    @property
+    def setup_position(self) -> Position | None:
+        setup = self.setup
+        if setup.mode is Mode.DUNGEON:
+            return self._prepared_dungeon.position if self._prepared_dungeon is not None else None
+        return _preset(setup.mode, setup.width, setup.height, setup.victory)
+
+    @property
+    def generating(self) -> bool:
+        return self._generation_request is not None
+
+    @property
+    def can_restore_draft(self) -> bool:
+        return self.editor is not None and self.session.match_id == self._draft_trial_id and self.editor.draft.in_trial
+
+    @property
+    def study(self) -> StudyDocument | None:
+        return self.research.document if self.research is not None else None
+
+    @property
+    def preview(self) -> Coordinate | None:
+        return self.study.origin().preview_move if self.in_study else None
 
     @property
     def display(self) -> Display:
@@ -112,7 +173,7 @@ class GameUI:
             return frozenset()
         if not self.in_study and (self.animation or self.paused or not self.session.at_latest):
             return frozenset()
-        return frozenset(move.coordinate for move in legal_moves(view.position))
+        return _legal_squares(view.position)
 
     @property
     def active_color(self) -> Color | None:
@@ -157,7 +218,10 @@ class GameUI:
     @property
     def can_switch_failed_seat(self) -> bool:
         failure = self._seat_failure
-        return self.can_change_seats and failure is not None and failure.request.profile.engine_id is EngineId.EGAROUCID
+        return self.can_change_seats and (
+            bool(self.session.latest.last_move is None and self.session.start_issue())
+            or (failure is not None and failure.request.profile.engine_id is EngineId.EGAROUCID)
+        )
 
     @property
     def match_status(self) -> str:
@@ -181,6 +245,10 @@ class GameUI:
             return passed + t("最新へ戻ると対局を再開できます。", "Go to the latest position to continue the match.")
         if self._seat_failure is not None:
             return passed + self._reply_status(self._seat_failure)
+        if self.session.latest.last_move is None and (issue := self.session.start_issue()):
+            return passed + issue
+        if self.session.phase is MatchPhase.STOPPED:
+            return passed + t("対局は終了しました。", "The match has stopped.")
         if self.paused:
             return passed + t("対局は一時停止中です。", "The match is paused.")
         if self.animation is not None:
@@ -192,7 +260,7 @@ class GameUI:
 
     @property
     def match_status_color(self) -> str:
-        return palette.NOTICE if self._seat_failure or self._reward_error else palette.TEXT_MUTED
+        return palette.NOTICE if self.can_switch_failed_seat or self._seat_failure or self._reward_error else palette.TEXT_MUTED
 
     @property
     def analysis_config(self) -> AnalysisConfig:
@@ -200,12 +268,13 @@ class GameUI:
 
     @property
     def analysis_reply(self) -> SearchReply | None:
-        return self._study_reply if self.in_study else self.session.analysis_reply
+        return self.research.analysis.current_reply if self.in_study else self.session.analysis_reply
 
     @property
     def analysis_pending(self) -> bool:
-        active = self._study_request if self.in_study else self._match_request
-        return active is not None and self.analysis_reply is None
+        if self.in_study:
+            return self.research.analysis.current_pending
+        return self._match_request is not None and self.analysis_reply is None
 
     @property
     def analysis_status(self) -> str:
@@ -215,14 +284,16 @@ class GameUI:
             return self.skin.language("この局面を解析中…", "Analyzing this position…")
         return self.skin.language("現在の局面を解析できます。", "Analyze the displayed position.")
 
-    def _reply_status(self, reply: SearchReply) -> str:
+    def _engine_status_text(self, status: str) -> str:
         t = self.skin.language
-        profile = profile_label(reply.request.profile)
-        result = reply.result
-        status = reply.status
         reasons = {
             "unsupported_level": ("この難易度はネイティブ版で未実装です。", "This native level is not implemented."),
             "unsupported_search_mode": ("このネイティブ探索方式は未実装です。", "This native search mode is not implemented."),
+            "unsupported_board_size": ("Egaroucidには8×8の盤面が必要です。", "Egaroucid requires an 8×8 board."),
+            "unsupported_walls": ("Egaroucidは壁のある盤面に対応していません。", "Egaroucid requires a board without walls."),
+            "unsupported_victory": ("Egaroucidには多数勝利が必要です。", "Egaroucid requires the most-discs victory rule."),
+            "unsupported_book_policy": ("この定石設定には対応していません。", "The native engine does not support this book policy."),
+            "unsupported_scoring": ("この採点法には対応していません。", "The native engine does not support this scoring policy."),
             "bridge_missing": ("ネイティブ実行ファイルが見つかりません。", "The native executable is missing."),
             "eval_initialization_failed": ("ネイティブ評価資産を読み込めません。", "Native evaluation assets could not be loaded."),
             "book_initialization_failed": ("ネイティブ定石資産を読み込めません。", "The native book could not be loaded."),
@@ -233,11 +304,15 @@ class GameUI:
             "preempted": ("対局探索を優先しました。", "Match search took priority."),
             "timeout": ("制限時間内に評価を得られませんでした。", "No evaluation was completed within the time limit."),
         }
+        return t(*reasons[status]) if status in reasons else status.replace("_", " ")
+
+    def _reply_status(self, reply: SearchReply) -> str:
+        t = self.skin.language
+        profile = profile_label(reply.request.profile)
+        result = reply.result
+        status = reply.status
         if result is None or result.value_kind == "uncomputed":
-            if status in reasons:
-                detail = t(*reasons[status])
-            else:
-                detail = reply.error or status.replace("_", " ")
+            detail = reply.error or self._engine_status_text(status)
             return f"{profile} · {detail}"
 
         source = {"rules": t("共通ルール", "Rules"), "book": t("定石", "Book"), "search": t("探索", "Search")}
@@ -255,8 +330,13 @@ class GameUI:
 
     def update(self, now_ms: int) -> None:
         self._now = now_ms
+        if self.generating:
+            self._poll_generation()
+        if self.in_editor:
+            return
         if self.in_study:
-            self._poll_study()
+            if self.settings is None:
+                self.research.update()
             return
         if self.animation is not None:
             if self._animation_token != self.session.animation_token:
@@ -296,7 +376,7 @@ class GameUI:
 
     def play_square(self, square: Coordinate) -> None:
         if self.in_study:
-            self.choose_candidate(square)
+            self.research.preview_move(square)
         elif self.session.can_move:
             if square in self.markers:
                 self._animate_events(self.session.submit_move(square))
@@ -312,19 +392,36 @@ class GameUI:
         self._reset_match_analysis_control()
 
     def _replace_match(self, game: GameSession) -> None:
-        self._cancel_study()
-        self.clear_preview()
+        self._cancel_generation()
+        self.picker = None
+        if self.research is not None:
+            self.research.stop()
         self.session.end()
         self.session = game
-        self.in_study = False
+        self.in_study = self.in_editor = False
+        topology = game.displayed.position.topology
+        self.board_focus = (topology.width // 2 - 1, topology.height // 2 - 1)
         self._clear_animation()
         self._reset_match_analysis_control()
         self._reward_error = None
         self._persist_reward()
 
     def rematch(self) -> None:
+        same_draft = self.session.match_id == self._draft_trial_id
         self._replace_match(self.session.rematch())
+        if same_draft:
+            self._draft_trial_id = self.session.match_id
         self.notice = ""
+
+    def regenerate_dungeon(self) -> None:
+        self.open_setup()
+        if self.setup_mode is not Mode.DUNGEON:
+            self.select_mode(Mode.DUNGEON)
+        position = self.session.initial_position
+        self.change_dimensions(position.topology.width, position.topology.height)
+        self.select_victory(position.victory)
+        self.settings.choices = self.session.settings
+        self.confirm_setup()
 
     def open_setup(self) -> None:
         self._open_settings(live=False)
@@ -336,26 +433,86 @@ class GameUI:
         active = not self.in_study and self.session.phase is MatchPhase.ACTIVE
         if active:
             self.toggle_pause()
-        self.settings = SettingsDialog(self.session.settings, live, active)
+        if self.in_study:
+            self.research.stop()
+        choices = self.session.settings if live else replace(self.setup.settings, analysis=self.session.settings.analysis)
+        self.settings = SettingsDialog(choices, live, active)
+        self.notice = ""
 
     def close_dialog(self) -> None:
         if self.picker is not None:
             self.picker = None
         elif self.settings is not None:
+            if self.settings.trial is not None:
+                self.editor.draft.return_to_draft()
+            elif not self.settings.live and self.settings.study_origin is None:
+                self._cancel_generation()
+                self._remember_setup()
+                self._persist_setups()
             if self.settings.resume_on_close:
                 self.toggle_pause()
             self.settings = None
 
     def reset_setup(self) -> None:
+        self._cancel_generation()
+        self.mode_setups = {mode: ModeSetup.defaults(mode) for mode in Mode}
+        self.setup_mode = Mode.NORMAL
         self.settings.choices = MatchSettings()
+        self._clear_setup_issue()
+
+    def _remember_setup(self) -> None:
+        self.mode_setups[self.setup_mode] = replace(self.setup, settings=self.settings.choices)
+
+    def _persist_setups(self) -> None:
+        try:
+            save_mode_setups(self.save_dir / "mode-setups.json", self.setup_mode, self.mode_setups)
+        except (OSError, ValueError) as error:
+            self.notice = self.skin.language(
+                f"対局設定を保存できませんでした。 {error}", f"Could not save match setup. {error}",
+            )
+
+    def select_mode(self, mode: Mode) -> None:
+        if mode is self.setup_mode:
+            return
+        self._remember_setup()
+        self._cancel_generation()
+        self.setup_mode = mode
+        self.settings.choices = replace(self.setup.settings, analysis=self.session.settings.analysis)
+        self._clear_setup_issue()
+
+    def change_dimensions(self, width: int, height: int) -> None:
+        self._change_board_setup(width=width, height=height)
+
+    def select_victory(self, victory: Victory) -> None:
+        self._change_board_setup(victory=victory)
+
+    def _change_board_setup(self, **changes) -> None:
+        try:
+            setup = replace(self.setup, **changes)
+        except ValueError as error:
+            self.notice = str(error)
+            return
+        if setup != self.setup:
+            self._cancel_generation()
+            self.mode_setups[self.setup_mode] = setup
+            self._clear_setup_issue()
+
+    def _clear_setup_issue(self) -> None:
+        self.settings.issues = None
+        self.notice = ""
 
     def choose_owner(self, color: Color, *, ai: bool) -> None:
         choices = self.settings.choices
         previous = choices.seat(color)
         seat = (previous or AiSeatConfig.choose(EngineId.EX, DifficultyId.NORMAL)) if ai else None
+        if self.generating and seat != previous:
+            self._cancel_generation()
         self.settings.choices = replace(choices, **{color.name.lower(): seat})
+        self._clear_setup_issue()
 
     def open_seat_profile(self, color: Color) -> None:
+        if self.generating:
+            self._cancel_generation()
         self.picker = self.settings.choices.seat(color).profile, color
 
     def open_analysis_profile(self) -> None:
@@ -372,11 +529,15 @@ class GameUI:
             self.picker = resolve_profile(profile.engine_id, difficulty), target
 
     def profile_warning(self, profile: EngineProfile) -> str:
-        t = self.skin.language
-        if profile.engine_id is EngineId.EGAROUCID:
-            return t("未対応の難易度や資産不足は実行時に表示します。",
-                     "The game reports unavailable levels or missing assets when you run this profile.")
-        return ""
+        dialog = self.settings
+        position = self.display.position
+        if dialog is not None and not dialog.live:
+            origin = dialog.trial or dialog.study_origin
+            position = origin.position if origin is not None else self.setup_position
+            if position is None:
+                return ""
+        status = self.runtime.native_profile_status(position, profile)
+        return "" if status is None else self._engine_status_text(status)
 
     def apply_profile(self, profile: EngineProfile, target: Color | None) -> None:
         self.picker = None
@@ -385,6 +546,7 @@ class GameUI:
                 self._change_analysis(replace(self.analysis_config, profile=profile, scoring_id=None))
         else:
             self.settings.choices = replace(self.settings.choices, **{target.name.lower(): AiSeatConfig(profile)})
+            self._clear_setup_issue()
 
     def confirm_setup(self) -> None:
         dialog = self.settings
@@ -393,19 +555,242 @@ class GameUI:
                 if (seat := dialog.choices.seat(color)) is not None:
                     self.session.change_ai(color, seat)
             self.close_dialog()
-        else:
-            candidate = GameSession.start(settings=dialog.choices)
-            if reason := candidate.start_issue():
-                self.notice = reason
-                return
-            self.settings = None
-            self._replace_match(candidate)
+            self.notice = ""
+            return
+        if self.generating:
+            return
+        if dialog.trial is not None:
+            self._accept_setup_candidate(self._trial_candidate(dialog.trial, dialog.choices))
+            return
+        if dialog.study_origin is not None:
+            self._accept_setup_candidate(self._study_candidate(dialog.study_origin, dialog.choices))
+            return
+        if self.setup_mode is Mode.SANDBOX:
+            self.open_editor_from_setup()
+            return
+        position = self.setup_position
+        if position is None:
+            self._start_generation()
+            return
+        source = self._prepared_dungeon.source if self._prepared_dungeon is not None else None
+        self._start_from_setup(position, source=source)
+
+    def _start_from_setup(self, position: Position, *, source: DungeonSource | None = None) -> bool:
+        try:
+            candidate = GameSession.start(
+                position, settings=self.settings.choices, mode=self.setup_mode, dungeon_source=source,
+            )
+        except ValueError as error:
+            self.notice = str(error)
+            return False
+        return self._accept_setup_candidate(candidate)
+
+    def _accept_setup_candidate(self, candidate: GameSession) -> bool:
+        if issues := candidate.start_issues():
+            self.settings.issues = issues
+            self.notice = ""
+            return False
         self.notice = ""
+        dialog = self.settings
+        if self.session.events and (
+            self.session.mode is Mode.SANDBOX or dialog.study_origin is not None
+        ):
+            try:
+                self._archive_match()
+            except (OSError, ValueError) as error:
+                self.notice = str(error)
+                return False
+        if dialog.trial is not None:
+            self._remember_editor_setup(candidate.settings)
+            self._draft_trial_id = candidate.match_id
+        elif dialog.study_origin is None:
+            self._remember_setup()
+            self._persist_setups()
+        self.settings = None
+        self._replace_match(candidate)
+        return True
+
+    def switch_setup_to_ex(self) -> None:
+        dialog = self.settings
+        for color in dialog.issues or ():
+            selected = dialog.choices.seat(color).profile
+            seat = AiSeatConfig.choose(EngineId.EX, selected.difficulty_id)
+            dialog.choices = replace(dialog.choices, **{color.name.lower(): seat})
+        self._clear_setup_issue()
+        self.confirm_setup()
+
+    def _start_generation(self) -> None:
+        if self.dungeon is None:
+            self.notice = self.skin.language("ダンジョン生成を利用できません。", "Dungeon generation is unavailable.")
+            return
+        setup = self.setup
+        seed = randbits(32)
+        if self.session.dungeon_source is not None and seed == self.session.dungeon_source.seed:
+            seed ^= 1
+        request = DungeonRequest(setup.width, setup.height, seed, setup.victory)
+        self.dungeon.submit(request)
+        self._generation_request = request
+        self.notice = ""
+
+    def _cancel_generation(self) -> None:
+        if self.generating:
+            self.dungeon.cancel()
+        self._generation_request = self._prepared_dungeon = None
+
+    def _poll_generation(self) -> None:
+        request = self._generation_request
+        reply = self.dungeon.poll(request)
+        if reply is None or reply.request != request:
+            return
+        self._generation_request = None
+        if reply.error is not None:
+            self.notice = reply.error
+            return
+        position = reply.position
+        if (position is None or reply.source is None or reply.source.seed != request.seed
+                or (position.topology.width, position.topology.height, position.victory) != (
+                    request.width, request.height, request.victory
+                ) or position.side_to_move is not Cell.BLACK):
+            self.notice = self.skin.language("生成された盤面が設定と一致しません。", "The generated board does not match the setup.")
+            return
+        self._prepared_dungeon = reply
+        self.confirm_setup()
+
+    def open_editor_from_setup(self) -> None:
+        choices = self.settings.choices
+        position = self.setup_position
+        player = Cell.WHITE if choices.black is not None and choices.white is None else Cell.BLACK
+        if self.editor is None:
+            self._create_editor(BoardDraft(position, player_color=player))
+        else:
+            draft = self.editor.draft
+            draft.return_to_draft()
+            draft.set_player_color(player)
+            draft.resize(self.setup.width, self.setup.height)
+            draft.set_victory(self.setup.victory)
+        self._remember_setup()
+        self._persist_setups()
+        self.settings = None
+        self._show_editor()
+
+    def _create_editor(self, draft: BoardDraft) -> None:
+        self.editor = EditorScreen(
+            draft, BoardLibrary(self.save_dir / "boards"), on_trial=self.play_editor_trial, on_exit=self.exit_editor,
+        )
+
+    def _show_editor(self) -> None:
+        self._editor_from_study = self.in_study
+        if self.in_study:
+            self.research.stop()
+        self.session.pause()
+        self._clear_animation()
+        self._reset_match_analysis_control()
+        self.in_editor = True
+
+    def open_editor(self) -> None:
+        if self.editor is None:
+            setup = self.mode_setups[Mode.SANDBOX]
+            choices = setup.settings
+            player = Cell.WHITE if choices.black is not None and choices.white is None else Cell.BLACK
+            self._create_editor(BoardDraft(_preset(setup.mode, setup.width, setup.height, setup.victory),
+                                           player_color=player))
+        self.editor.draft.return_to_draft()
+        self._show_editor()
+
+    def exit_editor(self) -> None:
+        self._remember_editor_setup(self._trial_settings(self.editor.draft.state.player_color))
+        self.in_editor = False
+        self.in_study = self._editor_from_study
+        if self.in_study:
+            self.research.update()
+
+    def _remember_editor_setup(self, settings: MatchSettings) -> None:
+        position = self.editor.draft.position
+        topology = position.topology
+        self.mode_setups[Mode.SANDBOX] = ModeSetup(
+            Mode.SANDBOX, topology.width, topology.height, position.victory, settings,
+        )
+        self._persist_setups()
+
+    def edit_match_position(self) -> None:
+        position = self.session.displayed.position
+        source = self.session.dungeon_source
+        generation = None
+        if source is not None and source.generator_version is not None:
+            generation = GenerationSource(source.generator_id, source.generator_version, source.seed)
+        elif self.editor is not None and self.session.match_id == self._draft_trial_id:
+            generation = self.editor.draft.state.generation
+        self._edit_position(position, generation=generation)
+
+    def edit_study_position(self, origin: StudyOrigin) -> None:
+        self._edit_position(origin.position)
+
+    def _edit_position(self, position: Position, *, generation: GenerationSource | None = None) -> None:
+        if self.editor is None:
+            self._create_editor(BoardDraft(position, starting_color=position.side_to_move, generation=generation))
+        else:
+            self.editor.draft.return_to_draft()
+            self.editor.draft.edit_displayed(position, generation=generation)
+        self.editor.board.fit()
+        self._show_editor()
+
+    def copy_match_position(self) -> None:
+        t = self.skin.language
+        try:
+            copy_board_text(self.session.displayed.position)
+        except pygame.error as error:
+            self.notice = t(f"盤面をコピーできませんでした。 {error}", f"Could not copy the board. {error}")
+        else:
+            turn = sum(isinstance(event, MoveApplied) for event in self.session.events[:self.session.displayed.sequence])
+            self.notice = t(f"第{turn}手の盤面をコピーしました。", f"Copied the board after move {turn}.")
+
+    @staticmethod
+    def _trial_candidate(trial: TrialStart, choices: MatchSettings) -> GameSession:
+        return GameSession.start_trial(trial.position, settings=choices, starting_color=trial.starting_color)
+
+    def _trial_settings(self, player: Color) -> MatchSettings:
+        choices = self.mode_setups[Mode.SANDBOX].settings
+        if (choices.black is None) != (choices.white is None):
+            ai = choices.black or choices.white
+            seats = {player: None, opponent(player): ai}
+            choices = replace(choices, black=seats[Cell.BLACK], white=seats[Cell.WHITE])
+        return replace(choices, analysis=self.session.settings.analysis)
+
+    def play_editor_trial(self, trial: TrialStart) -> None:
+        choices = self._trial_settings(trial.player_color)
+        self._begin_derived(self._trial_candidate(trial, choices), trial=trial)
+
+    def _study_candidate(self, origin: StudyOrigin, choices: MatchSettings) -> GameSession:
+        topology = origin.position.topology
+        mode = Mode.NORMAL if max(topology.width, topology.height) <= 32 else Mode.SANDBOX
+        if origin.mode is not None:
+            mode = origin.mode
+        return GameSession.start(
+            origin.position, settings=choices, mode=mode,
+            study_source=StudySource(origin.document_id, origin.node_id, origin.preview_move),
+        )
+
+    def play_study_position(self, origin: StudyOrigin) -> None:
+        choices = self.session.settings
+        self._begin_derived(self._study_candidate(origin, choices), origin=origin)
+
+    def _begin_derived(
+        self, candidate: GameSession, *, trial: TrialStart | None = None, origin: StudyOrigin | None = None,
+    ) -> None:
+        self.settings = SettingsDialog(candidate.settings, False, False, trial=trial, study_origin=origin)
+        self._accept_setup_candidate(candidate)
+
+    def _archive_match(self) -> None:
+        identity = sha256(self.session.match_id.encode("utf-8")).hexdigest()
+        save_match(self.save_dir / "matches" / f"{identity}.json", self.session)
 
     def switch_failed_seat(self) -> None:
         if self.can_switch_failed_seat:
-            request = self._seat_failure.request
-            self.session.change_ai(request.color, AiSeatConfig.choose(EngineId.EX, request.profile.difficulty_id))
+            failure = self._seat_failure
+            colors = self.session.start_issues() if failure is None else (failure.request.color,)
+            for color in colors:
+                profile = self.session.settings.seat(color).profile
+                self.session.change_ai(color, AiSeatConfig.choose(EngineId.EX, profile.difficulty_id))
             self._clear_animation()
             self._reset_match_analysis_control()
 
@@ -413,11 +798,10 @@ class GameUI:
         if config == self.analysis_config:
             return
         if self.in_study:
-            self._cancel_study()
+            self.research.stop()
             self.study.set_analysis_config(config)
-            self.clear_preview()
-            if config.visible:
-                self._start_study_analysis()
+            self.research.clear_preview()
+            self.research.update()
         else:
             self._reset_match_analysis_control()
             self.session.change_analysis(config)
@@ -434,9 +818,9 @@ class GameUI:
     def analyze_or_stop(self) -> None:
         if self.in_study:
             if self.analysis_pending:
-                self._cancel_study()
+                self.research.analysis.stop_current()
             else:
-                self._start_study_analysis()
+                self.research.analysis.start_current()
         elif self.analysis_pending:
             self.session.cancel_analysis()
             self._match_request = None
@@ -447,132 +831,52 @@ class GameUI:
             self._match_analysis_stopped = False
             self._match_request = self.session.request_analysis(self.runtime)
 
-    def _study_request_fields(self) -> dict:
-        study = self.study
-        node = study.selected_node
-        return dict(
-            kind=SearchKind.ANALYSIS, document_id=study.document_id, node_id=node.node_id,
-            position_revision=node.node_id, position=node.position, profile=study.analysis_profile,
-            settings_revision=study.analysis_revision, scoring_id=study.analysis_config.scoring_id,
-            color=node.position.side_to_move,
-        )
-
-    def _start_study_analysis(self) -> None:
-        self._cancel_study()
-        request = SearchRequest(**self._study_request_fields())
-        if self.runtime.submit(request):
-            self._study_request = request
-
-    def _poll_study(self) -> None:
-        if self._study_request is not None:
-            request = self._study_request
-            reply = self.runtime.poll(request)
-            if reply is not None:
-                self._study_request = None
-                if reply.request == request and request.matches(**self._study_request_fields()):
-                    self._study_reply = reply
-
-    def _cancel_study(self) -> None:
-        if self._study_request is not None:
-            self.runtime.cancel(self._study_request)
-        self._study_request = None
-        self._study_reply = None
-
     def show_match(self) -> None:
         if self.in_study:
-            self._cancel_study()
-            self.clear_preview()
+            self.research.stop()
+            self.research.clear_preview()
             self.in_study = False
             self.notice = ""
 
     def show_study(self) -> None:
         if self.in_study:
             return
-        if self.study is None:
+        if self.research is None:
             self._open_study(StudyDocument(self.session.initial_position))
         else:
-            self._open_study(self.study)
+            self._activate_study(self.research)
 
     def study_from_match(self) -> None:
         reply = self.session.analysis_reply
-        source = self.session.displayed
         config = None
-        if (reply is not None and reply.result is not None and reply.result.value_kind != "uncomputed"
-                and reply.request.document_id == self.session.match_id and reply.request.node_id == source.sequence
-                and reply.request.position == source.position and reply.request.profile == self.analysis_config.profile
-                and reply.request.settings_revision == self.session.analysis_revision):
-            config = replace(self.analysis_config, visible=True)
+        if reply is not None and reply.result is not None and reply.result.value_kind != "uncomputed":
+            config = replace(self.session.settings.analysis, visible=True)
         study = StudyDocument.from_match(self.session, analysis_config=config)
-        existing = self.study
-        if existing is not None and existing.source_match_id == study.source_match_id and (
-            tuple(node.position for node in existing.mainline) == tuple(node.position for node in study.mainline)
-        ):
-            existing.select_node(study.selected_node.node_id)
-            if existing.analysis_config != config:
-                reply = None
-            self._open_study(existing, carried_reply=reply)
-        elif self._unsaved_branches:
-            self.notice = self.skin.language(
-                "新しい研究を開く前に、研究タブで既存の枝を保存してください。",
-                "Save the existing branches in the Study tab before opening a new study.",
-            )
+        key = (self.session.match_id, tuple(node.position for node in study.mainline))
+        panel = self._match_studies.get(key)
+        if panel is None:
+            self._open_study(study)
+            self._match_studies[key] = self.research
         else:
-            self._open_study(study, carried_reply=reply if config is not None else None)
+            self._activate_study(panel)
+            panel.select_node(study.selected_node.node_id)
 
-    def _open_study(self, study: StudyDocument, *, carried_reply: SearchReply | None = None) -> None:
-        self._cancel_study()
+    def _open_study(self, study: StudyDocument) -> None:
+        self._activate_study(ResearchPanel(
+            study, self.runtime, save_dir=self.save_dir,
+            on_edit=self.edit_study_position, on_play=self.play_study_position, on_open=self._open_study,
+        ))
+
+    def _activate_study(self, panel: ResearchPanel) -> None:
+        if self.research is not None and self.research is not panel:
+            self.research.stop()
         self.session.pause()
         self._clear_animation()
         self._reset_match_analysis_control()
-        self.study = study
+        self.research = panel
         self.in_study = True
-        self.clear_preview()
         self.notice = ""
-        selected_branch = max(0, study.selected_node.node_id - len(study.mainline))
-        self._branch_page = selected_branch // _PAGE_SIZE
-        if carried_reply is not None and carried_reply.request.position == study.selected_node.position:
-            self._study_reply = carried_reply
-        elif study.analysis_config.visible:
-            self._start_study_analysis()
-
-    def choose_candidate(self, coordinate: Coordinate) -> None:
-        if not self.in_study:
-            return
-        try:
-            self.study.preview_move(coordinate)
-        except ValueError:
-            self.clear_preview()
-            self.notice = self.skin.language("この局面では試せない手です。", "That move cannot be tried from this position.")
-        else:
-            self.preview = coordinate
-            self.notice = ""
-
-    def clear_preview(self) -> None:
-        self.preview = None
-        if self.study is not None:
-            self.study.clear_preview()
-
-    def _study_node_changed(self) -> None:
-        self.clear_preview()
-        self._cancel_study()
-        if self.analysis_config.visible:
-            self._start_study_analysis()
-
-    def create_branch(self) -> None:
-        if self.preview is not None:
-            node = self.study.create_branch()
-            self._unsaved_branches = True
-            self._branch_page = (node.node_id - len(self.study.mainline)) // _PAGE_SIZE
-            self._study_node_changed()
-            self.notice = self.skin.language("枝を追加しました。保存で記録できます。", "Branch added. Save to keep it on disk.")
-
-    def return_to_mainline(self) -> None:
-        self.study.return_to_mainline()
-        self._study_node_changed()
-
-    def select_study_node(self, node_id: int) -> None:
-        self.study.select_node(node_id)
-        self._study_node_changed()
+        panel.update()
 
     @property
     def study_status(self) -> str:
@@ -584,24 +888,6 @@ class GameUI:
         if node.node_id < len(self.study.mainline):
             return t(f"本譜 · 局面 {node.node_id}", f"Main line · Position {node.node_id}")
         return t(f"枝 {node.node_id} · {square_name(node.move)}", f"Branch {node.node_id} · {square_name(node.move)}")
-
-    @property
-    def branch_summary(self) -> str:
-        count = len(self.study.nodes) - len(self.study.mainline)
-        return self.skin.language(f"保存対象の枝  {count}", f"Branches to save  {count}")
-
-    @property
-    def branch_page(self) -> tuple[StudyNode, ...]:
-        start = len(self.study.mainline) + self._branch_page * _PAGE_SIZE
-        return self.study.nodes[start:start + _PAGE_SIZE]
-
-    @property
-    def has_more_branches(self) -> bool:
-        return len(self.study.nodes) - len(self.study.mainline) > _PAGE_SIZE
-
-    def next_branches(self) -> None:
-        count = len(self.study.nodes) - len(self.study.mainline)
-        self._branch_page = (self._branch_page + 1) % ((count + _PAGE_SIZE - 1) // _PAGE_SIZE)
 
     @property
     def _history_bounds(self) -> tuple[int, int]:
@@ -628,7 +914,7 @@ class GameUI:
             return
         self.notice = ""
         if self.in_study:
-            self.select_study_node(sequence)
+            self.research.select_node(sequence)
         else:
             self.session.show_sequence(sequence)
             self._clear_animation()
@@ -647,6 +933,19 @@ class GameUI:
     def history_latest(self) -> None:
         self._show_history(self._history_bounds[1])
 
+    def retry_trial(self) -> None:
+        if self.session.can_retry_from_displayed:
+            try:
+                self._archive_match()
+            except (OSError, ValueError) as error:
+                self.notice = str(error)
+            else:
+                same_draft = self.session.match_id == self._draft_trial_id
+                self._replace_match(self.session.retry_from_displayed())
+                if same_draft:
+                    self._draft_trial_id = self.session.match_id
+                self.notice = ""
+
     def _persist_reward(self) -> None:
         reward = self.session.reward
         if reward is None or reward.event_id == self._recorded_reward:
@@ -663,8 +962,7 @@ class GameUI:
         t = self.skin.language
         try:
             if self.in_study:
-                save_study(self.save_dir / "study.json", self.study)
-                self._unsaved_branches = False
+                self.research.save()
             else:
                 save_match(self.save_dir / "match.json", self.session)
                 self._persist_reward()
@@ -677,15 +975,13 @@ class GameUI:
         t = self.skin.language
         try:
             if self.in_study:
-                study = load_study(self.save_dir / "study.json")
-                if not _standard_position(study.initial_position):
-                    raise ValueError(t("標準8×8の研究を選んでください。", "Select a standard 8×8 study."))
+                try:
+                    study = load_study(self.save_dir / "study.rexstudy.json")
+                except FileNotFoundError:
+                    study = load_study(self.save_dir / "study.json")
                 self._open_study(study)
-                self._unsaved_branches = False
             else:
                 match = load_match(self.save_dir / "match.json")
-                if not _standard_position(match.initial_position):
-                    raise ValueError(t("標準8×8の対局を選んでください。", "Select a standard 8×8 match."))
                 self._replace_match(match)
         except FileNotFoundError:
             self.notice = t("まだ保存がありません。", "There is no saved file yet.")
@@ -695,6 +991,11 @@ class GameUI:
             self.notice = t("研究を読み込みました。", "Study loaded.") if self.in_study else t("対局を読み込みました。", "Match loaded.")
 
     def handle(self, event: pygame.event.Event, viewport: Viewport) -> None:
+        if self.in_editor and self.settings is None:
+            self.editor.handle_event(event, viewport)
+            return
+        if self.in_study and self.settings is None and self.picker is None and self.research.handle(event):
+            return
         if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             point = viewport.logical(event.pos)
             if not self.skin.click(point) and self.settings is None and self.picker is None:
@@ -710,8 +1011,6 @@ class GameUI:
         elif key == pygame.K_ESCAPE:
             if self.settings is not None or self.picker is not None:
                 self.close_dialog()
-            elif self.in_study and self.preview is not None:
-                self.clear_preview()
             elif self.in_study:
                 self.show_match()
             else:
@@ -745,29 +1044,42 @@ def run_game() -> int:
     pygame.display.init()
     pygame.font.init()
     runtime = SearchRuntime(bridge_path=_frozen_bridge())
+    dungeon = DungeonRuntime()
     try:
         window = pygame.display.set_mode(CANVAS_SIZE, pygame.RESIZABLE)
         pygame.display.set_caption("リバーシEX")
         canvas = pygame.Surface(CANVAS_SIZE)
-        game = GameUI(runtime, data_directory())
+        game = GameUI(runtime, data_directory(), dungeon=dungeon)
         clock = pygame.time.Clock()
+        draw_game(canvas, game, (-1, -1), 0)
         while True:
             viewport = Viewport.fit(window.get_size())
             now = pygame.time.get_ticks()
-            game.update(now)
-            draw_game(canvas, game, viewport.logical(pygame.mouse.get_pos()), now)
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
+                    if (game.settings is not None and not game.settings.live and game.settings.trial is None
+                            and game.settings.study_origin is None):
+                        game._remember_setup()
+                        game._persist_setups()
                     return 0
-                if event.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONUP):
+                if event.type in (
+                    pygame.KEYDOWN, pygame.KEYUP, pygame.TEXTINPUT, pygame.TEXTEDITING,
+                    pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP, pygame.MOUSEMOTION, pygame.MOUSEWHEEL,
+                    pygame.WINDOWFOCUSLOST, pygame.WINDOWLEAVE,
+                ):
                     game.handle(event, viewport)
-                    draw_game(canvas, game, viewport.logical(pygame.mouse.get_pos()), now)
+                    if event.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONUP):
+                        draw_game(canvas, game, viewport.logical(pygame.mouse.get_pos()), now)
+            game.update(now)
+            draw_game(canvas, game, viewport.logical(pygame.mouse.get_pos()), now)
             window.fill(palette.BACKGROUND)
             image = canvas if viewport.rect.size == CANVAS_SIZE else pygame.transform.smoothscale(canvas, viewport.rect.size)
             window.blit(image, viewport.rect)
             pygame.display.flip()
             clock.tick(60)
     finally:
+        dungeon.close()
         runtime.close()
         pygame.quit()
         runtime.wait_closed()
+        dungeon.wait_closed()
