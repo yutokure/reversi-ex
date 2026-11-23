@@ -7,11 +7,14 @@ import unittest
 from unittest.mock import patch
 
 from reversi_ex.ai.profiles import resolve_profile
+from reversi_ex.ai.runtime import RULES_ID
+from reversi_ex.ai.search import search_ex
+from reversi_ex.analysis.study_analysis import NodeEvaluation
 from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.application.match import MatchSession
 from reversi_ex.domain import Cell, Victory, initial_position, legal_moves
 from reversi_ex.storage.legacy_board import parse_legacy_board
-from reversi_ex.storage.study_records import load_study, save_study
+from reversi_ex.storage.study_records import load_study, load_study_analysis, save_study, save_study_analysis
 from reversi_ex.study import StudyDocument
 
 
@@ -142,3 +145,29 @@ class StudyRecordsTest(unittest.TestCase):
 
         self.assertEqual(self.path.read_bytes(), saved)
         self.assertEqual(load_study(self.path).name, "以前の研究")
+
+    def test_failed_cache_replace_leaves_tree_and_previous_cache_available_for_retry(self):
+        config = AnalysisConfig.choose("ex", "very_easy", visible=True)
+        document = StudyDocument(initial_position(), analysis_config=config)
+        node = document.selected_node
+        evaluated = search_ex(node.position, config.profile)
+        entry = NodeEvaluation(node.node_id, node.position.position_hash, config.profile,
+                               None, RULES_ID, "builtin", evaluated)
+        cache_path = self.path.with_suffix(".analysis.json")
+        save_study_analysis(cache_path, document, (entry,))
+        document.preview_move(legal_moves(node.position)[0].coordinate)
+        document.create_branch()
+        document.set_annotation("解析とは別の分岐メモ")
+        save_study(self.path, document)
+
+        with patch("reversi_ex.storage.json_files.os.replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                save_study_analysis(cache_path, document, ())
+        loaded = load_study(self.path)
+        self.assertEqual(loaded.nodes, document.nodes)
+        self.assertEqual(loaded.selected_node.annotation, "解析とは別の分岐メモ")
+        self.assertEqual(load_study_analysis(cache_path, loaded), (entry,))
+        saved_tree = self.path.read_bytes()
+        save_study_analysis(cache_path, loaded, ())
+        self.assertEqual(load_study_analysis(cache_path, loaded), ())
+        self.assertEqual(self.path.read_bytes(), saved_tree)

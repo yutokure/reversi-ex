@@ -8,12 +8,14 @@ from unittest.mock import patch
 from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
 from reversi_ex.ai.result import Candidate, EngineResult
 from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime
+from reversi_ex.analysis import StudyAnalysis
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings
 from reversi_ex.application.game import GameSession, MatchPhase
 from reversi_ex.application.match import AiConfigurationChanged, MatchStateError, MoveApplied, TurnPassed
 from reversi_ex.domain import Cell, Mode, Victory, initial_position, legal_moves
 from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.storage.match_records import match_from_dict, match_to_dict
+from reversi_ex.study.standard import parse_standard_transcript
 
 
 def _first_move(position):
@@ -300,6 +302,34 @@ class SearchRuntimeTests(unittest.TestCase):
                 self.assertEqual(reply.result.score, 1)
                 self.assertEqual(reply.result.candidates, ())
 
+    def test_real_ex_reply_waiting_for_animation_is_discarded_on_pause_and_resume(self):
+        game = GameSession.start(settings=MatchSettings(white=AiSeatConfig.choose("ex", "very_easy")))
+        game.submit_move(_first_move(game.latest.position))
+        token = game.animation_token
+        history = game.history
+        deadline = monotonic() + 8
+        while game.ai_reply is None and monotonic() < deadline:
+            game.update(self.runtime)
+            sleep(0.005)
+        self.assertIsNotNone(game.ai_reply)
+        self.assertEqual(game.ai_reply.status, "complete")
+        self.assertIsNotNone(token)
+        self.assertEqual(game.animation_token, token)
+        self.assertEqual(game.history, history)
+
+        game.pause()
+        game.resume()
+        self.assertIsNone(game.ai_reply)
+        self.assertEqual(game.finish_animation(token), ())
+        self.assertEqual(game.history, history)
+        deadline = monotonic() + 8
+        while game.history == history and monotonic() < deadline:
+            game.update(self.runtime)
+            sleep(0.005)
+        self.assertEqual(sum(isinstance(event, MoveApplied) for event in game.events), 2)
+        self.assertEqual(game.history[:len(history)], history)
+        self.assertEqual(game.latest.position.side_to_move, Cell.BLACK)
+
     def test_game_search_preempts_analysis_and_waits_for_native_cleanup(self):
         started, cleaned = Event(), Event()
         position = initial_position()
@@ -325,6 +355,52 @@ class SearchRuntimeTests(unittest.TestCase):
             self.runtime.submit(game)
             self.assertEqual(self._wait(analysis).status, "preempted")
             self.assertEqual(self._wait(game).status, "complete")
+
+    def test_game_preempts_full_study_and_study_retries_only_the_interrupted_node(self):
+        study = parse_standard_transcript("f5d6")
+        study.set_analysis_config(AnalysisConfig.choose("ex", "very_easy", visible=True))
+        analysis = StudyAnalysis(study, self.runtime)
+        game = GameSession.start(
+            settings=MatchSettings(black=AiSeatConfig.choose("ex", "very_easy"), white=None), animate=False,
+        )
+        second_node_active = Event()
+        started = []
+        run_ex = self.runtime._run_ex
+
+        def run_after_game_is_queued(job, resolution):
+            request = job.request
+            started.append(request)
+            if request.kind is SearchKind.FULL_ANALYSIS and request.node_id == 1 and not second_node_active.is_set():
+                # Control the ordering at the shared slot; run the real EX workers below.
+                second_node_active.set()
+                if not job.stopped.wait(5):
+                    raise AssertionError("The game did not preempt the active full-study job.")
+            return run_ex(job, resolution)
+
+        with patch.object(self.runtime, "_run_ex", side_effect=run_after_game_is_queued):
+            analysis.start_full()
+            deadline = monotonic() + 8
+            while analysis.progress == (0, 3) and monotonic() < deadline:
+                analysis.update()
+                sleep(0.005)
+            self.assertEqual(analysis.progress, (1, 3))
+            self.assertTrue(second_node_active.wait(5))
+            game.update(self.runtime)
+            deadline = monotonic() + 8
+            while (analysis.full_pending or game.latest.last_move is None) and monotonic() < deadline:
+                analysis.update()
+                game.update(self.runtime)
+                sleep(0.005)
+
+        self.assertIsNotNone(game.latest.last_move)
+        self.assertEqual(analysis.progress, (3, 3))
+        self.assertEqual(tuple(entry.node_id for entry in analysis.evaluations), (0, 1, 2))
+        self.assertFalse(analysis.issues)
+        self.assertEqual([(request.kind, request.node_id) for request in started], [
+            (SearchKind.FULL_ANALYSIS, 0), (SearchKind.FULL_ANALYSIS, 1), (SearchKind.GAME, 0),
+            (SearchKind.FULL_ANALYSIS, 1), (SearchKind.FULL_ANALYSIS, 2),
+        ])
+        self.assertNotEqual(started[1].job_id, started[3].job_id)
 
     def test_standard_game_plays_to_completion_with_real_spawn_ex_and_rematches(self):
         position = initial_position()

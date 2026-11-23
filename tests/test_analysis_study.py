@@ -111,6 +111,82 @@ class StudyAnalysisTest(unittest.TestCase):
         self.assertFalse(self.analysis.evaluations)
         self.assertIsNone(self.analysis.current_reply)
 
+    def test_native_history_requires_the_verified_asset_for_current_and_full_reuse(self):
+        config = AnalysisConfig.choose("egaroucid", "easy", visible=True, scoring_id="egaroucid_discs")
+        self.study.set_analysis_config(config)
+        entries = []
+        for node, asset_id in zip(self.study.mainline, ("active-assets", "active-assets", "old-assets")):
+            result = replace(result_for(node.position), asset_id=asset_id,
+                             scoring_id="egaroucid_discs", value_kind="egaroucid_disc_difference")
+            entries.append(NodeEvaluation(node.node_id, node.position.position_hash, config.profile,
+                                          config.scoring_id, RULES_ID, asset_id, result))
+        match, missing_proof, other_asset = entries
+        missing_proof = replace(missing_proof, result=replace(missing_proof.result, asset_id=None))
+        same_node_other_asset = replace(match, asset_id=other_asset.asset_id,
+                                        result=replace(match.result, asset_id=other_asset.asset_id))
+        entries = (match, missing_proof, other_asset, same_node_other_asset)
+
+        for trusted_id in (None, "active-assets"):
+            with self.subTest(trusted_id=trusted_id):
+                runtime = RecordedRuntime()
+                analysis = StudyAnalysis(self.study, runtime, native_asset_id=trusted_id)
+                analysis.restore(entries)
+                self.study.select_node(0)
+                self.assertEqual(analysis.selected_evaluation(), match if trusted_id else None)
+                for node_id in (1, 2):
+                    self.study.select_node(node_id)
+                    self.assertIsNone(analysis.selected_evaluation())
+                self.assertEqual(analysis.evaluations, entries)
+                self.assertEqual(len(evaluation_series(self.study, analysis.evaluations)), 3)
+
+                analysis.start_full()
+                self.assertEqual(analysis.progress, (1 if trusted_id else 0, 3))
+                self.assertEqual(runtime.submitted[-1].node_id, 1 if trusted_id else 0)
+                analysis.start_full(recompute=True)
+                self.assertEqual(analysis.progress, (0, 3))
+                self.assertEqual(runtime.submitted[-1].node_id, 0)
+                self.assertEqual(analysis.evaluations, entries)
+
+    def test_cache_rejects_other_effective_settings_and_explicit_reanalysis_keeps_history(self):
+        node = self.study.mainline[0]
+        self.study.select_node(node.node_id)
+        result = result_for(node.position)
+        entry = NodeEvaluation(node.node_id, node.position.position_hash, self.profile, None, RULES_ID, "builtin", result)
+        incompatible = (
+            replace(entry, profile=replace(self.profile, budget_ms=321)),
+            replace(entry, profile=replace(self.profile, engine_version="ex-v1")),
+            replace(entry, requested_scoring_id=result.scoring_id),
+            replace(entry, rules_id="old-rules"),
+            replace(entry, asset_id="other-assets"),
+        )
+        self.analysis.restore(incompatible)
+        self.assertIsNone(self.analysis.selected_evaluation())
+        self.analysis.start_full()
+        self.assertEqual(self.analysis.progress, (0, 3))
+        self.analysis.stop_full()
+
+        self.analysis.restore((entry,))
+        self.assertEqual(self.analysis.selected_evaluation(), entry)
+        self.assertTrue(self.analysis.start_current())
+        self.assertEqual(self.runtime.submitted[-1].kind, SearchKind.ANALYSIS)
+        self.assertEqual(self.analysis.evaluations, (*incompatible, entry))
+
+    def test_native_result_without_asset_id_stays_unverified_even_with_an_expected_id(self):
+        config = AnalysisConfig.choose("egaroucid", "easy", visible=True)
+        self.study.set_analysis_config(config)
+        analysis = StudyAnalysis(self.study, self.runtime, native_asset_id="active-assets")
+        analysis.start_current()
+        request = self.runtime.submitted[-1]
+        result = replace(result_for(request.position), scoring_id="egaroucid_discs",
+                         value_kind="egaroucid_disc_difference")
+        self.runtime.replies[request.job_id] = SearchReply(request, "complete", result)
+        analysis.update()
+        self.assertEqual(analysis.current_reply.result, result)
+        self.assertNotEqual(analysis.evaluations[0].asset_id, "active-assets")
+        self.assertIsNone(analysis.selected_evaluation())
+        analysis.start_full()
+        self.assertEqual(analysis.progress, (0, 3))
+
     def test_black_white_graph_series_and_same_node_improvement(self):
         entries = tuple(
             NodeEvaluation(node.node_id, node.position.position_hash, self.profile, None, RULES_ID,

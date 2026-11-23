@@ -4,10 +4,19 @@ from collections import deque
 from dataclasses import dataclass
 from uuid import uuid4
 
-from reversi_ex.ai.profiles import EngineId, EngineProfile
+from reversi_ex.ai.profiles import EX_ENGINE_VERSIONS, EngineId, EngineProfile
 from reversi_ex.ai.result import EngineResult
 from reversi_ex.ai.runtime import RULES_ID, SearchKind, SearchReply, SearchRequest, SearchRuntime
+from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.study import StudyDocument, StudyNode
+
+
+def _has_evaluation(result: EngineResult) -> bool:
+    return (
+        result.score is not None and result.value_kind != "uncomputed"
+        and result.source not in ("none", "fallback")
+        and result.status in ("complete", "timeout", "partial", "incomplete")
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,9 +32,12 @@ class NodeEvaluation:
     @property
     def key(self) -> tuple:
         result = self.result
+        asset = self.asset_id
+        if self.profile.engine_id is EngineId.EGAROUCID and result.source != "rules" and result.asset_id is None:
+            asset = f"unverified:{asset}"
         return (
             self.node_id, self.position_hash, self.profile.fingerprint, self.requested_scoring_id,
-            self.rules_id, self.asset_id, result.value_kind, result.scoring_id, result.source,
+            self.rules_id, asset, result.value_kind, result.scoring_id, result.source,
         )
 
 
@@ -35,9 +47,11 @@ class StudyAnalysis:
     def __init__(
         self, document: StudyDocument, runtime: SearchRuntime, *, native_asset_id: str | None = None,
     ) -> None:
+        """Require independently verified active assets to reuse retained native scores."""
         self.document = document
         self._runtime = runtime
-        self._native_session_id = native_asset_id or f"unverified-session:{uuid4().hex}"
+        self._native_asset_id = native_asset_id
+        self._unverified_asset_id = f"unverified-session:{uuid4().hex}"
         self._evaluations: dict[tuple, NodeEvaluation] = {}
         self.evaluation_revision = 0
         self._current: SearchRequest | None = None
@@ -52,6 +66,7 @@ class StudyAnalysis:
 
     @property
     def evaluations(self) -> tuple[NodeEvaluation, ...]:
+        """Retained results for historical graphs, export and independent cache saves."""
         return tuple(self._evaluations.values())
 
     def restore(self, evaluations: tuple[NodeEvaluation, ...]) -> None:
@@ -59,14 +74,29 @@ class StudyAnalysis:
         self.evaluation_revision += 1
 
     def selected_evaluation(self) -> NodeEvaluation | None:
+        """Return a compatible cached result for the active view and automatic analysis."""
         node = self.document.selected_node
         position_hash = node.position.position_hash
         config = self.document.analysis_config
         return next((
             entry for entry in reversed(self._evaluations.values())
             if entry.node_id == node.node_id and entry.position_hash == position_hash
-            and entry.profile == config.profile and entry.requested_scoring_id == config.scoring_id
+            and entry.result.perspective is node.position.side_to_move and self._can_reuse(entry, config)
         ), None)
+
+    def _can_reuse(self, entry: NodeEvaluation, config: AnalysisConfig) -> bool:
+        result = entry.result
+        if (entry.profile != config.profile or entry.requested_scoring_id != config.scoring_id
+                or entry.rules_id != RULES_ID or not _has_evaluation(result)):
+            return False
+        if result.source == "rules":
+            return result.value_kind == "terminal_disc_difference" and result.scoring_id == "actual_discs"
+        if config.scoring_id is not None and result.scoring_id != config.scoring_id:
+            return False
+        if config.profile.engine_id is EngineId.EX:
+            return (config.profile.engine_version in EX_ENGINE_VERSIONS
+                    and entry.asset_id == "builtin" and result.asset_id in (None, "builtin"))
+        return self._native_asset_id is not None and entry.asset_id == result.asset_id == self._native_asset_id
 
     @property
     def current_pending(self) -> bool:
@@ -145,6 +175,7 @@ class StudyAnalysis:
             self._revision = revision
 
     def start_current(self) -> bool:
+        """Explicitly search the selected position even when a cached result exists."""
         self._sync()
         self.stop_current()
         request = SearchRequest(**self._request_fields(SearchKind.ANALYSIS, self.document.selected_node))
@@ -154,19 +185,21 @@ class StudyAnalysis:
         return True
 
     def start_full(self, *, recompute: bool = False) -> None:
+        """Schedule the mainline, skipping compatible results unless recompute is requested."""
         self._sync()
         self.stop_full()
         self._issues.clear()
         config = self.document.analysis_config
         completed = {
-            (entry.node_id, entry.position_hash)
+            (entry.node_id, entry.position_hash, entry.result.perspective)
             for entry in self._evaluations.values()
-            if entry.profile == config.profile and entry.requested_scoring_id == config.scoring_id
-            and entry.rules_id == RULES_ID
-            and (entry.profile.engine_id is EngineId.EX or entry.asset_id == self._native_session_id)
+            if self._can_reuse(entry, config)
         } if not recompute else set()
         mainline = self.document.mainline
-        self._remaining.extend(node for node in mainline if (node.node_id, node.position.position_hash) not in completed)
+        self._remaining.extend(
+            node for node in mainline
+            if (node.node_id, node.position.position_hash, node.position.side_to_move) not in completed
+        )
         self._total = len(mainline)
         self._finished = self._total - len(self._remaining)
         self.update()
@@ -174,15 +207,14 @@ class StudyAnalysis:
     def _record(self, reply: SearchReply) -> bool:
         result = reply.result
         if (
-            result is None or result.score is None or result.value_kind == "uncomputed"
-            or result.source in ("none", "fallback") or result.perspective is not reply.request.side_to_move
-            or reply.status not in ("complete", "timeout", "partial", "incomplete")
+            result is None or not _has_evaluation(result) or result.perspective is not reply.request.side_to_move
+            or reply.status != result.status
         ):
             return False
         request = reply.request
-        asset_id = getattr(result, "asset_id", None) or (
-            self._native_session_id if request.profile.engine_id is EngineId.EGAROUCID else "builtin"
-        )
+        asset_id = result.asset_id or "builtin"
+        if request.profile.engine_id is EngineId.EGAROUCID and result.source != "rules" and result.asset_id is None:
+            asset_id = self._unverified_asset_id
         entry = NodeEvaluation(
             request.node_id, request.position_hash, request.profile, request.scoring_id,
             request.rules_id, asset_id, result,

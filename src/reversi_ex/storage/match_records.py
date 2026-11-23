@@ -1,7 +1,7 @@
 """Versioned match records and an idempotent local EXP ledger."""
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import os
 from pathlib import Path
 
@@ -82,8 +82,8 @@ def _read_profile(value: object, legacy_ex: bool) -> EngineProfile:
     migrated = legacy_ex and "engine_id" not in data
     difficulty = DifficultyId(_string(data.get("difficulty_id")))
     if migrated:
-        defaults = _write_profile(resolve_profile(EngineId.EX, difficulty))
-        defaults.pop("fingerprint")
+        # The engine-less schema predates the current EX evaluation.
+        defaults = asdict(replace(resolve_profile(EngineId.EX, difficulty), engine_version="ex-v1"))
         data = defaults | data
     profile = EngineProfile(
         engine_id=EngineId(_string(data.get("engine_id"))),

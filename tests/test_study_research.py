@@ -1,4 +1,4 @@
-import json
+from dataclasses import replace
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -338,8 +338,6 @@ class StudyResearchTest(unittest.TestCase):
         manifest_path = bridge.with_name("build-manifest.json")
         if not bridge.is_file() or not manifest_path.is_file():
             self.skipTest("Build the pinned RX10 bridge to run native research integration.")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-        assets = json.dumps(manifest["assets"], sort_keys=True, separators=(",", ":"))
         runtime = SearchRuntime(bridge_path=bridge)
         self.addCleanup(runtime.wait_closed, 4)
         self.addCleanup(runtime.close)
@@ -347,18 +345,31 @@ class StudyResearchTest(unittest.TestCase):
         doc.set_analysis_config(AnalysisConfig.choose("ex", "very_easy", visible=True))
         with TemporaryDirectory() as directory:
             path = Path(directory)
-            panel = ResearchPanel(doc, runtime, save_dir=path, native_asset_id=assets)
+            panel = ResearchPanel(doc, runtime, save_dir=path)
             wait_for(panel, lambda: panel.analysis.current_reply is not None)
             self.assertEqual(panel.analysis.current_reply.result.value_kind, "ex_points")
-            doc.set_analysis_config(AnalysisConfig.choose("egaroucid", "easy", visible=True))
+            config = AnalysisConfig.choose("egaroucid", "easy", visible=True)
+            doc.set_analysis_config(replace(config, profile=replace(config.profile, budget_ms=1000)))
             wait_for(panel, lambda: panel.analysis.current_reply is not None)
             result = panel.analysis.current_reply.result
             self.assertEqual(result.value_kind, "egaroucid_disc_difference", panel.analysis.current_reply)
             self.assertTrue(result.all_candidates)
             self.assertEqual(len(result.candidates), len(legal_moves(doc.selected_node.position)))
             self.assertTrue(all(candidate.pv_sources for candidate in result.candidates))
-            actual_assets = getattr(result, "asset_id", None) or assets
+            actual_assets = result.asset_id
+            self.assertRegex(actual_assets, r"^sha256:[0-9a-f]{64}$")
             self.assertEqual({entry.asset_id for entry in panel.analysis.evaluations}, {"builtin", actual_assets})
             panel.save()
-            loaded = ResearchPanel(load_study(path / "study.rexstudy.json"), runtime, save_dir=path)
+            saved_doc = load_study(path / "study.rexstudy.json")
+            loaded = ResearchPanel(saved_doc, runtime, save_dir=path)
             self.assertEqual(loaded.analysis.evaluations, panel.analysis.evaluations)
+            self.assertIsNone(loaded.analysis.selected_evaluation())
+            with_verified_assets = ResearchPanel(saved_doc, runtime, save_dir=path, native_asset_id=actual_assets)
+            with_verified_assets.update()
+            self.assertFalse(with_verified_assets.analysis.current_pending)
+            self.assertIsNone(with_verified_assets.analysis.current_reply)
+            self.assertEqual(with_verified_assets.analysis.selected_evaluation().result, result)
+
+            wait_for(loaded, lambda: loaded.analysis.current_reply is not None)
+            fresh = loaded.analysis.current_reply
+            self.assertEqual(fresh.result.asset_id if fresh.result else None, actual_assets, fresh)

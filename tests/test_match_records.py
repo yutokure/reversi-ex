@@ -7,14 +7,16 @@ import unittest
 from unittest.mock import patch
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId
-from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings
+from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
 from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase, StudySource
 from reversi_ex.application.match import MatchEnded
 from reversi_ex.application.rewards import ExpReward, RewardOutcome, match_reward
 from reversi_ex.domain import Cell, DiscCounts, MatchResult, Mode, Victory, initial_position, legal_moves
 from reversi_ex.storage.json_files import read_json, write_json
 from reversi_ex.storage.legacy_board import parse_legacy_board
-from reversi_ex.storage.match_records import ExpLedger, load_match, match_from_dict, match_to_dict, save_match
+from reversi_ex.storage.match_records import (
+    ExpLedger, load_match, load_mode_setups, match_from_dict, match_to_dict, save_match, save_mode_setups,
+)
 
 
 class MatchRecordTests(unittest.TestCase):
@@ -87,6 +89,8 @@ class MatchRecordTests(unittest.TestCase):
         loaded = match_from_dict(record)
         self.assertEqual(loaded.settings.white.profile.engine_id, EngineId.EX)
         self.assertEqual(loaded.settings.white.profile.difficulty_id, DifficultyId.MASTER)
+        self.assertEqual(loaded.settings.white.profile.engine_version, "ex-v1")
+        self.assertEqual(match_from_dict(match_to_dict(loaded)).settings, loaded.settings)
 
     def test_extended_match_provenance_round_trips_and_stays_with_the_board(self):
         path = self.root / "match.json"
@@ -128,6 +132,25 @@ class MatchRecordTests(unittest.TestCase):
                 write_json(path, {"name": "新規"})
         self.assertEqual(read_json(path), {"name": "棋譜"})
         self.assertEqual(list(self.root.iterdir()), [path])
+
+    def test_mode_settings_failed_write_keeps_selected_mode_and_independent_profiles_until_retry(self):
+        path = self.root / "mode-setups.json"
+        profiles = MatchSettings(
+            black=AiSeatConfig.choose("egaroucid", "easy"),
+            white=AiSeatConfig.choose("ex", "hard"),
+            analysis=AnalysisConfig.choose("egaroucid", "master", visible=True, scoring_id="egaroucid_discs"),
+        )
+        setups = {
+            Mode.NORMAL: ModeSetup(Mode.NORMAL, 8, 8, Victory.MOST, profiles),
+            Mode.LEAST: ModeSetup.defaults(Mode.LEAST),
+        }
+        save_mode_setups(path, Mode.NORMAL, setups)
+        with patch("reversi_ex.storage.json_files.os.replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                save_mode_setups(path, Mode.LEAST, setups)
+        self.assertEqual(load_mode_setups(path), (Mode.NORMAL, setups))
+        save_mode_setups(path, Mode.LEAST, setups)
+        self.assertEqual(load_mode_setups(path), (Mode.LEAST, setups))
 
     def test_award_survives_reload_retry_and_rematch_with_final_difficulty(self):
         board = parse_legacy_board(".WB#\n####\n####\n####")
