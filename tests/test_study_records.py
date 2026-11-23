@@ -1,0 +1,144 @@
+from copy import deepcopy
+from dataclasses import replace
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from reversi_ex.ai.profiles import resolve_profile
+from reversi_ex.application.configuration import AnalysisConfig
+from reversi_ex.application.match import MatchSession
+from reversi_ex.domain import Cell, Victory, initial_position, legal_moves
+from reversi_ex.storage.legacy_board import parse_legacy_board
+from reversi_ex.storage.study_records import load_study, save_study
+from reversi_ex.study import StudyDocument
+
+
+class StudyRecordsTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.path = Path(directory) / "研究.rexstudy.json"
+
+    def test_standard_match_and_branch_round_trip_preserve_effective_settings(self):
+        session = MatchSession("standard", initial_position())
+        while session.latest.result is None:
+            session.submit_move(legal_moves(session.latest.position)[0].coordinate)
+        recorded_history = session.history
+        config = AnalysisConfig.choose("ex", "master", visible=True, scoring_id="ex_points")
+        document = StudyDocument.from_match(session, name="八×八の検討", analysis_config=config)
+        document.set_analysis_config(replace(config, profile=replace(
+            resolve_profile("egaroucid", "master"), budget_ms=2750, engine_version="retained-version",
+        ), scoring_id="egaroucid_discs"))
+
+        mainline_move = document.mainline[1].move
+        root = document.select_node(0)
+        alternative = next(move.coordinate for move in legal_moves(root.position) if move.coordinate != mainline_move)
+        document.set_annotation("元の棋譜")
+        document.preview_move(alternative)
+        first_branch = document.create_branch()
+        document.set_annotation("候補を比較\n別の手順")
+        document.preview_move(legal_moves(first_branch.position)[0].coordinate)
+        branch = document.create_branch()
+        document.preview_move(legal_moves(branch.position)[0].coordinate)
+        save_study(self.path, document)
+
+        restored = load_study(self.path)
+
+        self.assertEqual(restored.document_id, document.document_id)
+        self.assertEqual(restored.source_match_id, session.match_id)
+        self.assertEqual(restored.name, document.name)
+        self.assertEqual(restored.initial_position, session.initial_position)
+        self.assertEqual(restored.nodes, document.nodes)
+        self.assertEqual(restored.selected_node, branch)
+        self.assertEqual(restored.analysis_config, document.analysis_config)
+        self.assertEqual(restored.analysis_profile.fingerprint, document.analysis_profile.fingerprint)
+        self.assertEqual(restored.analysis_revision, 1)
+        self.assertIsNone(restored.preview_position)
+        self.assertEqual(restored.return_to_mainline().annotation, "元の棋譜")
+        self.assertEqual(restored.select_node(first_branch.node_id).annotation, "候補を比較\n別の手順")
+        self.assertEqual(session.history, recorded_history)
+
+    def test_opening_pass_walls_and_terminal_branch_round_trip(self):
+        position = parse_legacy_board(".WB#\n####\n####\n####", side_to_move=Cell.WHITE, victory=Victory.LEAST)
+        session = MatchSession("walled", position)
+        document = StudyDocument.from_match(session)
+        self.assertIs(document.mainline[-1].passed, Cell.WHITE)
+        document.preview_move((0, 0))
+        terminal = document.create_branch()
+        self.assertIs(terminal.result.winner, Cell.WHITE)
+        save_study(self.path, document)
+
+        restored = load_study(self.path)
+
+        self.assertEqual(restored.nodes, document.nodes)
+        self.assertEqual(restored.selected_node, terminal)
+        self.assertEqual(restored.initial_position, position)
+
+    def test_terminal_standalone_study_round_trip(self):
+        terminal = parse_legacy_board("B...\n....\n....\n....")
+        document = StudyDocument(terminal)
+        save_study(self.path, document)
+
+        restored = load_study(self.path)
+
+        self.assertIsNone(restored.source_match_id)
+        self.assertEqual(restored.mainline, document.mainline)
+        self.assertIs(restored.selected_node.result.winner, Cell.BLACK)
+
+    def test_rejects_corrupt_positions_settings_history_and_tree(self):
+        position = parse_legacy_board(".WB#\n####\n####\n####", side_to_move=Cell.WHITE)
+        session = MatchSession("walled", position)
+        session.submit_move((0, 0))
+        document = StudyDocument.from_match(session)
+        document.select_node(1)
+        document.preview_move((0, 0))
+        document.create_branch()
+        save_study(self.path, document)
+        valid = json.loads(self.path.read_text(encoding="utf-8"))
+        invalid = (
+            (("schema_version",), 2),
+            (("type",), "match"),
+            (("rules_id",), "unknown"),
+            (("initial_position", "board"), ".QW#\n####\n####\n####"),
+            (("initial_position", "board"), ".WB#\n###\n####\n####"),
+            (("initial_position", "board"), ".WBx\n####\n####\n####"),
+            (("initial_position", "side_to_move"), "empty"),
+            (("mainline",), valid["mainline"][1:]),
+            (("mainline",), valid["mainline"][:-1]),
+            (("mainline", 0, "color"), "black"),
+            (("mainline", 1, "move"), [False, 0]),
+            (("mainline", 1, "move"), [3, 0]),
+            (("branches", 0, "parent_id"), document.selected_node.node_id),
+            (("branches", 0, "parent_id"), document.mainline[-1].node_id),
+            (("branches", 0, "move"), [3, 0]),
+            (("annotations",), [{"node_id": 100, "text": "unknown"}]),
+            (("selected_node_id",), False),
+            (("analysis", "visible"), 1),
+            (("analysis", "profile", "engine_id"), "auto"),
+            (("analysis", "profile", "budget_ms"), 0),
+            (("analysis", "profile", "budget_ms"), 999),
+        )
+        for keys, replacement in invalid:
+            with self.subTest(keys=keys, replacement=replacement):
+                value = deepcopy(valid)
+                parent = value
+                for key in keys[:-1]:
+                    parent = parent[key]
+                parent[keys[-1]] = replacement
+                self.path.write_text(json.dumps(value), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_study(self.path)
+
+    def test_failed_atomic_replace_keeps_previous_study(self):
+        document = StudyDocument(initial_position(), name="以前の研究")
+        save_study(self.path, document)
+        saved = self.path.read_bytes()
+        document.name = "新しい名前"
+
+        with patch("os.replace", side_effect=OSError("disk unavailable")):
+            with self.assertRaisesRegex(OSError, "disk unavailable"):
+                save_study(self.path, document)
+
+        self.assertEqual(self.path.read_bytes(), saved)
+        self.assertEqual(load_study(self.path).name, "以前の研究")

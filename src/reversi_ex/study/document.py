@@ -1,0 +1,237 @@
+"""Own a study tree independently of the live match and analysis jobs."""
+
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
+from reversi_ex.application.configuration import AnalysisConfig
+from reversi_ex.application.match import MatchEnded, MatchSession, MoveApplied, TurnPassed
+from reversi_ex.domain import Cell, Color, Coordinate, MatchResult, Position, Victory, apply_move, resolve_turn
+
+if TYPE_CHECKING:
+    from reversi_ex.application.game import GameSession
+
+
+def _default_profile(position: Position, *, terminal: bool) -> EngineProfile:
+    topology = position.topology
+    disc_count = len(position.stones) - position.stones.count(Cell.EMPTY)
+    standard = (
+        topology.width == topology.height == 8
+        and not any(topology.wall_mask)
+        and position.victory is Victory.MOST
+        and (terminal or disc_count >= 4)
+    )
+    engine = EngineId.EGAROUCID if standard else EngineId.EX
+    return resolve_profile(engine, DifficultyId.MASTER)
+
+
+@dataclass(frozen=True, slots=True)
+class StudyNode:
+    node_id: int
+    parent_id: int | None
+    position: Position
+    move: Coordinate | None = None
+    passed: Color | None = None
+    result: MatchResult | None = None
+    annotation: str = ""
+
+
+class StudyDocument:
+    """An owned snapshot of the main line, with independent branches and cursor."""
+
+    def __init__(
+        self,
+        initial_position: Position,
+        *,
+        name: str = "研究",
+        analysis_profile: EngineProfile | None = None,
+        analysis_config: AnalysisConfig | None = None,
+        document_id: str | None = None,
+        analysis_revision: int = 0,
+    ) -> None:
+        if document_id is not None and (not isinstance(document_id, str) or not document_id.strip()):
+            raise ValueError("A study document ID must be non-empty text.")
+        if type(analysis_revision) is not int or analysis_revision < 0:
+            raise ValueError("Analysis revision must be a non-negative integer.")
+        opening = resolve_turn(initial_position)
+        if analysis_config is None:
+            if analysis_profile is None:
+                analysis_profile = _default_profile(initial_position, terminal=opening.result is not None)
+            analysis_config = AnalysisConfig(analysis_profile, visible=True)
+        elif analysis_profile is not None:
+            raise ValueError("Specify one analysis configuration.")
+        self._validate_analysis_config(analysis_config)
+
+        self.name = name
+        self._document_id = uuid4().hex if document_id is None else document_id
+        self._source_match_id: str | None = None
+        self._analysis_config = analysis_config
+        self._analysis_revision = analysis_revision
+        self._nodes = [StudyNode(0, None, initial_position, result=opening.result)]
+        self._mainline_count = 1
+        self._selected_node_id = 0
+        self._preview: StudyNode | None = None
+
+    @classmethod
+    def from_match(
+        cls,
+        session: "MatchSession | GameSession",
+        *,
+        name: str = "研究",
+        analysis_profile: EngineProfile | None = None,
+        analysis_config: AnalysisConfig | None = None,
+        document_id: str | None = None,
+        analysis_revision: int = 0,
+    ) -> "StudyDocument":
+        """Copy the public rule history, selecting the source's displayed board."""
+        document = cls(
+            session.initial_position, name=name, analysis_profile=analysis_profile,
+            analysis_config=analysis_config, document_id=document_id,
+            analysis_revision=analysis_revision,
+        )
+        document._source_match_id = session.match_id
+        displayed_sequence = session.displayed.sequence
+        for entry in session.history[1:]:
+            node_id = len(document._nodes)
+            event = entry.event
+            if isinstance(event, MoveApplied):
+                node = StudyNode(node_id, node_id - 1, entry.position, move=event.move.coordinate)
+            elif isinstance(event, TurnPassed):
+                node = StudyNode(node_id, node_id - 1, entry.position, passed=event.color)
+            elif isinstance(event, MatchEnded):
+                node = StudyNode(node_id, node_id - 1, entry.position, result=event.result)
+            else:
+                continue
+            document._nodes.append(node)
+            if entry.sequence <= displayed_sequence:
+                document._selected_node_id = node_id
+        document._mainline_count = len(document._nodes)
+        return document
+
+    @property
+    def document_id(self) -> str:
+        return self._document_id
+
+    @property
+    def source_match_id(self) -> str | None:
+        return self._source_match_id
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @name.setter
+    def name(self, name: str) -> None:
+        if not isinstance(name, str):
+            raise ValueError("Study name must be text.")
+        self._name = name
+
+    @property
+    def initial_position(self) -> Position:
+        return self._nodes[0].position
+
+    @property
+    def mainline(self) -> tuple[StudyNode, ...]:
+        return tuple(self._nodes[:self._mainline_count])
+
+    @property
+    def nodes(self) -> tuple[StudyNode, ...]:
+        return tuple(self._nodes)
+
+    @property
+    def selected_node(self) -> StudyNode:
+        return self._nodes[self._selected_node_id]
+
+    @property
+    def displayed_position(self) -> Position:
+        return self._preview.position if self._preview is not None else self.selected_node.position
+
+    @property
+    def preview_position(self) -> Position | None:
+        return self._preview.position if self._preview is not None else None
+
+    @property
+    def analysis_profile(self) -> EngineProfile:
+        return self.analysis_config.profile
+
+    @property
+    def analysis_config(self) -> AnalysisConfig:
+        return self._analysis_config
+
+    @property
+    def analysis_revision(self) -> int:
+        return self._analysis_revision
+
+    def set_analysis_profile(self, profile: EngineProfile) -> None:
+        self.set_analysis_config(replace(self.analysis_config, profile=profile))
+
+    def set_analysis_config(self, config: AnalysisConfig) -> None:
+        self._validate_analysis_config(config)
+        if config != self._analysis_config:
+            self._analysis_config = config
+            self._analysis_revision += 1
+            self.clear_preview()
+
+    @staticmethod
+    def _validate_analysis_config(config: AnalysisConfig) -> None:
+        if not isinstance(config, AnalysisConfig) or not isinstance(config.profile, EngineProfile):
+            raise ValueError("An analysis configuration with an EngineProfile is required.")
+        if type(config.visible) is not bool:
+            raise ValueError("Analysis visibility must be a boolean.")
+        if config.scoring_id is not None and (
+            not isinstance(config.scoring_id, str) or not config.scoring_id.strip()
+        ):
+            raise ValueError("Analysis scoring ID must be non-empty text or null.")
+
+    def select_node(self, node_id: int) -> StudyNode:
+        node = self._node(node_id)
+        self._selected_node_id = node_id
+        self.clear_preview()
+        return node
+
+    def set_annotation(self, text: str, *, node_id: int | None = None) -> None:
+        if node_id is None:
+            node_id = self._selected_node_id
+        node = self._node(node_id)
+        if not isinstance(text, str):
+            raise ValueError("Study annotation must be text.")
+        self._nodes[node_id] = replace(node, annotation=text)
+
+    def _node(self, node_id: int) -> StudyNode:
+        if type(node_id) is not int or not 0 <= node_id < len(self._nodes):
+            raise ValueError(f"Unknown study node: {node_id!r}.")
+        return self._nodes[node_id]
+
+    def preview_move(self, coordinate: Coordinate) -> Position:
+        """Preview a legal placement from the selected position, applying forced passes."""
+        self.clear_preview()
+        parent = self.selected_node
+        before = resolve_turn(parent.position)
+        if before.result is not None:
+            raise ValueError("Cannot play a candidate from a terminal study position.")
+        position, move = apply_move(before.position, coordinate)
+        after = resolve_turn(position)
+        self._preview = StudyNode(
+            len(self._nodes), parent.node_id, after.position,
+            move=move.coordinate, passed=after.passed, result=after.result,
+        )
+        return after.position
+
+    def clear_preview(self) -> None:
+        self._preview = None
+
+    def create_branch(self) -> StudyNode:
+        """Keep the current preview as a new branch and select its node."""
+        preview = self._preview
+        if preview is None:
+            raise ValueError("Preview a candidate before creating a branch.")
+        self._nodes.append(preview)
+        return self.select_node(preview.node_id)
+
+    def return_to_mainline(self) -> StudyNode:
+        """Select the mainline ancestor of the displayed branch."""
+        node = self.selected_node
+        while node.parent_id is not None and node.node_id >= self._mainline_count:
+            node = self._nodes[node.parent_id]
+        return self.select_node(node.node_id)
