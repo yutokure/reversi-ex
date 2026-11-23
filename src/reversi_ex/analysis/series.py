@@ -73,7 +73,7 @@ def score_for(score: int, perspective: Color, view: Color) -> int:
 
 def legal_candidates(position: Position, result: EngineResult) -> tuple[Candidate, ...]:
     """Keep legal placements and omit invalid continuations before display."""
-    if result.value_kind == "uncomputed" or result.source in ("fallback", "none"):
+    if result.source in ("fallback", "none"):
         return ()
     turn = resolve_turn(position)
     if turn.result is not None:
@@ -81,6 +81,8 @@ def legal_candidates(position: Position, result: EngineResult) -> tuple[Candidat
     candidates = []
     seen = set()
     for candidate in result.candidates:
+        if result.value_kind == "uncomputed" and not isinstance(candidate, ExCandidate):
+            continue
         try:
             after, _ = apply_move(turn.position, candidate.move)
         except IllegalMove:
@@ -171,7 +173,7 @@ def improvements(document: StudyDocument, evaluations: tuple[NodeEvaluation, ...
         played = played_moves.get(entry.node_id)
         if (
             played is None or result.bound not in ("exact", "unreported") or result.source != "search"
-            or result.depth is None or result.value_kind not in _UNITS
+            or result.depth is None or result.score is None or result.value_kind not in _UNITS
             or not getattr(result, "all_candidates", True)
         ):
             continue
@@ -179,17 +181,20 @@ def improvements(document: StudyDocument, evaluations: tuple[NodeEvaluation, ...
         if entry.position_hash != node.position.position_hash:
             continue
         candidates = legal_candidates(node.position, result)
-        if not candidates:
+        if not candidates or candidates[0].move != result.candidates[0].move or candidates[0].score != result.score:
             continue
         best = candidates[0]
         actual = next((candidate for candidate in candidates if candidate.move == played), None)
         if actual is None or best.move == played:
             continue
         best_value, actual_value = (candidate_evaluation(result, candidate) for candidate in (best, actual))
+        # Native roots describe the search mode's completion. Their candidates
+        # describe whether each value is estimated or exact.
+        proof = "exact" if result.completeness == "exact" else "estimated"
         if any(
             value.value_kind != result.value_kind or value.scoring_id != result.scoring_id
-            or value.bound != result.bound or value.depth not in (None, result.depth)
-            or value.source != result.source or value.completeness != result.completeness
+            or value.bound != result.bound or value.depth != result.depth
+            or value.source != result.source or value.completeness != proof
             or value.asset_id != result.asset_id or value.mpc_percent != getattr(result, "mpc_percent", None)
             for value in (best_value, actual_value)
         ):
@@ -201,6 +206,6 @@ def improvements(document: StudyDocument, evaluations: tuple[NodeEvaluation, ...
         if difference > 0:
             suggestions.append(Improvement(
                 node.node_id, played, best.move, difference, score_unit(result),
-                result.completeness == "exact" and score_unit(result) == "discs", result.scoring_id,
+                proof == "exact" and score_unit(result) == "discs", result.scoring_id,
             ))
     return tuple(sorted(suggestions, key=lambda suggestion: (suggestion.node_id, suggestion.scoring_id)))

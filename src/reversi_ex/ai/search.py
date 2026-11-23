@@ -1,7 +1,7 @@
 """Budgeted EX search using the domain's legal moves and turn rules."""
 
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 from typing import NamedTuple
 
@@ -250,12 +250,37 @@ def _root_candidate(
     )
 
 
+def _iteration_result(
+    lines: list[_Line], depth: int, solved: bool, position: Position, passed: Color | None,
+    point_scoring: str, requested_scoring: str | None,
+) -> EngineResult:
+    sign = -1 if passed is not None else 1
+    lines.sort(key=lambda line: -line.utility)
+    candidates = tuple(_root_candidate(line, depth, sign, position.victory, point_scoring) for line in lines)
+    best = candidates[0]
+    kind, scoring, score, bound = best.value_kind, best.scoring_id, best.score, best.bound
+    if kind == "exact_disc_difference" and not solved:
+        kind, bound = "terminal_line_disc_difference", None
+    status = "complete"
+    completeness = "exact" if solved else "estimated"
+    if requested_scoring == _DISC_SCORING and not solved:
+        status = "incomplete"
+        if kind == "ex_points":
+            kind, scoring, score, bound, completeness = "uncomputed", _DISC_SCORING, None, None, "uncomputed"
+    return EngineResult(
+        candidates, kind, position.side_to_move, scoring, "search", status, depth,
+        score=score, passed=passed, bound=bound, completeness=completeness, asset_id="builtin",
+    )
+
+
 def search_ex(
     position: Position,
     profile: EngineProfile,
     *,
     cancelled: Callable[[], bool] | None = None,
     retain_completed_on_cancel: bool = False,
+    scoring_id: str | None = None,
+    on_checkpoint: Callable[[float, EngineResult], None] | None = None,
 ) -> EngineResult:
     """Return comparable candidates from the last completed depth.
 
@@ -263,7 +288,10 @@ def search_ex(
     original turn's perspective. The caller owns any seeded game selection.
     A timeout before that point returns one unscored legal fallback. An opt-in
     cooperative stop returns the last complete iteration with status partial.
-    Without a checkpoint, cancellation returns an uncomputed result.
+    Without a checkpoint, cancellation returns an uncomputed result. Checkpoint
+    timestamps use the monotonic clock and mark completion of all root moves.
+    An actual-disc request retains the candidates of unresolved iterations
+    without promoting an estimated best move to an exact root value.
     """
     if profile.engine_id is not EngineId.EX:
         raise ValueError("EX search requires an EX profile.")
@@ -273,11 +301,12 @@ def search_ex(
     deadline = monotonic() + profile.budget_ms / 1000
     perspective = position.side_to_move
     legacy = profile.engine_version == "ex-v1"
-    scoring_id = f"ex_pt_v{1 if legacy else 2}_{position.victory.value}"
+    point_scoring = f"ex_pt_v{1 if legacy else 2}_{position.victory.value}"
     passed = None
     first = None
     completed: list[_Line] = []
     completed_depth = None
+    last_checkpoint = None
     solved = False
     status = "complete"
     try:
@@ -304,9 +333,15 @@ def search_ex(
                 search.check_stop()
                 # A full root window gives every candidate a comparable utility.
                 iteration.append(search.play(move, side, other, depth, -_INFINITY, _INFINITY))
+            completed_at = monotonic()
+            if completed_at >= deadline:
+                raise _SearchStopped("timeout")
             completed, completed_depth = iteration, depth
             solved = all(line.solved for line in completed)
-            search.check_stop()
+            if on_checkpoint is not None:
+                last_checkpoint = _iteration_result(completed, depth, solved, position, passed, point_scoring, scoring_id)
+                on_checkpoint(completed_at, last_checkpoint)
+            search.check_cancelled()
             if solved:
                 break
     except _SearchStopped as stop:
@@ -314,27 +349,20 @@ def search_ex(
 
     if status == "cancelled" and (not retain_completed_on_cancel or completed_depth is None):
         return EngineResult(
-            (), "uncomputed", perspective, scoring_id, "search", status, None,
+            (), "uncomputed", perspective, scoring_id or point_scoring, "search", status, None,
             passed=passed, completeness="uncomputed",
         )
     if completed_depth is None:
         return EngineResult(
-            (Candidate(first.coordinate, 0),), "uncomputed", perspective, scoring_id,
+            (Candidate(first.coordinate, 0),), "uncomputed", perspective, scoring_id or point_scoring,
             "fallback", status, None, passed=passed, completeness="uncomputed",
         )
 
-    sign = -1 if passed is not None else 1
-    completed.sort(key=lambda line: -line.utility)
-    candidates = tuple(
-        _root_candidate(line, completed_depth, sign, position.victory, scoring_id) for line in completed
+    result = last_checkpoint or _iteration_result(
+        completed, completed_depth, solved, position, passed, point_scoring, scoring_id,
     )
-    best = candidates[0]
-    kind, bound = best.value_kind, best.bound
-    if kind == "exact_disc_difference" and not solved:
-        kind, bound = "terminal_line_disc_difference", None
-    return EngineResult(
-        candidates, kind, perspective, best.scoring_id, "search",
-        "partial" if status == "cancelled" else status, completed_depth,
-        score=best.score, passed=passed, bound=bound, completeness="exact" if solved else "estimated",
-        asset_id="builtin",
-    )
+    if status == "cancelled":
+        return replace(result, status="partial")
+    if status == "timeout" and result.status != "incomplete":
+        return replace(result, status="timeout")
+    return result

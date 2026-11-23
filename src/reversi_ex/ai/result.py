@@ -31,7 +31,8 @@ class EngineResult:
 
     After a forced pass, passed identifies the original player and the moves
     belong to the opponent. PVs contain placements in play order. The root
-    score is absent when no evaluated result is available. An EX root with
+    score is absent when no root value is available. An unresolved exact EX
+    request may still carry evaluated candidates. An EX root with
     unresolved siblings can report the best terminal line's disc margin as
     terminal_line_disc_difference. Only exact_disc_difference certifies a
     searched position's optimal disc margin.

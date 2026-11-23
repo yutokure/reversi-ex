@@ -9,7 +9,7 @@ from unittest.mock import patch
 from reversi_ex.ai.profiles import resolve_profile
 from reversi_ex.ai.runtime import RULES_ID
 from reversi_ex.ai.search import search_ex
-from reversi_ex.analysis.series import candidate_evaluation
+from reversi_ex.analysis.series import candidate_evaluation, legal_candidates
 from reversi_ex.analysis.study_analysis import NodeEvaluation
 from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.application.match import MatchSession
@@ -199,3 +199,64 @@ class StudyRecordsTest(unittest.TestCase):
         exact_line, heuristic = (candidate_evaluation(migrated, candidate) for candidate in migrated.candidates)
         self.assertEqual((exact_line.score, exact_line.unit, exact_line.completeness), (6, "discs", "estimated"))
         self.assertEqual((heuristic.score, heuristic.value_kind, heuristic.scoring_id), (114, "ex_points", "ex_pt_v2_most"))
+
+    def test_legacy_mixed_zero_is_a_draw_only_when_the_saved_pv_proves_it(self):
+        profile = resolve_profile("ex", "very_easy")
+        position = parse_legacy_board("#.####WW\nBW.WB#WW\n#B####WW\n########")
+        document = StudyDocument(position)
+        result = search_ex(position, profile)
+        entry = NodeEvaluation(0, position.position_hash, profile, None, RULES_ID, "builtin", result)
+        path = self.path.with_suffix(".analysis.json")
+        save_study_analysis(path, document, (entry,))
+        legacy = json.loads(path.read_text(encoding="utf-8"))
+        saved = legacy["evaluations"][0]["result"]
+        saved["candidates"] = [
+            {key: candidate[key] for key in ("move", "score", "pv")} for candidate in saved["candidates"]
+        ]
+
+        def restore():
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            return load_study_analysis(path, document)[0].result
+
+        migrated = restore()
+        points, draw = (candidate_evaluation(migrated, candidate) for candidate in migrated.candidates)
+        self.assertEqual((points.score, points.unit, points.bound), (0, "pt", "exact"))
+        self.assertEqual(
+            (draw.score, draw.value_kind, draw.scoring_id, draw.bound),
+            (0, "terminal_line_disc_difference", "actual_discs", None),
+        )
+
+        # The equally ranked line can also be the stored representative zero.
+        saved["candidates"].reverse()
+        migrated = restore()
+        self.assertEqual((migrated.value_kind, migrated.score, migrated.bound),
+                         ("terminal_line_disc_difference", 0, None))
+        saved["candidates"][0]["pv"] = []
+        migrated = restore()
+        uncertain = candidate_evaluation(migrated, migrated.candidates[0])
+        self.assertEqual((uncertain.value_kind, uncertain.bound, migrated.bound), ("ex_points", None, None))
+        saved["candidates"][0]["pv"] = [[1, 0]]
+        with self.assertRaisesRegex(ValueError, "Invalid candidates or principal variation"):
+            restore()
+
+    def test_actual_disc_cache_retains_candidates_without_fabricating_a_root_score(self):
+        profile = resolve_profile("ex", "very_easy")
+        position = parse_legacy_board(".B..\nBWW.\n....\n....", victory=Victory.LEAST)
+        document = StudyDocument(position)
+        result = search_ex(position, profile, scoring_id="actual_discs")
+        entry = NodeEvaluation(0, position.position_hash, profile, "actual_discs", RULES_ID, "builtin", result)
+        path = self.path.with_suffix(".analysis.json")
+        self.assertIsNone(result.score)
+        self.assertEqual(legal_candidates(position, result), result.candidates)
+        self.assertTrue(result.candidates)
+        save_study_analysis(path, document, (entry,))
+        self.assertEqual(load_study_analysis(path, document), (entry,))
+
+        old_position = replace(position, victory=Victory.MOST)
+        old_document = StudyDocument(old_position)
+        old_result = search_ex(old_position, profile)
+        self.assertEqual((old_result.status, old_result.value_kind), ("complete", "terminal_line_disc_difference"))
+        old_entry = replace(entry, position_hash=old_position.position_hash, result=old_result)
+        save_study_analysis(path, old_document, (old_entry,))
+        restored, = load_study_analysis(path, old_document)
+        self.assertEqual(restored.result, replace(old_result, status="incomplete"))

@@ -14,7 +14,7 @@ from reversi_ex.analysis.series import legal_candidates
 from reversi_ex.analysis.study_analysis import NodeEvaluation
 from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.application.match import MatchSession
-from reversi_ex.domain import Cell, Coordinate, Mode, Position, Victory
+from reversi_ex.domain import Cell, Coordinate, Mode, Position, Victory, apply_move, resolve_turn
 from reversi_ex.storage.json_files import read_json, write_json
 from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
 from reversi_ex.study import StudyDocument, StudyMetadata, StudyNode
@@ -301,45 +301,71 @@ def _read_candidate(candidate: dict) -> Candidate:
     )
 
 
-def _restore_legacy_ex_scores(result: EngineResult) -> EngineResult:
+def _restore_legacy_ex_scores(position: Position, result: EngineResult) -> EngineResult:
     """Decode terminal PV values saved in the old mixed EX point scale."""
     scoring_id = result.scoring_id
     if (
-        result.value_kind != "ex_points" or result.depth is None or result.score is None
-        or scoring_id not in ("ex_pt_v1_most", "ex_pt_v1_least", "ex_pt_v2_most", "ex_pt_v2_least")
+        result.value_kind != "ex_points" or result.source != "search"
+        or result.depth is None or result.score is None
+        or scoring_id not in (f"ex_pt_v1_{position.victory.value}", f"ex_pt_v2_{position.victory.value}")
+        or not any(type(candidate) is Candidate for candidate in result.candidates)
     ):
         return result
 
-    def legacy_margin(score: int) -> int:
-        utility = abs(score) - (EX_POINT_LIMIT + 1)
-        return utility if (score > 0) != scoring_id.endswith("_least") else -utility
+    def restore(candidate: Candidate) -> Candidate:
+        if type(candidate) is not Candidate:
+            return candidate
+        kind, scoring, score, bound = result.value_kind, scoring_id, candidate.score, result.bound
+        terminal_margin = None
+        terminal_offset = EX_POINT_LIMIT + 1
+        if abs(score) == terminal_offset:
+            raise ValueError("Invalid legacy EX terminal score.")
+        if abs(score) > terminal_offset:
+            utility = abs(score) - terminal_offset
+            terminal_margin = utility if (score > 0) != (position.victory is Victory.LEAST) else -utility
+        elif score == 0:
+            # A legacy zero is ambiguous unless a validated line accounts for
+            # the evaluated leaf. A missing PV cannot support a comparison.
+            bound = None
+            if 0 < len(candidate.pv) <= result.depth:
+                current = position
+                for move in candidate.pv:
+                    current, _ = apply_move(resolve_turn(current).position, move)
+                terminal = resolve_turn(current).result
+                if terminal is not None and terminal.counts.black == terminal.counts.white:
+                    terminal_margin = 0
+                elif terminal is None and len(candidate.pv) == result.depth:
+                    bound = result.bound
 
-    candidates = tuple(
-        ExCandidate(
-            candidate.move, legacy_margin(candidate.score), candidate.pv,
-            value_kind="terminal_line_disc_difference", scoring_id="actual_discs",
-            depth=result.depth, bound=None, completeness="estimated",
+        if terminal_margin is not None:
+            kind, scoring, score, bound = "terminal_line_disc_difference", "actual_discs", terminal_margin, None
+        elif bound == result.bound:
+            return candidate
+        return ExCandidate(
+            candidate.move, score, candidate.pv, value_kind=kind, scoring_id=scoring,
+            depth=result.depth, bound=bound, completeness="estimated",
         )
-        if type(candidate) is Candidate and abs(candidate.score) > EX_POINT_LIMIT
-        else candidate
-        for candidate in result.candidates
-    )
-    if abs(result.score) <= EX_POINT_LIMIT:
-        return replace(result, candidates=candidates)
-    # Other candidates still use the old root point metadata. Keep it on
-    # each candidate explicitly before changing the root's own scale.
-    candidates = tuple(
-        ExCandidate(
-            candidate.move, candidate.score, candidate.pv, value_kind=result.value_kind,
-            scoring_id=scoring_id, depth=result.depth, bound=result.bound, completeness="estimated",
+
+    candidates = tuple(restore(candidate) for candidate in result.candidates)
+    original_best, best = result.candidates[0], candidates[0]
+    if abs(result.score) > EX_POINT_LIMIT and result.score != original_best.score:
+        raise ValueError("Legacy EX root score does not match its leading candidate.")
+    if type(original_best) is Candidate and result.score == original_best.score:
+        if not isinstance(best, ExCandidate):
+            return replace(result, candidates=candidates)
+        # Preserve point scores and their bounds before replacing root metadata.
+        candidates = tuple(
+            ExCandidate(
+                candidate.move, candidate.score, candidate.pv, value_kind=result.value_kind,
+                scoring_id=scoring_id, depth=result.depth, bound=result.bound, completeness="estimated",
+            ) if type(candidate) is Candidate else candidate
+            for candidate in candidates
         )
-        if type(candidate) is Candidate else candidate
-        for candidate in candidates
-    )
-    return replace(
-        result, candidates=candidates, score=legacy_margin(result.score),
-        value_kind="terminal_line_disc_difference", scoring_id="actual_discs", bound=None,
-    )
+        return replace(
+            result, candidates=candidates, score=best.score, value_kind=best.value_kind,
+            scoring_id=best.scoring_id, bound=best.bound, completeness=best.completeness,
+        )
+    return replace(result, candidates=candidates, bound=None if result.score == 0 else result.bound)
 
 
 def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation:
@@ -362,8 +388,15 @@ def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation
         _nonempty_text(saved["source"], "result source"), _nonempty_text(saved["status"], "result status"),
         _optional_integer(saved["depth"], "depth"),
     )
+    score = saved["score"]
+    if score is None and not (
+        saved["value_kind"] == "uncomputed" and saved["scoring_id"] == "actual_discs"
+        and saved["source"] == "search" and saved["status"] in ("incomplete", "partial")
+        and candidates and all(isinstance(candidate, ExCandidate) for candidate in candidates)
+    ):
+        raise ValueError("An evaluated score must be an integer.")
     kwargs = dict(
-        score=_score(saved["score"]), passed=None if passed is None else Cell(passed),
+        score=None if score is None else _score(score), passed=None if passed is None else Cell(passed),
         bound=_optional_text(saved["bound"], "bound"), completeness=_optional_text(saved["completeness"], "completeness"),
     )
     asset_id = _nonempty_text(item["asset_id"], "asset identity")
@@ -390,12 +423,23 @@ def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation
             comparison_mpc_percent=_optional_percent(saved["comparison_mpc_percent"], "comparison MPC"),
         )
     else:
-        result = _restore_legacy_ex_scores(EngineResult(*args, **kwargs))
+        result = EngineResult(*args, **kwargs)
     if legal_candidates(node.position, result) != result.candidates:
         raise ValueError(f"Invalid candidates or principal variation at node {node_id}.")
+    profile = _read_profile(item["profile"])
+    requested_scoring = _optional_text(item["requested_scoring_id"], "requested scoring policy")
+    if profile.engine_id is EngineId.EX and type(result) is EngineResult:
+        result = _restore_legacy_ex_scores(node.position, result)
+        if (
+            requested_scoring == "actual_discs" and result.status == "complete" and not (
+                result.value_kind in ("exact_disc_difference", "terminal_disc_difference")
+                and result.scoring_id == "actual_discs" and result.completeness == result.bound == "exact"
+                and result.score is not None
+            )
+        ):
+            result = replace(result, status="incomplete")
     return NodeEvaluation(
-        node_id, node.position.position_hash, _read_profile(item["profile"]),
-        _optional_text(item["requested_scoring_id"], "requested scoring policy"),
+        node_id, node.position.position_hash, profile, requested_scoring,
         RULES_ID, asset_id, result,
     )
 

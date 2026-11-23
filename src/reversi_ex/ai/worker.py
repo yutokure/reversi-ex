@@ -17,11 +17,16 @@ if TYPE_CHECKING:
 
 def search_ex_checkpoint(
     position: "Position", profile: "EngineProfile", *, cancelled: Callable[[], bool],
+    scoring_id: str | None = None,
+    on_checkpoint: Callable[[float, "EngineResult"], None] | None = None,
 ) -> "EngineResult":
-    """Compute an EX worker reply; the supervisor decides whether to deliver it."""
+    """Return the final EX reply and optionally publish each completed depth."""
     from .search import search_ex
 
-    return search_ex(position, profile, cancelled=cancelled, retain_completed_on_cancel=True)
+    return search_ex(
+        position, profile, cancelled=cancelled, retain_completed_on_cancel=True,
+        scoring_id=scoring_id, on_checkpoint=on_checkpoint,
+    )
 
 type ProbeKind = Literal["spawn", "miniracer", "generation"]
 

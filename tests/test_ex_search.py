@@ -1,13 +1,16 @@
 from dataclasses import replace
+from functools import partial
 from hashlib import blake2b
 from itertools import chain, count, repeat
+from multiprocessing import get_context
 from random import Random
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
 from reversi_ex.ai.profiles import DifficultyId, resolve_profile
-from reversi_ex.ai.runtime import SearchRuntime
+from reversi_ex.ai.runtime import SearchKind, SearchRequest, SearchRuntime
+from reversi_ex.ai.runtime import _ex_worker as run_ex_worker
 from reversi_ex.ai.search import _Search, search_ex
 from reversi_ex.ai.worker import search_ex_checkpoint
 from reversi_ex.analysis.series import candidate_evaluation
@@ -21,6 +24,40 @@ from reversi_ex.domain.board import opponent
 from reversi_ex.domain.modes import assemble_dungeon_position
 from reversi_ex.domain.rules import move_at
 from reversi_ex.storage.legacy_board import parse_legacy_board
+
+
+def _ex_worker_at_stop_boundary(request, resolution, ready, stopped, connection, *, at_boundary, sent_late):
+    """Hold the last root move of depth two until the real supervisor forwards stop."""
+    root_moves = len(legal_moves(resolution.position))
+    play = _Search.play
+    depth_two_moves = 0
+
+    def delayed_play(search, move, side, other, depth, alpha, beta):
+        nonlocal depth_two_moves
+        line = play(search, move, side, other, depth, alpha, beta)
+        if depth == 2:
+            depth_two_moves += 1
+            if depth_two_moves == root_moves:
+                at_boundary.set()
+                if not stopped.wait(3):
+                    raise TimeoutError("Supervisor did not forward stop.")
+        return line
+
+    def publish_checkpoint(position, profile, *, cancelled, scoring_id, on_checkpoint):
+        def publish(completed_at, result):
+            on_checkpoint(completed_at, result)
+            if result.depth == 2:
+                sent_late.set()
+
+        return search_ex_checkpoint(
+            position, profile, cancelled=cancelled, scoring_id=scoring_id, on_checkpoint=publish,
+        )
+
+    with (
+        patch.object(_Search, "play", delayed_play),
+        patch("reversi_ex.ai.worker.search_ex_checkpoint", side_effect=publish_checkpoint),
+    ):
+        run_ex_worker(request, resolution, ready, stopped, connection)
 
 
 def _reference_features(position, perspective):
@@ -200,6 +237,40 @@ class ExSearchTest(unittest.TestCase):
                 self.assertEqual(passed.candidates[0].score, -margin)
                 self.assertIs(candidate_evaluation(passed, passed.candidates[0]).perspective, Cell.WHITE)
 
+    def test_explicit_actual_discs_requires_proof_at_the_root(self):
+        position = parse_legacy_board(".B..\nBWW.\n....\n....")
+        profile = resolve_profile("ex", "very_easy")
+        reached = search_ex(position, profile, scoring_id="actual_discs")
+        self.assertEqual(
+            (reached.status, reached.value_kind, reached.score, reached.bound, reached.completeness),
+            ("incomplete", "terminal_line_disc_difference", 5, None, "estimated"),
+        )
+        self.assertEqual(reached.candidates[0].value_kind, "exact_disc_difference")
+
+        passed = search_ex(position.with_turn(Cell.WHITE), profile, scoring_id="actual_discs")
+        self.assertEqual((passed.status, passed.passed, passed.score), ("incomplete", Cell.WHITE, -5))
+
+        least = replace(position, victory=Victory.LEAST)
+        unresolved = search_ex(least, profile, scoring_id="actual_discs")
+        self.assertEqual(
+            (unresolved.status, unresolved.value_kind, unresolved.scoring_id, unresolved.score),
+            ("incomplete", "uncomputed", "actual_discs", None),
+        )
+        self.assertEqual(unresolved.candidates[0].value_kind, "ex_points")
+        losing = unresolved.candidates[-1]
+        self.assertEqual((losing.move, losing.score, losing.value_kind), ((3, 1), 5, "exact_disc_difference"))
+
+        solved_board = parse_legacy_board(".WB#\n####\n###.\n###.", victory=Victory.LEAST)
+        proved = search_ex(solved_board, profile, scoring_id="actual_discs")
+        self.assertEqual(
+            (proved.status, proved.value_kind, proved.score, proved.bound, proved.completeness),
+            ("complete", "exact_disc_difference", 3, "exact", "exact"),
+        )
+        terminal = resolve_turn(apply_move(solved_board, (0, 0))[0]).position
+        self.assertEqual(
+            search_ex(terminal, profile, scoring_id="actual_discs").value_kind, "terminal_disc_difference",
+        )
+
     def test_terminal_pv_with_unresolved_replies_is_only_a_terminal_line(self):
         position = parse_legacy_board("...B\n.WBB\n.BWB\n...W")
         result = search_ex(position, replace(resolve_profile("ex", "very_easy"), level=2))
@@ -331,6 +402,37 @@ class ExSearchTest(unittest.TestCase):
             runtime.close()
             self.assertTrue(runtime.wait_closed(5))
 
+    def test_spawned_actual_disc_requests_deliver_typed_incomplete_results(self):
+        position = parse_legacy_board(".B..\nBWW.\n....\n....").with_turn(Cell.WHITE)
+        profile = resolve_profile("ex", "very_easy")
+        runtime = SearchRuntime()
+        try:
+            for victory, value_kind, score in (
+                (Victory.MOST, "terminal_line_disc_difference", -5),
+                (Victory.LEAST, "uncomputed", None),
+            ):
+                with self.subTest(victory=victory):
+                    board = replace(position, victory=victory)
+                    request = SearchRequest(
+                        SearchKind.ANALYSIS, "actual-disc-test", 0, 0, board, profile, 0,
+                        board.side_to_move, scoring_id="actual_discs",
+                    )
+                    self.assertTrue(runtime.submit(request))
+                    deadline = monotonic() + 5
+                    reply = runtime.poll(request)
+                    while reply is None and monotonic() < deadline:
+                        sleep(0.005)
+                        reply = runtime.poll(request)
+                    self.assertIsNotNone(reply)
+                    self.assertEqual((reply.request, reply.status), (request, "incomplete"))
+                    result = reply.result
+                    self.assertEqual((result.value_kind, result.score, result.passed), (value_kind, score, Cell.WHITE))
+                    self.assertTrue(result.candidates)
+                    self.assertEqual(result, search_ex(board, profile, scoring_id="actual_discs"))
+        finally:
+            runtime.close()
+            self.assertTrue(runtime.wait_closed(5))
+
     def test_pass_keeps_original_perspective_and_terminal_with_empties_has_exact_score(self):
         profile = resolve_profile("ex", "very_easy")
         forced_pass = parse_legacy_board(".WB#\n####\n####\n####", side_to_move=Cell.WHITE)
@@ -420,6 +522,69 @@ class ExSearchTest(unittest.TestCase):
 
         inactive = search_ex_checkpoint(position, profile, cancelled=lambda: True)
         self.assertEqual((inactive.status, inactive.score, inactive.candidates), ("cancelled", None, ()))
+
+    def test_worker_timestamps_depth_completed_after_parent_stop_before_child_signal(self):
+        position = initial_position(width=4, height=4)
+        root_moves = len(legal_moves(position))
+        profile = replace(resolve_profile("ex", "very_easy"), level=3)
+        checkpoints = []
+        original_play = _Search.play
+        depth_two_moves = 0
+        completed_at = 0.01
+        stop_at = 0.02
+        forwarded_stop = False
+
+        def play(search, move, side, other, depth, alpha, beta):
+            nonlocal depth_two_moves, completed_at, forwarded_stop
+            line = original_play(search, move, side, other, depth, alpha, beta)
+            if depth == 2:
+                depth_two_moves += 1
+                if depth_two_moves == root_moves:
+                    completed_at = 0.03
+                    forwarded_stop = True
+            return line
+
+        with (
+            patch.object(_Search, "play", play),
+            patch("reversi_ex.ai.search.monotonic", side_effect=lambda: completed_at),
+        ):
+            final = search_ex_checkpoint(
+                position, profile, cancelled=lambda: forwarded_stop,
+                on_checkpoint=lambda stamp, result: checkpoints.append((stamp, result)),
+            )
+        self.assertEqual([(stamp, result.depth) for stamp, result in checkpoints], [(0.01, 1), (0.03, 2)])
+        self.assertEqual(final, replace(checkpoints[-1][1], status="partial"))
+        eligible = [result for stamp, result in checkpoints if stamp <= stop_at]
+        self.assertEqual(eligible, [search_ex(position, replace(profile, level=1))])
+
+    def test_spawned_analysis_stop_keeps_earlier_depth_when_worker_sends_late_depth(self):
+        context = get_context("spawn")
+        at_boundary, sent_late = context.Event(), context.Event()
+        position = initial_position(width=4, height=4)
+        profile = replace(resolve_profile("ex", "normal"), level=3, budget_ms=1500)
+        request = SearchRequest(
+            SearchKind.ANALYSIS, "stop-boundary-test", 0, 0, position, profile, 0, position.side_to_move,
+        )
+        runtime = SearchRuntime()
+        try:
+            target = partial(_ex_worker_at_stop_boundary, at_boundary=at_boundary, sent_late=sent_late)
+            with patch("reversi_ex.ai.runtime._ex_worker", target):
+                self.assertTrue(runtime.submit(request))
+                self.assertTrue(at_boundary.wait(5), "The child did not reach the final root move of depth two.")
+                runtime.stop_analysis(request)
+                self.assertTrue(sent_late.wait(5), "The child did not send depth two after stop.")
+                deadline = monotonic() + 5
+                reply = runtime.poll(request)
+                while reply is None and monotonic() < deadline:
+                    sleep(0.005)
+                    reply = runtime.poll(request)
+            self.assertIsNotNone(reply)
+            self.assertEqual((reply.request, reply.status), (request, "partial"))
+            expected = search_ex(position, replace(profile, level=1))
+            self.assertEqual(reply.result, replace(expected, status="partial"))
+        finally:
+            runtime.close()
+            self.assertTrue(runtime.wait_closed(5))
 
     def test_8_by_8_master_returns_a_legal_ex_result(self):
         # A standard-sized late game position keeps this MASTER check bounded.
