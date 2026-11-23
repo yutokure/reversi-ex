@@ -29,7 +29,7 @@ from reversi_ex.generation import DungeonProvenance
 from reversi_ex.storage.board_records import BoardLibrary
 from reversi_ex.storage.match_records import (
     ExpLedger, TerminalMatchConflict, load_match, load_match_by_id, load_mode_setups, match_record_path,
-    save_match_by_id, save_mode_setups,
+    save_match_by_id, save_mode_setups, settle_match_by_id,
 )
 from reversi_ex.storage.study_records import StudyLibrary, StudySummary, load_study
 from reversi_ex.storage.view_preferences import ViewPreferences, load_view_preferences, save_view_preferences
@@ -1327,13 +1327,18 @@ class GameUI:
             if source_id is not None:
                 try:
                     source = self._resolve_match(source_id)
+                    preserve = False
+                    if source is not self.session:
+                        preserve = self._prepare_match_switch(preserve=True, incoming=source)
+                        if preserve is None:
+                            return
+                    if source.phase is MatchPhase.FINISHED:
+                        settle_match_by_id(self.save_dir, source, ledger=self.ledger)
+                        self._reward_error = None
                 except (OSError, ValueError) as error:
                     self.notice = self.skin.language(f"元の対局を復帰できません。 {error}", f"The source match is unavailable. {error}")
                     return
                 if source is not self.session:
-                    preserve = self._prepare_match_switch(preserve=True, incoming=source)
-                    if preserve is None:
-                        return
                     self._replace_match(source, preserve_previous=preserve)
                     self.notice = ""
                     return
@@ -1596,8 +1601,8 @@ class GameUI:
                 preserve = self._prepare_match_switch(incoming=match)
                 if preserve is None:
                     return
-                if match is not self.session and match.phase is MatchPhase.FINISHED:
-                    self._save_owned_match(match, settle=True)
+                if match.phase is MatchPhase.FINISHED:
+                    settle_match_by_id(self.save_dir, match, ledger=self.ledger)
                 self._replace_match(match, preserve_previous=preserve)
         except FileNotFoundError:
             self.notice = t("まだ保存がありません。", "There is no saved file yet.")

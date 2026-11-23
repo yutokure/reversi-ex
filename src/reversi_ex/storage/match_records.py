@@ -389,26 +389,81 @@ def _terminal_history(game: GameSession) -> tuple:
     )
 
 
+def _require_same_terminal(game: GameSession, final: GameSession) -> None:
+    if game.phase is not MatchPhase.FINISHED or _terminal_history(game) != _terminal_history(final):
+        raise TerminalMatchConflict("A different final history has already been saved for this match.")
+
+
+def _read_checkpoint(
+    slot: Path, match_id: str, archived: GameSession | None, *, animate: bool = True,
+) -> tuple[GameSession | None, int, OSError | ValueError | None]:
+    try:
+        modified = slot.stat().st_mtime_ns
+        record = read_json(slot)
+        saved = match_from_dict(record, animate=animate)
+    except (OSError, ValueError) as error:
+        return None, 0, error
+    if saved.match_id != match_id:
+        return None, 0, None
+    if saved.phase is MatchPhase.FINISHED:
+        # The archive-first writer always included the result export in its own terminal slots.
+        # Older records without it and imported legacy EX records can predate publication.
+        if archived is not None and archived.phase is MatchPhase.FINISHED:
+            if _terminal_history(saved) != _terminal_history(archived):
+                raise ValueError("The final record is unavailable. It conflicts with the terminal checkpoint.")
+        elif record["origin"] == "reversi_ex" and "result" in record:
+            raise ValueError("The final record is unavailable. The terminal checkpoint has been preserved.")
+    return saved, modified, None
+
+
 def save_match_by_id(
     root: Path, game: GameSession, *, ledger: "ExpLedger", checkpoint: bool = False, settle: bool = False,
 ) -> None:
-    """Publish a validated record, then optionally settle its reward."""
+    """Publish a validated record. Explicit checkpoints may update a terminal view."""
     archive = match_record_path(root, game.match_id)
+    slot = root / "match.json"
     record = match_to_dict(game)
     validated = match_from_dict(record)
     with _record_lock(archive):
         archived = _read_archive(archive, game.match_id)
         already_settled = _check_settlement(ledger, game.match_id, archived)
+        saved, _, _ = _read_checkpoint(slot, game.match_id, archived)
         if archived is not None and archived.phase is MatchPhase.FINISHED:
-            if validated.phase is not MatchPhase.FINISHED or _terminal_history(validated) != _terminal_history(archived):
-                raise TerminalMatchConflict("A different final history has already been saved for this match.")
-        if archived is None or match_to_dict(archived) != record:
+            _require_same_terminal(validated, archived)
+        elif saved is not None and saved.phase is MatchPhase.FINISHED:
+            _require_same_terminal(validated, saved)
+            if not checkpoint:
+                validated = saved
+                record = match_to_dict(saved)
+        if (archived is None or archived.phase is not MatchPhase.FINISHED or checkpoint) and (
+            archived is None or match_to_dict(archived) != record
+        ):
             write_json(archive, record)
             archived = validated
         if checkpoint:
-            write_json(root / "match.json", record)
+            write_json(slot, record)
     # Other writers can update the view of this terminal history. Its reward is immutable.
     if settle and not already_settled and archived.reward is not None:
+        ledger.award(archived.reward)
+
+
+def settle_match_by_id(root: Path, game: GameSession, *, ledger: "ExpLedger") -> None:
+    """Settle a reopened terminal history without writing its in-memory view."""
+    archive = match_record_path(root, game.match_id)
+    with _record_lock(archive):
+        archived = _read_archive(archive, game.match_id)
+        already_settled = _check_settlement(ledger, game.match_id, archived)
+        saved, _, _ = _read_checkpoint(root / "match.json", game.match_id, archived)
+        if archived is None or archived.phase is not MatchPhase.FINISHED:
+            if saved is None or saved.phase is not MatchPhase.FINISHED:
+                raise ValueError("The final record is unavailable for this match.")
+            _require_same_terminal(game, saved)
+            # Import only the validated old checkpoint as it exists on disk.
+            write_json(archive, match_to_dict(saved))
+            archived = saved
+        else:
+            _require_same_terminal(game, archived)
+    if not already_settled and archived.reward is not None:
         ledger.award(archived.reward)
 
 
@@ -426,25 +481,19 @@ def load_match_by_id(
     with _record_lock(archive):
         archived = _read_archive(archive, match_id, animate=animate)
         _check_settlement(ledger, match_id, archived)
+        saved, slot_time, slot_error = _read_checkpoint(root / "match.json", match_id, archived, animate=animate)
         if archived is not None and archived.phase is MatchPhase.FINISHED:
             if held is not None and match_to_dict(held) == match_to_dict(archived):
                 return held
             return archived
 
         explicit_checkpoint = checkpoint is not None
-        slot = root / "match.json"
-        slot_time = 0
-        slot_error = None
-        if not explicit_checkpoint:
-            try:
-                slot_time = slot.stat().st_mtime_ns
-                saved = load_match(slot, animate=animate)
-                if saved.match_id == match_id:
-                    checkpoint = saved
-            except (OSError, ValueError) as error:
-                slot_error = error
+        if saved is not None and saved.phase is MatchPhase.FINISHED:
+            return saved
         if checkpoint is not None and checkpoint.phase is MatchPhase.FINISHED:
-            return checkpoint
+            raise ValueError("The final record is unavailable for this match.")
+        if not explicit_checkpoint:
+            checkpoint = saved
         if held is not None and (not explicit_checkpoint or held.phase is MatchPhase.FINISHED):
             return held
         if checkpoint is not None and (
