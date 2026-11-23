@@ -18,7 +18,7 @@ from typing import BinaryIO
 from uuid import uuid4
 
 from ..domain.board import Cell, Coordinate, Position, Victory
-from ..domain.rules import IllegalMove, apply_move, legal_moves, resolve_turn
+from ..domain.rules import IllegalMove, MatchResult, apply_move, legal_moves, resolve_turn
 from .profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
 from .result import Candidate, EngineResult
 
@@ -30,6 +30,7 @@ _AVX2_EXE = "egaroucid-bridge-avx2.exe"
 _FORCE_GENERIC = "REVERSI_EX_FORCE_GENERIC"
 _CPU_PROBE_TIMEOUT = 1.0
 _VERIFY_ASSETS = "--verify-assets"
+_PROTOCOL = 3
 _BASE_ASSETS = (
     ("resources/hash/hash25.eghs", "hash_initialization_failed"),
     ("resources/eval.egev2", "eval_initialization_failed"),
@@ -37,6 +38,7 @@ _BASE_ASSETS = (
 )
 _BOOK_ASSETS = (("resources/book.egbk3", "book_initialization_failed"),)
 type _FileStamp = tuple[int, int, int, int, int]
+type _AssetStamps = tuple[tuple[Path, _FileStamp, str], ...]
 _verified_digests: dict[Path, tuple[_FileStamp, str]] = {}
 _digest_lock = Lock()
 _SUPPORTED_LEVELS = (1, 3, 6, 10, 18)
@@ -50,6 +52,7 @@ _MAX_PV_LENGTH = 12
 _CELLS = ".BW"
 _SCORE_KIND = "egaroucid_disc_difference"
 _SCORING_ID = "egaroucid_discs"
+_ACTUAL_SCORING_ID = "actual_discs"
 _SCORE_POLICY = "winner_gets_empties"
 _INITIALIZATION_ERRORS = ("hash_initialization_failed", "eval_initialization_failed")
 
@@ -94,13 +97,13 @@ def _status(position: Position, status: str) -> EngineResult:
 
 
 @lru_cache(maxsize=4)
-def _supports_avx2(directory: Path) -> bool:
+def _supports_avx2(directory: Path, timeout: float = _CPU_PROBE_TIMEOUT) -> bool:
     if sys.platform != "win32":
         return False
     try:
         probe = subprocess.run(
             [directory / _GENERIC_EXE, "--supports-avx2"], cwd=directory, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=_CPU_PROBE_TIMEOUT,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
             creationflags=subprocess.CREATE_NO_WINDOW, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -109,18 +112,23 @@ def _supports_avx2(directory: Path) -> bool:
     return probe.returncode == 0 and probe.stdout.strip() == b"egaroucid-avx2-supported"
 
 
-def select_native_bridge() -> Path:
+def _probe_avx2(directory: Path, deadline: float | None) -> bool:
+    if deadline is None or deadline - monotonic() >= _CPU_PROBE_TIMEOUT:
+        return _supports_avx2(directory)
+    remaining = deadline - monotonic()
+    return remaining > 0 and _supports_avx2(directory, remaining)
+
+
+def select_native_bridge(*, deadline: float | None = None) -> Path:
     """Find the bridge in the source or frozen layout, with Generic as the baseline."""
     directory = _NATIVE_DIR / "build"
     optimized = directory / _AVX2_EXE
-    if os.environ.get(_FORCE_GENERIC) != "1" and optimized.is_file() and _supports_avx2(directory):
+    if os.environ.get(_FORCE_GENERIC) != "1" and optimized.is_file() and _probe_avx2(directory, deadline):
         return optimized
     return directory / _GENERIC_EXE
 
 
 def _start_bridge(path: Path) -> subprocess.Popen[bytes]:
-    if path.name.lower() == _AVX2_EXE and path.is_file() and not _supports_avx2(path.parent):
-        raise _BridgeFailure("cpu_unsupported")
     try:
         return subprocess.Popen(
             [path, _VERIFY_ASSETS], cwd=path.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -179,7 +187,7 @@ def _read_digest(file: BinaryIO, check: Callable[[], None]) -> str:
 @contextmanager
 def _verified_assets(
     root: Path, expected: dict[str, str], files: tuple[tuple[str, str], ...], check: Callable[[], None],
-) -> Iterator[None]:
+) -> Iterator[_AssetStamps]:
     with ExitStack() as readers:
         stamps = []
         for relative, status in files:
@@ -206,7 +214,7 @@ def _verified_assets(
             stamps.append((path, stamp, status))
 
         check()
-        yield
+        yield tuple(stamps)
         # The engine has acknowledged loading. Check that the name still
         # identifies the verified file as well (including a replaced parent).
         for path, stamp, status in stamps:
@@ -219,6 +227,17 @@ def _verified_assets(
             except OSError as exc:
                 raise _BridgeFailure(status) from exc
         check()
+
+
+def _assets_current(stamps: _AssetStamps) -> bool:
+    try:
+        for path, expected, _ in stamps:
+            with _open_asset(path) as current:
+                if not expected[1] or _file_stamp(os.fstat(current.fileno())) != expected:
+                    return False
+    except OSError:
+        return False
+    return True
 
 
 def _asset_id(assets: dict[str, str], book: bool) -> str:
@@ -261,6 +280,7 @@ def _receive(
     deadline: float,
     cancelled: Callable[[], bool],
     timeout_status: str,
+    checkpoint_cutoff: Callable[[], float | None] = lambda: None,
 ) -> dict:
     while True:
         if cancelled():
@@ -274,17 +294,24 @@ def _receive(
             continue
         if received_at > deadline:
             raise _BridgeFailure(timeout_status)
-        if not line:
-            raise _exit_failure(child)
-        if len(line) > _MAX_LINE_BYTES or not line.endswith(b"\n"):
-            raise _BridgeFailure("protocol_error")
-        try:
-            message = json.loads(line.decode("utf-8"))
-        except (ValueError, RecursionError) as exc:
-            raise _BridgeFailure("protocol_error") from exc
-        if not isinstance(message, dict):
-            raise _BridgeFailure("protocol_error")
-        return message
+        cutoff = checkpoint_cutoff()
+        if cutoff is not None and received_at > cutoff:
+            raise _BridgeFailure("cancelled")
+        return _decode(child, line)
+
+
+def _decode(child: subprocess.Popen[bytes], line: bytes) -> dict:
+    if not line:
+        raise _exit_failure(child)
+    if len(line) > _MAX_LINE_BYTES or not line.endswith(b"\n"):
+        raise _BridgeFailure("protocol_error")
+    try:
+        message = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise _BridgeFailure("protocol_error") from exc
+    if not isinstance(message, dict):
+        raise _BridgeFailure("protocol_error")
+    return message
 
 
 def _send(child: subprocess.Popen[bytes], payload: dict) -> None:
@@ -333,7 +360,7 @@ def _validate_ready(message: dict, profile: EngineProfile, cpu_target: str) -> N
     if (
         message.get("event") != "ready"
         or type(message.get("protocol")) is not int
-        or message["protocol"] != 2
+        or message["protocol"] != _PROTOCOL
         or message.get("engine_id") != EngineId.EGAROUCID
         or message.get("cpu_target") != cpu_target
         or not isinstance(levels, list)
@@ -352,37 +379,54 @@ def _validate_ready(message: dict, profile: EngineProfile, cpu_target: str) -> N
 
 def _initialize_bridge(
     child: subprocess.Popen[bytes], inbox: SimpleQueue[tuple[float, bytes]], deadline: float,
-    cancelled: Callable[[], bool], profile: EngineProfile, path: Path,
-) -> dict[str, str] | None:
+    cancelled: Callable[[], bool], profile: EngineProfile, path: Path, timeout_status: str,
+) -> tuple[dict, dict[str, str] | None, _AssetStamps]:
     cpu_target = "AVX2" if path.name.lower() == _AVX2_EXE else "Generic"
-    message = _receive(child, inbox, deadline, cancelled, "startup_timeout")
+    message = _receive(child, inbox, deadline, cancelled, timeout_status)
     if message.get("event") != "verify_assets":
         _validate_ready(message, profile, cpu_target)
         if _VERIFY_ASSETS in child.args:
             raise _BridgeFailure("protocol_error")
         # A directly injected JSON Lines test child can use the base protocol.
-        return None
-    if type(message.get("protocol")) is not int or message["protocol"] != 2:
+        return message, None, ()
+    if type(message.get("protocol")) is not int or message["protocol"] != _PROTOCOL:
         raise _BridgeFailure("protocol_error")
     if message.get("engine_version") != profile.engine_version:
         raise _BridgeFailure("engine_version_mismatch")
     assets = _asset_lock(profile.engine_version)
     with _verified_assets(path.parent, assets, _BASE_ASSETS,
-                          lambda: _check_deadline(cancelled, deadline, "startup_timeout")):
+                          lambda: _check_deadline(cancelled, deadline, timeout_status)) as stamps:
         _send(child, {"op": "initialize"})
-        _validate_ready(_receive(child, inbox, deadline, cancelled, "startup_timeout"), profile, cpu_target)
-    return assets
+        ready = _receive(child, inbox, deadline, cancelled, timeout_status)
+        _validate_ready(ready, profile, cpu_target)
+    return ready, assets, stamps
+
+
+def check_native_installation(bridge_path: str | Path | None = None) -> str | None:
+    """Check packaged file availability without launching a process or hashing assets."""
+    path = Path(bridge_path) if bridge_path is not None else _NATIVE_DIR / "build" / _GENERIC_EXE
+    if not path.is_file():
+        return "bridge_missing"
+    profile = resolve_profile(EngineId.EGAROUCID, DifficultyId.VERY_EASY)
+    try:
+        assets = _asset_lock(profile.engine_version)
+    except _BridgeFailure as exc:
+        return exc.status
+    for name, status in _BASE_ASSETS + _BOOK_ASSETS:
+        if name not in assets or not (path.parent / name).is_file():
+            return status
+    return None
 
 
 def check_native_startup(bridge_path: str | Path | None = None) -> str | None:
     """Check the selected target, engine initialization, and packaged assets without searching."""
-    path = _path(bridge_path)
     profile = resolve_profile(EngineId.EGAROUCID, DifficultyId.VERY_EASY)
     deadline = monotonic() + _STARTUP_TIMEOUT
     cancelled = lambda: False
     try:
+        path = _execution_path(bridge_path, deadline, cancelled, "startup_timeout")
         with _bridge_process(path) as (child, inbox):
-            assets = _initialize_bridge(child, inbox, deadline, cancelled, profile, path)
+            _, assets, _ = _initialize_bridge(child, inbox, deadline, cancelled, profile, path, "startup_timeout")
             if assets is None:
                 raise _BridgeFailure("protocol_error")
             with _verified_assets(path.parent, assets, _BOOK_ASSETS,
@@ -397,7 +441,7 @@ def _check_job(message: dict, job_id: str) -> None:
     if message.get("job_id") != job_id:
         raise _BridgeFailure("protocol_error")
     if message.get("event") == "error" and message.get("code") in (
-        "search_failed", "book_initialization_failed",
+        "search_failed", "book_initialization_failed", "unsupported_book_policy",
     ):
         raise _BridgeFailure(message["code"])
 
@@ -565,98 +609,229 @@ def _check_progress(previous: NativeResult | None, current: NativeResult) -> Non
         raise _BridgeFailure("protocol_error")
 
 
-def _run_search(
-    original: Position,
-    position: Position,
-    profile: EngineProfile,
-    path: Path,
-    cancelled: Callable[[], bool],
-    search_started: float,
-) -> EngineResult:
-    latest = None
-    done = False
-    job_id = None
-    try:
-        startup_started = monotonic()
-        with _bridge_process(path) as (child, inbox):
-            try:
-                assets = _initialize_bridge(child, inbox, startup_started + _STARTUP_TIMEOUT,
-                                            cancelled, profile, path)
+@dataclass(slots=True)
+class _Connection:
+    process: subprocess.Popen[bytes]
+    inbox: SimpleQueue[tuple[float, bytes]]
+    path: Path
+    ready: dict
+    assets: dict[str, str] | None
+    base: _AssetStamps
+    book: _AssetStamps | None = None
 
-                # The one-time engine startup has a separate watchdog. Charge
-                # all job work, including Python preflight and optional book load.
-                deadline = monotonic() + profile.budget_ms / 1000 - (startup_started - search_started)
+    def current(self, profile: EngineProfile) -> bool:
+        book = self.book if profile.book_enabled and self.book is not None else ()
+        return (self.process.poll() is None and self.ready["engine_version"] == profile.engine_version
+                and (self.assets is None or self.assets == _asset_lock(profile.engine_version))
+                and _assets_current(self.base + book))
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedAssets:
+    engine_version: str
+    digests: dict[str, str]
+    base: _AssetStamps
+    book: _AssetStamps | None
+
+    def asset_id(self, profile: EngineProfile) -> str | None:
+        if profile.engine_version != self.engine_version or (profile.book_enabled and self.book is None):
+            return None
+        book = self.book if profile.book_enabled and self.book is not None else ()
+        if self.digests == _asset_lock(self.engine_version) and _assets_current(self.base + book):
+            return _asset_id(self.digests, profile.book_enabled)
+        return None
+
+
+class NativeBridge:
+    """One serial bridge connection, owned and closed by the search supervisor."""
+
+    def __init__(self, bridge_path: str | Path | None = None) -> None:
+        self._bridge_path = bridge_path
+        self._stack = ExitStack()
+        self._connection: _Connection | None = None
+        self._verified: _VerifiedAssets | None = None
+
+    def close(self) -> None:
+        self._connection = None
+        self._stack.close()
+
+    def ready_for(self, profile: EngineProfile) -> bool:
+        connection = self._connection
+        try:
+            if (connection is not None and (not profile.book_enabled or connection.book is not None)
+                    and connection.current(profile)):
+                cpu_target = "AVX2" if connection.path.name.lower() == _AVX2_EXE else "Generic"
+                _validate_ready(connection.ready, profile, cpu_target)
+                return True
+        except _BridgeFailure:
+            pass
+        return False
+
+    def asset_id(self, profile: EngineProfile) -> str | None:
+        verified = self._verified
+        try:
+            return verified.asset_id(profile) if verified is not None else None
+        except _BridgeFailure:
+            return None
+
+    def _observe_assets(self, connection: _Connection) -> None:
+        if connection.assets is not None:
+            previous = self._verified
+            book = connection.book
+            if (book is None and previous is not None and previous.base == connection.base
+                    and previous.digests == connection.assets):
+                book = previous.book
+            self._verified = _VerifiedAssets(connection.ready["engine_version"], connection.assets, connection.base, book)
+
+    def _prepare(
+        self, profile: EngineProfile, deadline: float, cancelled: Callable[[], bool],
+        timeout_status: str,
+    ) -> _Connection:
+        check = lambda: _check_deadline(cancelled, deadline, timeout_status)
+        check()
+        connection = self._connection
+        if connection is not None and not connection.current(profile):
+            self.close()
+            connection = None
+        if connection is None:
+            path = _execution_path(self._bridge_path, deadline, cancelled, timeout_status)
+            check()
+            child, inbox = self._stack.enter_context(_bridge_process(path))
+            ready, assets, base = _initialize_bridge(child, inbox, deadline, cancelled, profile, path, timeout_status)
+            connection = self._connection = _Connection(child, inbox, path, ready, assets, base)
+            self._observe_assets(connection)
+        else:
+            cpu_target = "AVX2" if connection.path.name.lower() == _AVX2_EXE else "Generic"
+            _validate_ready(connection.ready, profile, cpu_target)
+
+        if profile.book_enabled and connection.book is None:
+            child, inbox = connection.process, connection.inbox
+            book_id = uuid4().hex
+            verified = (
+                _verified_assets(connection.path.parent, connection.assets, _BOOK_ASSETS, check)
+                if connection.assets is not None else nullcontext(())
+            )
+            with verified as stamps:
+                check()
+                _send(child, {"op": "prepare", "job_id": book_id, "book": True})
+                prepared = _receive(child, inbox, deadline, cancelled, timeout_status)
+                _check_job(prepared, book_id)
+                if prepared.get("event") != "prepared" or prepared.get("book") is not True:
+                    raise _BridgeFailure("protocol_error")
+            connection.book = stamps
+            self._observe_assets(connection)
+        return connection
+
+    def warm(self, profile: EngineProfile, cancelled: Callable[[], bool]) -> str | None:
+        """Initialize the selected resources before a job is dispatched."""
+        try:
+            self._prepare(profile, monotonic() + _STARTUP_TIMEOUT, cancelled, "startup_timeout")
+        except _BridgeFailure as exc:
+            self.close()
+            return exc.status
+        return None
+
+    def search(
+        self, original: Position, position: Position, profile: EngineProfile, deadline: float,
+        cancelled: Callable[[], bool], checkpoint_cutoff: Callable[[], float | None],
+    ) -> EngineResult:
+        latest = None
+        done = False
+        started = False
+        job_id = uuid4().hex
+        child = None
+
+        def process_checkpoint(message: dict) -> None:
+            nonlocal latest
+            current = _completed_result(message, original, position, profile, legal)
+            _check_progress(latest, current)
+            latest = replace(current, asset_id=asset_id)
+
+        try:
+            try:
+                startup_limit = monotonic() + _STARTUP_TIMEOUT
+                connection = self._prepare(profile, min(deadline, startup_limit), cancelled,
+                                           "startup_timeout" if startup_limit < deadline else "timeout")
+                child, inbox = connection.process, connection.inbox
+                asset_id = _asset_id(connection.assets, profile.book_enabled) if connection.assets is not None else None
                 legal = {move.coordinate for move in legal_moves(position)}
-                job_id = uuid4().hex
 
                 def receive() -> dict:
-                    message = _receive(child, inbox, deadline, cancelled, "timeout")
+                    message = _receive(child, inbox, deadline, cancelled, "timeout", checkpoint_cutoff)
                     _check_job(message, job_id)
                     return message
-
-                if profile.book_enabled:
-                    check = lambda: _check_deadline(cancelled, deadline, "timeout")
-                    check()
-                    book = (
-                        _verified_assets(path.parent, assets, _BOOK_ASSETS, check)
-                        if assets is not None else nullcontext()
-                    )
-                    with book:
-                        _send(child, {"op": "prepare", "job_id": job_id, "book": True})
-                        prepared = receive()
-                        if prepared.get("event") != "prepared" or prepared.get("book") is not True:
-                            raise _BridgeFailure("protocol_error")
-
-                asset_id = _asset_id(assets, profile.book_enabled) if assets is not None else None
 
                 request = {
                     "op": "analyze", "job_id": job_id,
                     "board": "".join(_CELLS[stone] for stone in position.stones),
                     "turn": _CELLS[position.side_to_move],
-                    "method": profile.search_mode, "level": profile.level,
+                    "method": profile.search_mode, "level": profile.level, "book": profile.book_enabled,
                 }
+                _check_deadline(cancelled, deadline, "timeout")
                 remaining_ms = int((deadline - monotonic()) * 1000)
-                if cancelled():
-                    raise _BridgeFailure("cancelled")
                 if remaining_ms <= 0:
                     raise _BridgeFailure("timeout")
                 _send(child, request | {"budget_ms": remaining_ms})
-                started = receive()
-                if started.get("event") != "started":
+                message = receive()
+                if message.get("event") != "started":
                     raise _BridgeFailure("protocol_error")
-                _check_profile(started.get("profile"), profile)
+                _check_profile(message.get("profile"), profile)
+                started = True
 
                 while True:
                     message = receive()
                     if message.get("event") == "done":
-                        done = True
                         status = message.get("status")
                         if status in ("timeout", "cancelled"):
+                            done = True
                             raise _BridgeFailure(status)
                         if status != "complete" or latest is None or not latest.all_candidates or latest.preliminary:
                             raise _BridgeFailure("protocol_error")
+                        done = True
                         break
                     if message.get("event") != "completed":
                         raise _BridgeFailure("protocol_error")
-                    current = _completed_result(message, original, position, profile, legal)
-                    _check_progress(latest, current)
-                    latest = replace(current, asset_id=asset_id)
+                    process_checkpoint(message)
+            except _BridgeFailure as exc:
+                cutoff = checkpoint_cutoff()
+                if exc.status != "cancelled" or cutoff is None or child is None:
+                    raise
+                # Accept only already received, same-job checkpoints predating the stop.
+                while not inbox.empty():
+                    received_at, line = inbox.get_nowait()
+                    if received_at > min(cutoff, deadline):
+                        break
+                    message = _decode(child, line)
+                    _check_job(message, job_id)
+                    if not started and message.get("event") == "started":
+                        _check_profile(message.get("profile"), profile)
+                        started = True
+                        continue
+                    if not started or message.get("event") != "completed":
+                        break
+                    process_checkpoint(message)
+                raise
             finally:
-                if job_id is not None and not done and child.poll() is None:
-                    try:
-                        _send(child, {"op": "cancel", "job_id": job_id})
-                    except _BridgeFailure:
-                        pass
-    except _BridgeFailure as exc:
-        if cancelled():
+                if not done:
+                    if child is not None and child.poll() is None:
+                        try:
+                            _send(child, {"op": "cancel", "job_id": job_id})
+                        except _BridgeFailure:
+                            pass
+                    self.close()
+        except _BridgeFailure as exc:
+            if exc.status in ("cancelled", "timeout"):
+                if cancelled():
+                    if latest is not None and checkpoint_cutoff() is not None:
+                        return replace(latest, status="partial")
+                    return _status(original, "cancelled")
+                if exc.status == "timeout" and latest is not None:
+                    return replace(latest, status="timeout")
+            return _status(original, exc.status)
+        if cancelled() and checkpoint_cutoff() is None:
             return _status(original, "cancelled")
-        if exc.status == "timeout" and latest is not None:
-            return replace(latest, status="timeout")
-        return _status(original, exc.status)
-    if cancelled():
-        return _status(original, "cancelled")
-    assert latest is not None
-    return latest
+        assert latest is not None
+        return latest
 
 
 def _position_reason(position: Position, profile: EngineProfile) -> str | None:
@@ -684,11 +859,14 @@ def _search_reason(position: Position, profile: EngineProfile, scoring_id: str |
             return "unsupported_level"
     else:
         return "unsupported_search_mode"
-    book = profile.level in (None, 18)
-    if profile.book_enabled is not book or (
-        (type(profile.book_accuracy) is not int or profile.book_accuracy != 0)
-        if book else profile.book_accuracy is not None
-    ):
+    if type(profile.book_enabled) is not bool:
+        return "unsupported_book_policy"
+    if profile.book_enabled:
+        if (profile.difficulty_id not in (DifficultyId.VERY_HARD, DifficultyId.MASTER)
+                or profile.level not in (None, 18)
+                or type(profile.book_accuracy) is not int or profile.book_accuracy != 0):
+            return "unsupported_book_policy"
+    elif profile.book_accuracy is not None:
         return "unsupported_book_policy"
     if type(profile.budget_ms) is not int or not 0 <= profile.budget_ms <= _MAX_BUDGET_MS:
         return "invalid_budget"
@@ -699,12 +877,27 @@ def _path(bridge_path: str | Path | None) -> Path:
     return Path(bridge_path).absolute() if bridge_path is not None else select_native_bridge()
 
 
+def _execution_path(
+    bridge_path: str | Path | None, deadline: float, cancelled: Callable[[], bool], timeout_status: str,
+) -> Path:
+    if bridge_path is None:
+        return select_native_bridge(deadline=deadline)
+    path = Path(bridge_path).absolute()
+    if path.name.lower() == _AVX2_EXE and path.is_file():
+        supported = _probe_avx2(path.parent, deadline)
+        _check_deadline(cancelled, deadline, timeout_status)
+        if not supported:
+            raise _BridgeFailure("cpu_unsupported")
+    return path
+
+
 def native_capability(
     position: Position,
     profile: EngineProfile,
     *,
     scoring_id: str | None = _SCORING_ID,
     bridge_path: str | Path | None = None,
+    probe_cpu: bool = True,
 ) -> str | None:
     """Return a capability reason without starting the bridge.
 
@@ -717,12 +910,41 @@ def native_capability(
     reason = _search_reason(position, profile, scoring_id)
     if reason is not None:
         return reason
-    path = _path(bridge_path)
+    if profile.engine_version != resolve_profile(profile.engine_id, profile.difficulty_id).engine_version:
+        return "engine_version_mismatch"
+    if bridge_path is None and not probe_cpu:
+        path = _NATIVE_DIR / "build" / _GENERIC_EXE
+    else:
+        path = _path(bridge_path)
     if not path.is_file():
         return "bridge_missing"
-    if path.name.lower() == _AVX2_EXE and not _supports_avx2(path.parent):
+    if probe_cpu and path.name.lower() == _AVX2_EXE and not _supports_avx2(path.parent):
         return "cpu_unsupported"
     return None
+
+
+def native_terminal_result(
+    position: Position, terminal: MatchResult, profile: EngineProfile, scoring_id: str | None,
+) -> EngineResult:
+    """Compute terminal scores from the rules counts without opening native assets."""
+    capability = _position_reason(position, profile)
+    if scoring_id not in (None, _ACTUAL_SCORING_ID, _SCORING_ID):
+        return _status(position, "unsupported_scoring")
+    if scoring_id == _SCORING_ID and capability is not None:
+        return _status(position, capability)
+    counts = terminal.counts
+    value = counts.black - counts.white
+    official = capability is None and scoring_id != _ACTUAL_SCORING_ID
+    if official and value != 0:
+        empties = 64 - counts.black - counts.white
+        value += empties if value > 0 else -empties
+    if position.side_to_move is Cell.WHITE:
+        value = -value
+    return EngineResult(
+        (), _SCORE_KIND if official else "terminal_disc_difference", position.side_to_move,
+        _SCORING_ID if official else _ACTUAL_SCORING_ID, "rules", "complete", 0,
+        score=value, bound="exact", completeness="exact",
+    )
 
 
 def search_native(
@@ -731,7 +953,10 @@ def search_native(
     *,
     cancelled: Callable[[], bool] | None = None,
     bridge_path: str | Path | None = None,
-    scoring_id: str | None = _SCORING_ID,
+    scoring_id: str | None = None,
+    bridge: NativeBridge | None = None,
+    deadline: float | None = None,
+    checkpoint_cutoff: Callable[[], float | None] = lambda: None,
 ) -> EngineResult:
     """Return the latest validated checkpoint or a concrete unavailable state.
 
@@ -743,25 +968,24 @@ def search_native(
     is_cancelled = cancelled if cancelled is not None else lambda: False
     if is_cancelled():
         return _status(position, "cancelled")
+    turn = resolve_turn(position)
+    if turn.result is not None and profile.engine_id is EngineId.EGAROUCID:
+        return native_terminal_result(position, turn.result, profile, scoring_id)
     reason = _position_reason(position, profile)
     if reason is not None:
         return _status(position, reason)
-
-    turn = resolve_turn(position)
-    if turn.result is not None:
-        counts = turn.result.counts
-        value = counts.black - counts.white
-        if position.side_to_move is Cell.WHITE:
-            value = -value
-        return EngineResult(
-            (), "terminal_disc_difference", position.side_to_move, "actual_discs", "rules",
-            "complete", 0, score=value, bound="exact", completeness="exact",
-        )
     reason = _search_reason(position, profile, scoring_id)
     if reason is not None:
         return _status(position, reason)
     if profile.budget_ms == 0:
         return _status(position, "timeout")
 
-    result = _run_search(position, turn.position, profile, _path(bridge_path), is_cancelled, search_started)
+    if deadline is None:
+        deadline = search_started + profile.budget_ms / 1000
+    connection = bridge if bridge is not None else NativeBridge(bridge_path)
+    try:
+        result = connection.search(position, turn.position, profile, deadline, is_cancelled, checkpoint_cutoff)
+    finally:
+        if bridge is None:
+            connection.close()
     return replace(result, passed=turn.passed) if turn.passed is not None else result

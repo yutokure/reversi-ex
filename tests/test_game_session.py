@@ -337,7 +337,7 @@ class SearchRuntimeTests(unittest.TestCase):
         analysis = SearchRequest(SearchKind.ANALYSIS, "study", 0, 0, position, native, 0, Cell.BLACK)
         game = SearchRequest(SearchKind.GAME, "match", 0, 0, position, native, 0, Cell.BLACK)
 
-        def search(position, profile, *, cancelled, bridge_path, scoring_id):
+        def search(position, profile, *, cancelled, bridge, deadline, scoring_id, checkpoint_cutoff):
             if not started.is_set():
                 started.set()
                 limit = monotonic() + 5

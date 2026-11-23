@@ -17,7 +17,7 @@ from reversi_ex.ai import native
 
 
 BRIDGE_DIR = Path(__file__).resolve().parents[1] / "native" / "egaroucid_bridge"
-BUILD = BRIDGE_DIR / "build"
+BUILD = Path(os.environ.get("REVERSI_EX_NATIVE_BRIDGE_BUILD", BRIDGE_DIR / "build")).resolve()
 BRIDGE = BUILD / "egaroucid-bridge-generic.exe"
 CONSOLE = BUILD / "egaroucid-console-generic.exe"
 AVX2_BRIDGE = BUILD / "egaroucid-bridge-avx2.exe"
@@ -164,13 +164,13 @@ class NativeBridgeTest(unittest.TestCase):
 
     def assert_ready(self, probe):
         self.assertEqual(probe.receive(), {
-            "event": "ready", "protocol": 2, "engine_id": "egaroucid",
+            "event": "ready", "protocol": 3, "engine_id": "egaroucid",
             "engine_version": self.lock["upstream"]["commit"], "cpu_target": self.cpu_target,
             "levels": [1, 3, 6, 10, 18], "time_iterative": True,
         })
 
-    def start_search(self, probe, job, board, turn, level, budget_ms):
-        use_book = level in (None, 18)
+    def start_search(self, probe, job, board, turn, level, budget_ms, book=None):
+        use_book = level in (None, 18) if book is None else book
         if use_book:
             probe.send(op="prepare", job_id=job, book=True)
             self.assertEqual(probe.receive(), {"event": "prepared", "job_id": job, "book": True})
@@ -178,19 +178,20 @@ class NativeBridgeTest(unittest.TestCase):
         profile = {"method": method, "level": level, "book": use_book,
                    "book_accuracy": 0 if use_book else None}
         probe.send(op="analyze", job_id=job, board=board, turn=turn, level=level, method=method,
-                   budget_ms=budget_ms)
+                   budget_ms=budget_ms, book=use_book)
         self.assertEqual(probe.receive(), {"event": "started", "job_id": job, "profile": profile})
         return profile
 
-    def search(self, probe, job, board, turn, level, budget_ms=4000, status="complete"):
-        profile = self.start_search(probe, job, board, turn, level, budget_ms)
+    def search(self, probe, job, board, turn, level, budget_ms=4000, status="complete", book=None):
+        profile = self.start_search(probe, job, board, turn, level, budget_ms, book)
         deadline = monotonic() + (budget_ms / 1000) + 1
         completed = []
         while True:
             result = probe.receive(deadline)
             self.assertEqual(result["job_id"], job)
             if result["event"] == "done":
-                self.assertEqual(result["status"], status)
+                allowed = (status,) if isinstance(status, str) else status
+                self.assertIn(result["status"], allowed)
                 break
             self.assertEqual((result["event"], result["profile"]), ("completed", profile))
             completed.append(result)
@@ -273,6 +274,8 @@ class NativeBridgeTest(unittest.TestCase):
             ({"level": 1.0}, "unsupported_level"),
             ({"method": "time_iterative"}, "unsupported_level"),
             ({"budget_ms": 0}, "invalid_budget"),
+            ({"book": 1}, "invalid_request"),
+            ({"book": True}, "unsupported_book_policy"),
             ({"score_policy": "actual_disc_difference"}, "invalid_request"),
             ({"board": "BW" + "." * 62}, "outside_eval_domain"),
             ({"board": ".B" + "W" * 62}, "pass_required"),
@@ -287,7 +290,7 @@ class NativeBridgeTest(unittest.TestCase):
                 with self.subTest(code=code, changes=changes):
                     job = f"rejected-{index}"
                     request = {"op": "analyze", "job_id": job, "board": INITIAL, "turn": "B",
-                               "level": 1, "method": "level_capped", "budget_ms": 100}
+                               "level": 1, "method": "level_capped", "budget_ms": 100, "book": False}
                     probe.send(**(request | changes))
                     self.assertEqual(probe.receive(), {"event": "error", "job_id": job, "code": code})
             self.search(probe, "valid-after-errors", INITIAL, "B", 1)
@@ -316,6 +319,19 @@ class NativeBridgeTest(unittest.TestCase):
             self.assertTrue(stages[0]["all_candidates"])
             self.assertEqual(stages[0]["depth"], 1)
             self.assertTrue(all(stage["profile"]["level"] == 18 for stage in stages))
+
+    def test_book_off_never_uses_loaded_book_for_either_high_profile(self):
+        with BridgeProbe(self.bridge) as probe:
+            self.assert_ready(probe)
+            booked = self.search(probe, "book", INITIAL, "B", None)[0]
+            self.assertEqual(booked["score"]["source"], "book")
+            for level in (18, None):
+                with self.subTest(level=level):
+                    stages = self.search(probe, "bookless", INITIAL, "B", level, budget_ms=500,
+                                         status=("complete", "timeout"), book=False)
+                    self.assertTrue(stages)
+                    self.assertTrue(all(candidate["score"]["source"] == "search"
+                                        for stage in stages for candidate in stage["candidates"]))
 
     def test_missing_eval_and_hash_fail_before_ready_and_book_fails_on_request(self):
         stages = [
@@ -357,7 +373,7 @@ class NativeBridgeTest(unittest.TestCase):
             checkpoint = probe.receive()
             self.assertEqual((checkpoint["event"], checkpoint["job_id"]), ("completed", "cancel"))
             probe.send(op="analyze", job_id="overlap", board=INITIAL, turn="B", level=1,
-                       method="level_capped", budget_ms=1000)
+                       method="level_capped", budget_ms=1000, book=False)
             while (event := probe.receive())["event"] == "completed":
                 self.assertEqual(event["job_id"], "cancel")
             self.assertEqual(event, {"event": "error", "job_id": "overlap", "code": "busy"})

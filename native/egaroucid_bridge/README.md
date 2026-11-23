@@ -31,9 +31,9 @@ Generic は `-march=x86-64 -DHAS_NO_AVX2`。AVX2 は同じ x86-64 基準に `-ma
 
 アプリは AVX2 版があり、Generic の `--supports-avx2` が成功した場合に AVX2 を選ぶ。この検査は Windows の AVX2 利用可否と GCC が認識した AVX2、SSE3／SSSE3／SSE4.1／SSE4.2、BMI／BMI2、POPCNT を確認する。検査で確認できない場合は Generic を選ぶ。起動するシェルで `$env:REVERSI_EX_FORCE_GENERIC = '1'` にすると Generic を明示的に選べる。 [Windows API](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocessorfeaturepresent) [GCC の CPU 機能検出](https://gcc.gnu.org/onlinedocs/gcc/x86-Built-in-Functions.html)
 
-選択後にそのブリッジを起動し、固定版と CPU ターゲットの通知、評価・hash の照合と初期化、book の SHA-256 を確認して子を回収する。探索時にも通常の資産照合を行い、book を使う要求で book を読み込む。初期化エラーは起動時の診断と利用時の状態コードに反映される。
+`check_native_installation()` は配布ファイルの有無を確認する。対応局面で Egaroucid が選択されたら `SearchRuntime.prepare_native(position, profile)` で初期化を要求する。戻り値が `native_preparing` の間はフレームを進めながら待ち、`None` を確認してから探索要求を投入する。初期化の失敗は状態コードとして返る。明示的な再試行は `retry=True` を渡す。CPU ターゲットの選択、資産の照合、読み込みは探索と同じ監視スレッドで一つずつ行う。
 
-## JSON Lines v2
+## JSON Lines v3
 
 stdin と stdout は UTF-8。1 行ごとに 1 JSON オブジェクトを送り、通知は即時 flush する。診断は stderr。起動時に eval と hash25 を読み込み、固定 SHA、CPU ターゲット（`Generic` または `AVX2`）、レベル一覧と時間探索の対応を `ready` で通知する。book は `prepare` を要求したジョブだけが読み込む。初期化と book のエラーには個別の `code` がある。
 
@@ -45,8 +45,8 @@ Python は `--verify-assets` を渡して起動し、`verify_assets` を受け�
 | --- | --- |
 | `{"op":"inspect","job_id":"J","board":"…","turn":"B"}` | `position` と `legal_moves` |
 | `{"op":"prepare","job_id":"J","book":true}` | `prepared` または `error` |
-| `{"op":"analyze","job_id":"J","board":"…","turn":"B","method":"level_capped","level":3,"budget_ms":199}` | `started`、完成した比較ごとの `completed`、状態付きの `done` |
-| `{"op":"analyze","job_id":"J","board":"…","turn":"B","method":"time_iterative","level":null,"budget_ms":2500}` | 同上。先に book を準備する |
+| `{"op":"analyze","job_id":"J","board":"…","turn":"B","method":"level_capped","level":3,"book":false,"budget_ms":199}` | `started`、完成した比較ごとの `completed`、状態付きの `done` |
+| `{"op":"analyze","job_id":"J","board":"…","turn":"B","method":"time_iterative","level":null,"book":true,"budget_ms":2500}` | 同上。`book` が真なら事前に book を準備する |
 | `{"op":"cancel","job_id":"J"}` | 実行中の同一ジョブに停止を要求。探索を抜けてから `done` |
 | `{"op":"shutdown"}` | 実行中の探索を停止・待機してから `bye`。EOF でも終了する |
 
@@ -56,10 +56,10 @@ Python は `--verify-assets` を渡して起動し、`verify_assets` を受け�
 
 ## 探索と停止
 
-Lv1／3／6／10／18 は固定版の `get_level()` と `tree_search_legal(..., TIME_LIMIT_INF, ...)` を使う。Lv18 と MASTER の book は精度0。book を使わない上限探索は、固定版 Console と同じ全合法手の一括探索結果を先に通知できる。全候補の比較はその後、各候補を同じ設定の全窓で探索する。一括探索と候補別探索では、固定版の反復間の値の平滑化により推定値が異なることがある。
+Lv1／3／6／10／18 は固定版の `get_level()` と `tree_search_legal(..., TIME_LIMIT_INF, ...)` を使う。Lv18 と MASTER では book を明示指定でき、有効時は精度0を使う。下位では book は無効。book を使わない上限探索は、固定版 Console と同じ全合法手の一括探索結果を先に通知できる。全候補の比較はその後、各候補を同じ設定の全窓で探索する。一括探索と候補別探索では、固定版の反復間の値の平滑化により推定値が異なることがある。
 
 MASTER は固定版の `first_nega_scout_legal` で各候補を探索し、時間版の深さ・選択性の進め方を用いる。全候補の同条件の反復を完了するたびに通知する。固定版の時間版ラッパーは別スレッドから探索の raw `bool` を書き換えるため、ブリッジでは同期呼び出しと独立した締切監視を使う。固定版の複製で `global_searching` の宣言だけを atomic に変え、中盤・終盤・MPC・clog 探索の既存チェックに伝える。追加のエンジンスレッドは起動しない。ブリッジが渡す raw `bool` は探索スレッド内に閉じる。
 
-Python は起動に別の watchdog を設け、局面の前処理、book 読込、探索と読み筋で一つのジョブ予算を共有する。C++ は受信した残予算で単調時計の締切を使い、同一ジョブだけを停止する。ネイティブの初期化、book 読込や TT 消去の途中など停止を観測できない範囲は親プロセスの停止猶予を超えたら kill し、wait で回収する。期限切れは到着済みの完成単位を保持し、取消はそのジョブの結果を破棄する。Python はジョブごとに新しいプロセスへ盤面と手番を送る。同じブリッジへ続けて要求した場合、先行探索終了後に `transposition_table.init()` を完了してから新しい探索を始める。
+明示的に先行準備したブリッジには起動監視時間を設ける。探索をスケジューラが取り出した時点から、局面の前処理、残る初期化、book 読込、探索と読み筋で一つのジョブ予算を共有する。C++ は受信した残予算で単調時計の締切を使い、同一ジョブだけを停止する。各ジョブで盤面と手番を送る。同じブリッジでは先行探索終了後に `transposition_table.init()` を完了してから次の探索を始める。
 
-GUI の対応判定は `native_capability(position, profile, *, scoring_id="egaroucid_discs", bridge_path=None)` を使う。互換性の理由コードまたは `None` を返す。CPU と資産の失敗は実行時に通知する。対局専用の下位難易度の候補抽選は、アプリ共通の seed 付き選択器が担当する。
+期限切れは到着済みの完成単位を保持する。研究の明示停止は `stop_analysis(request)` で行い、同じ要求の `poll(request)` で停止までに届いた完成単位を受け取る。子は停止猶予内に終了を待ち、必要なら kill して回収する。失効処理の `cancel(request)` は応答を破棄する。`native_asset_id(profile)` は照合済み資産が現在のインストールと一致している間だけ研究キャッシュ用の ID を返す。対局専用の下位難易度の候補抽選は、アプリ共通の seed 付き選択器が担当する。

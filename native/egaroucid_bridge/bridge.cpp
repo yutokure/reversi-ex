@@ -30,6 +30,7 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr int levels[] = {1, 3, 6, 10, 18};
 constexpr int max_pv_length = 12;
+constexpr int protocol = 3;
 constexpr char engine_version[] = "0c1b84ef12829b68b6d178deb35e2630e7ab5a18";
 #ifdef HAS_NO_AVX2
 constexpr char cpu_target[] = "Generic";
@@ -340,8 +341,8 @@ bool capped(Job& job, Board board, int player, Profile profile) {
 }
 
 bool time_iterative(Job& job, Board board, int player, Profile profile) {
-    uint64_t outside;
-    const Evaluations known = book_moves(board, board.get_legal(), outside);
+    uint64_t outside = board.get_legal();
+    const Evaluations known = profile.use_book ? book_moves(board, outside, outside) : Evaluations{};
     if (!outside) {
         Evaluations moves = known;
         rank(moves);
@@ -449,7 +450,7 @@ int main(int argc, char** argv) {
 #endif
     std::string line;
     if (argc == 2 && std::string_view(argv[1]) == "--verify-assets") {
-        send({{"event", "verify_assets"}, {"protocol", 2}, {"engine_version", engine_version}});
+        send({{"event", "verify_assets"}, {"protocol", protocol}, {"engine_version", engine_version}});
         if (!std::getline(std::cin, line)) {
             return 0;
         }
@@ -462,7 +463,7 @@ int main(int argc, char** argv) {
     if (!initialize()) {
         return 1;
     }
-    send({{"event", "ready"}, {"protocol", 2}, {"engine_id", "egaroucid"},
+    send({{"event", "ready"}, {"protocol", protocol}, {"engine_id", "egaroucid"},
           {"engine_version", engine_version},
           {"cpu_target", cpu_target}, {"levels", levels}, {"time_iterative", true}});
     bool book_loaded = false;
@@ -513,7 +514,8 @@ int main(int argc, char** argv) {
                 error(reply_id, "unsupported_operation");
                 continue;
             }
-            if (id.empty() || request.size() != (analyze ? 7 : 4)) {
+            if (id.empty() || request.size() != (analyze ? 8 : 4)
+                    || (analyze && (!request.contains("book") || !request["book"].is_boolean()))) {
                 error(reply_id, "invalid_request");
                 continue;
             }
@@ -549,7 +551,11 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int target = level.is_null() ? 0 : level.get<int>();
-            const Profile profile{target, target == 0 || target == 18};
+            const Profile profile{target, request["book"].get<bool>()};
+            if (profile.use_book && target != 0 && target != 18) {
+                error(id, "unsupported_book_policy");
+                continue;
+            }
             if (profile.use_book && !book_loaded) {
                 error(id, "book_initialization_failed");
                 continue;

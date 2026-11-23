@@ -9,12 +9,14 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic
+from threading import Event
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
 from reversi_ex.ai import native
 from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
+from reversi_ex.ai.runtime import SearchKind, SearchRequest, SearchRuntime
 from reversi_ex.domain.board import Cell, Position, Victory
 from reversi_ex.domain.rules import apply_move, legal_moves, resolve_turn
 
@@ -34,8 +36,27 @@ def profile(difficulty=DifficultyId.VERY_EASY, **settings):
     return replace(resolve_profile(EngineId.EGAROUCID, difficulty), **settings)
 
 
+def wait_for_runtime_reply(runtime, request):
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        if (reply := runtime.poll(request)) is not None:
+            return reply
+        sleep(0.005)
+    raise AssertionError(f"No reply to {request.job_id}")
+
+
+def wait_for_native(runtime, board, setting):
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        status = runtime.prepare_native(board, setting)
+        if status != "native_preparing":
+            return status
+        sleep(0.005)
+    raise AssertionError("Native preparation did not settle")
+
+
 READY = {
-    "event": "ready", "protocol": 2, "engine_id": str(EngineId.EGAROUCID),
+    "event": "ready", "protocol": 3, "engine_id": str(EngineId.EGAROUCID),
     "engine_version": profile().engine_version,
     "cpu_target": "Generic", "levels": [1, 3, 6, 10, 18], "time_iterative": True,
 }
@@ -71,13 +92,14 @@ class AdapterTest(unittest.TestCase):
         self.enterContext(temporary_env("REVERSI_EX_FORCE_GENERIC", "1"))
 
     @contextmanager
-    def bridge(self, *events, hello=READY, delay=0, stay_open=False, book_error=False, verify=False):
+    def bridge(self, *events, hello=READY, delay=0, startup_delay=0, stay_open=False, book_error=False, verify=False):
         """Run a supervised subprocess that returns a controlled transcript."""
         script = """
 import json, sys, time
-hello, events, delay, stay_open, book_error, verify = json.loads(sys.argv[1])
+hello, events, delay, startup_delay, stay_open, book_error, verify = json.loads(sys.argv[1])
+time.sleep(startup_delay)
 if verify:
-    print(json.dumps(dict(event='verify_assets', protocol=2, engine_version=hello['engine_version'])), flush=True)
+    print(json.dumps(dict(event='verify_assets', protocol=3, engine_version=hello['engine_version'])), flush=True)
     initialize = sys.stdin.readline()
     if not initialize:
         sys.exit()
@@ -96,7 +118,10 @@ if hello is not None:
                 sys.exit()
             print(json.dumps(dict(event='prepared', job_id=job, book=True)), flush=True)
             request = json.loads(sys.stdin.readline())
-        assert request['op'] == 'analyze' and request['budget_ms'] > 0 and request['job_id'] == job
+        job = request['job_id']
+        assert request['op'] == 'analyze' and request['budget_ms'] > 0
+        if events and events[0].get('event') == 'started':
+            assert request['book'] == events[0]['profile']['book']
         time.sleep(delay)
         for event in events:
             if isinstance(event, dict):
@@ -110,7 +135,7 @@ if stay_open:
         def launch(_):
             child = subprocess.Popen(
                 [sys.executable, "-u", "-c", script,
-                 json.dumps((hello, events, delay, stay_open, book_error, verify))],
+                 json.dumps((hello, events, delay, startup_delay, stay_open, book_error, verify))],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
             children.append(child)
@@ -198,7 +223,8 @@ if stay_open:
                 with self.bridge(hello=ready, verify=True):
                     self.assertEqual(native.check_native_startup(path), "book_initialization_failed")
                 with self.bridge(STARTED, COMPLETED, DONE, hello=ready, verify=True):
-                    self.assertEqual(native.search_native(position(), profile(), bridge_path=path).status, "complete")
+                    self.assertEqual(native.search_native(position(), profile(budget_ms=500), bridge_path=path).status,
+                                     "complete")
                 eval_data, _ = native._BASE_ASSETS[1]
                 (root / eval_data).unlink()
                 with self.bridge(hello=ready, verify=True):
@@ -232,14 +258,42 @@ if stay_open:
             self.assertEqual(native.search_native(position(), profile(budget_ms=0)).status, "timeout")
             launch.assert_not_called()
 
-    def test_terminal_uses_true_disc_difference_without_bridge(self):
+    def test_terminal_distinguishes_official_and_actual_disc_difference_without_bridge(self):
         with patch.object(native, "_start_bridge") as launch:
-            for board, color, score in (("B" * 61 + "...", Cell.WHITE, -61), ("." * 64, Cell.BLACK, 0)):
-                result = native.search_native(position(board, side=color), profile(DifficultyId.MASTER))
-                self.assertEqual((result.status, result.candidates, result.source), ("complete", (), "rules"))
-                self.assertEqual((result.score, result.perspective, result.bound), (score, color, "exact"))
-                self.assertEqual((result.value_kind, result.scoring_id), ("terminal_disc_difference", "actual_discs"))
+            # Every ray from the empty corner contains only black or empty cells.
+            board = "..BBBBBB" "..BBBBBB" "BBBBWWWW" "BBBBBWWW" "BBWBBBWW" "BBWWBBBW" "BBWWWBBB" "BBWWWWBB"
+            self.assertEqual((board.count("B"), board.count("W"), board.count(".")), (40, 20, 4))
+            for cells, color, official, actual in ((board, Cell.BLACK, 24, 20),
+                                                   (board, Cell.WHITE, -24, -20),
+                                                   ("." * 64, Cell.BLACK, 0, 0)):
+                for scoring_id, score in ((None, official), ("egaroucid_discs", official), ("actual_discs", actual)):
+                    result = native.search_native(position(cells, side=color), profile(DifficultyId.MASTER),
+                                                  scoring_id=scoring_id)
+                    self.assertEqual((result.status, result.candidates, result.source), ("complete", (), "rules"))
+                    self.assertEqual((result.score, result.perspective, result.bound), (score, color, "exact"))
+                    self.assertEqual(result.scoring_id, scoring_id or "egaroucid_discs")
+            with self.assert_runtime() as runtime:
+                terminal = position(board)
+                request = SearchRequest(SearchKind.ANALYSIS, "terminal", 0, 0, terminal, profile(), 0, Cell.BLACK)
+                runtime.submit(request)
+                reply = wait_for_runtime_reply(runtime, request)
+                self.assertEqual((reply.result.score, reply.result.scoring_id), (24, "egaroucid_discs"))
+                self.assertEqual((reply.terminal.counts.black, reply.terminal.counts.white), (40, 20))
+                unsupported = replace(request, scoring_id="ex_pt_v2_most", job_id="unsupported")
+                runtime.submit(unsupported)
+                reply = wait_for_runtime_reply(runtime, unsupported)
+                self.assertEqual(reply.status, "unsupported_scoring")
+                self.assertIsNone(reply.result.score)
             launch.assert_not_called()
+
+    @contextmanager
+    def assert_runtime(self, bridge_path=None):
+        runtime = SearchRuntime(bridge_path=bridge_path)
+        try:
+            yield runtime
+        finally:
+            runtime.close()
+            self.assertTrue(runtime.wait_closed(5))
 
     def test_concrete_startup_failures(self):
         with TemporaryDirectory() as folder:
@@ -260,12 +314,71 @@ if stay_open:
         )
         for hello, status in cases:
             with self.subTest(status=status), self.bridge(hello=hello):
-                self.assertEqual(native.search_native(position(), profile()).status, status)
+                self.assertEqual(native.search_native(position(), profile(budget_ms=500)).status, status)
         with self.bridge(hello=None, stay_open=True), patch.object(native, "_STARTUP_TIMEOUT", 0.1):
-            self.assertEqual(native.search_native(position(), profile()).status, "startup_timeout")
+            self.assertEqual(native.search_native(position(), profile(budget_ms=500)).status, "startup_timeout")
         with self.bridge(book_error=True):
             self.assertEqual(native.search_native(position(), profile(DifficultyId.MASTER)).status,
                              "book_initialization_failed")
+
+    def test_cold_initialization_is_charged_to_the_job_deadline(self):
+        with self.bridge(STARTED, COMPLETED, DONE, startup_delay=0.3, stay_open=True):
+            self.assertEqual(native.search_native(position(), profile()).status, "timeout")
+
+    def test_lightweight_installation_and_changed_assets_with_warm_runtime(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            lock, _ = self.pinned_files(root)
+            exe = root / "test.exe"
+            exe.touch()
+            with patch.object(native, "_ASSET_LOCK_PATH", lock), patch.object(native, "_start_bridge") as start:
+                self.assertIsNone(native.check_native_installation(exe))
+                start.assert_not_called()
+            with (patch.object(native, "_ASSET_LOCK_PATH", lock), self.bridge(verify=True) as children,
+                  self.assert_runtime(exe) as runtime):
+                position_ex = resolve_profile("ex", "normal")
+                self.assertIsNone(runtime.prepare_native(position(), position_ex))
+                self.assertEqual(children, [])
+                self.assertIsNone(wait_for_native(runtime, position(), profile()))
+                self.assertIsNotNone(runtime.native_asset_id(profile()))
+                self.assertIsNone(runtime.native_asset_id(profile(DifficultyId.MASTER)))
+                relative, _ = native._BASE_ASSETS[1]
+                asset = root / relative
+                replacement = asset.with_suffix(".replace")
+                replacement.write_bytes(b"!" * asset.stat().st_size)
+                replacement.replace(asset)
+                self.assertIsNone(runtime.native_asset_id(profile()))
+
+    def test_explicit_stop_retains_native_progress_and_invalidation_discards(self):
+        setting = profile(DifficultyId.MASTER, budget_ms=2000, book_enabled=False, book_accuracy=None)
+        effective = MASTER | {"book": False, "book_accuracy": None}
+        request = SearchRequest(SearchKind.ANALYSIS, "study", 0, 0, position(), setting, 0, Cell.BLACK)
+        validate = native._completed_result
+        for stop in (True, False):
+            with self.subTest(stop=stop):
+                completed = Event()
+
+                def checkpoint(*args):
+                    result = validate(*args)
+                    completed.set()
+                    return result
+
+                with (self.bridge(STARTED | {"profile": effective}, COMPLETED | {"profile": effective},
+                                  stay_open=True) as children,
+                      patch.object(native, "_completed_result", side_effect=checkpoint), self.assert_runtime() as runtime):
+                    runtime.submit(request)
+                    self.assertTrue(completed.wait(3))
+                    if stop:
+                        runtime.stop_analysis(request)
+                        reply = wait_for_runtime_reply(runtime, request)
+                        self.assertEqual((reply.status, reply.result.score, reply.result.source), ("partial", 5, "search"))
+                    else:
+                        runtime.cancel(request)
+                    deadline = monotonic() + 1
+                    while children[0].poll() is None and monotonic() < deadline:
+                        sleep(0.005)
+                    self.assertIsNotNone(children[0].poll())
+                    self.assertIsNone(runtime.poll(request))
 
     def test_wrong_job_order_profile_legality_and_candidate_comparability_are_rejected(self):
         bad_candidates = (
@@ -413,6 +526,62 @@ class NativeSelectionTest(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("REVERSI_EX_NATIVE_BRIDGE_TEST") == "1", "needs the pinned bridge builds")
 class PinnedBridgeTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(native, "_NATIVE_DIR", BUILD.parent))
+
+    def test_real_runtime_warm_low_profiles_stop_and_restart(self):
+        children = []
+        start = native._start_bridge
+
+        def launch(path):
+            child = start(path)
+            children.append(child)
+            return child
+
+        runtime = SearchRuntime(bridge_path=BRIDGE)
+        try:
+            with patch.object(native, "_start_bridge", side_effect=launch):
+                self.assertIsNone(native.check_native_installation(BRIDGE))
+                self.assertEqual(children, [])
+
+                board = position()
+                for difficulty in (DifficultyId.VERY_EASY, DifficultyId.EASY):
+                    setting = profile(difficulty)
+                    self.assertIsNone(wait_for_native(runtime, board, setting))
+                    request = SearchRequest(SearchKind.GAME, "game", 0, 0, board, setting, 0, board.side_to_move)
+                    runtime.submit(request)
+                    reply = wait_for_runtime_reply(runtime, request)
+                    self.assertEqual((reply.status, reply.result.depth), ("complete", setting.level))
+                self.assertEqual(len(children), 1)
+
+                slow = position(SLOW, side=Cell.WHITE)
+                setting = profile(DifficultyId.MASTER, book_enabled=False, book_accuracy=None)
+                request = SearchRequest(SearchKind.ANALYSIS, "study", 0, 0, slow, setting, 0, slow.side_to_move)
+                self.assertIsNone(wait_for_native(runtime, slow, setting))
+                assets = runtime.native_asset_id(setting)
+                checkpoint_ready = Event()
+                validate = native._completed_result
+
+                def checkpoint(*args):
+                    result = validate(*args)
+                    checkpoint_ready.set()
+                    return result
+
+                with patch.object(native, "_completed_result", side_effect=checkpoint):
+                    runtime.submit(request)
+                    self.assertTrue(checkpoint_ready.wait(3))
+                    runtime.stop_analysis(request)
+                    reply = wait_for_runtime_reply(runtime, request)
+                self.assertEqual((reply.status, reply.result.asset_id), ("partial", assets))
+                self.assertIsNotNone(children[0].poll())
+                self.assertEqual(runtime.native_asset_id(setting), assets)
+                self.assertIsNone(wait_for_native(runtime, slow, setting))
+                self.assertEqual(len(children), 2)
+        finally:
+            runtime.close()
+            self.assertTrue(runtime.wait_closed(5))
+        self.assertTrue(all(child.poll() is not None for child in children))
+
     def test_real_automatic_and_forced_generic_startup_and_candidates(self):
         supported = native._supports_avx2(BUILD)
         outcomes = []
@@ -442,10 +611,13 @@ class PinnedBridgeTest(unittest.TestCase):
         board = position()
         legal = {move.coordinate for move in legal_moves(board)}
         asset_ids = {False: set(), True: set()}
+        connection = native.NativeBridge()
+        self.addCleanup(connection.close)
         for difficulty, depth in zip(DifficultyId, (1, 3, 6, 10, None, None), strict=True):
             with self.subTest(difficulty=difficulty):
                 setting = profile(difficulty)
-                result = native.search_native(board, setting)
+                self.assertIsNone(connection.warm(setting, lambda: False))
+                result = native.search_native(board, setting, bridge=connection)
                 self.assertEqual(result.status, "complete")
                 self.assertEqual((result.search_mode, result.level, result.depth),
                                  (setting.search_mode, setting.level, depth))
@@ -477,7 +649,10 @@ class PinnedBridgeTest(unittest.TestCase):
 
         board = position(".B" + "W" * 62)
         self.assertEqual(legal_moves(board), ())
-        result = native.search_native(board, profile())
+        connection = native.NativeBridge()
+        self.addCleanup(connection.close)
+        self.assertIsNone(connection.warm(profile(), lambda: False))
+        result = native.search_native(board, profile(), bridge=connection)
         self.assertEqual((result.status, result.passed, result.perspective), ("complete", Cell.BLACK, Cell.BLACK))
         [item] = result.candidates
         self.assertEqual((item.move, item.score, result.score, result.bound), ((0, 0), -64, -64, "exact"))
@@ -489,5 +664,5 @@ class PinnedBridgeTest(unittest.TestCase):
                 return popen(*args, **(kwargs | {"cwd": folder}))
 
             with patch.object(native.subprocess, "Popen", side_effect=launch):
-                result = native.search_native(position(), profile(), bridge_path=BRIDGE)
+                result = native.search_native(position(), profile(budget_ms=1000), bridge_path=BRIDGE)
         self.assertEqual((result.status, result.candidates), ("hash_initialization_failed", ()))
