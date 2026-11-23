@@ -41,6 +41,9 @@ class EngineProfile:
         return sha256(payload.encode("ascii")).hexdigest()
 
 
+EX_ENGINE_VERSION = "ex-v2"
+EX_ENGINE_VERSIONS = frozenset(("ex-v1", EX_ENGINE_VERSION))
+
 _EX_LIMITS = {
     DifficultyId.VERY_EASY: (100, 1),
     DifficultyId.EASY: (200, 2),
@@ -71,7 +74,7 @@ def resolve_profile(
         return EngineProfile(
             engine_id, difficulty_id, 1, budget, False, None,
             "depth_capped" if depth is not None else "time_iterative",
-            depth, "ex-v1",
+            depth, EX_ENGINE_VERSION,
         )
 
     budget, level, book = _EGAROUCID_LIMITS[difficulty_id]
