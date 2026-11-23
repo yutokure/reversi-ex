@@ -7,7 +7,9 @@ from uuid import uuid4
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
 from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.application.match import MatchEnded, MatchSession, MoveApplied, TurnPassed
-from reversi_ex.domain import Cell, Color, Coordinate, MatchResult, Position, Victory, apply_move, resolve_turn
+from reversi_ex.domain import (
+    MODE_DEFINITIONS, Cell, Color, Coordinate, MatchResult, Mode, Position, Victory, apply_move, resolve_turn,
+)
 
 if TYPE_CHECKING:
     from reversi_ex.application.game import GameSession
@@ -37,6 +39,19 @@ class StudyNode:
     annotation: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class StudyOrigin:
+    document_id: str
+    node_id: int
+    position: Position
+    preview_move: Coordinate | None = None
+    mode: Mode | None = None
+
+    @property
+    def can_start_match(self) -> bool:
+        return resolve_turn(self.position).result is None
+
+
 class StudyDocument:
     """An owned snapshot of the main line, with independent branches and cursor."""
 
@@ -49,6 +64,7 @@ class StudyDocument:
         analysis_config: AnalysisConfig | None = None,
         document_id: str | None = None,
         analysis_revision: int = 0,
+        mode: Mode | None = None,
     ) -> None:
         if document_id is not None and (not isinstance(document_id, str) or not document_id.strip()):
             raise ValueError("A study document ID must be non-empty text.")
@@ -66,12 +82,19 @@ class StudyDocument:
         self.name = name
         self._document_id = uuid4().hex if document_id is None else document_id
         self._source_match_id: str | None = None
+        self._mode = None if mode is None else Mode(mode)
+        if self._mode is not None:
+            definition = MODE_DEFINITIONS[self._mode]
+            definition.validate_dimensions(initial_position.topology.width, initial_position.topology.height)
+            definition.select_victory(initial_position.victory)
         self._analysis_config = analysis_config
         self._analysis_revision = analysis_revision
         self._nodes = [StudyNode(0, None, initial_position, result=opening.result)]
         self._mainline_count = 1
         self._selected_node_id = 0
+        self._selection_revision = 0
         self._preview: StudyNode | None = None
+        self._preview_line: tuple[StudyNode, ...] = ()
 
     @classmethod
     def from_match(
@@ -83,12 +106,13 @@ class StudyDocument:
         analysis_config: AnalysisConfig | None = None,
         document_id: str | None = None,
         analysis_revision: int = 0,
+        mode: Mode | None = None,
     ) -> "StudyDocument":
         """Copy the public rule history, selecting the source's displayed board."""
         document = cls(
             session.initial_position, name=name, analysis_profile=analysis_profile,
             analysis_config=analysis_config, document_id=document_id,
-            analysis_revision=analysis_revision,
+            analysis_revision=analysis_revision, mode=getattr(session, "mode", mode),
         )
         document._source_match_id = session.match_id
         displayed_sequence = session.displayed.sequence
@@ -109,6 +133,20 @@ class StudyDocument:
         document._mainline_count = len(document._nodes)
         return document
 
+    @classmethod
+    def from_moves(
+        cls, initial_position: Position, moves: tuple[Coordinate, ...], **settings,
+    ) -> "StudyDocument":
+        """Replay an independent single-line record without a source match."""
+        if not moves:
+            return cls(initial_position, **settings)
+        session = MatchSession(uuid4().hex, initial_position)
+        for coordinate in moves:
+            session.submit_move(coordinate)
+        document = cls.from_match(session, **settings)
+        document._source_match_id = None
+        return document
+
     @property
     def document_id(self) -> str:
         return self._document_id
@@ -116,6 +154,10 @@ class StudyDocument:
     @property
     def source_match_id(self) -> str | None:
         return self._source_match_id
+
+    @property
+    def mode(self) -> Mode | None:
+        return self._mode
 
     @property
     def name(self) -> str:
@@ -152,6 +194,25 @@ class StudyDocument:
         return self._preview.position if self._preview is not None else None
 
     @property
+    def preview_node(self) -> StudyNode | None:
+        return self._preview
+
+    @property
+    def selection_revision(self) -> int:
+        return self._selection_revision
+
+    def origin(self, *, for_match: bool = False) -> StudyOrigin:
+        """Capture the visible board, including an active candidate preview."""
+        origin = StudyOrigin(
+            self.document_id, self._selected_node_id, self.displayed_position,
+            self._preview_line[0].move if self._preview_line else None,
+            self.mode,
+        )
+        if for_match and not origin.can_start_match:
+            raise ValueError("Cannot start a match when neither color can move.")
+        return origin
+
+    @property
     def analysis_profile(self) -> EngineProfile:
         return self.analysis_config.profile
 
@@ -186,6 +247,8 @@ class StudyDocument:
 
     def select_node(self, node_id: int) -> StudyNode:
         node = self._node(node_id)
+        if node_id != self._selected_node_id:
+            self._selection_revision += 1
         self._selected_node_id = node_id
         self.clear_preview()
         return node
@@ -205,28 +268,49 @@ class StudyDocument:
 
     def preview_move(self, coordinate: Coordinate) -> Position:
         """Preview a legal placement from the selected position, applying forced passes."""
+        return self.preview_line((coordinate,))
+
+    def preview_line(self, moves: tuple[Coordinate, ...]) -> Position:
+        """Stage a legal continuation, displaying initially only its first move."""
         self.clear_preview()
+        if not moves:
+            raise ValueError("A preview needs at least one move.")
         parent = self.selected_node
-        before = resolve_turn(parent.position)
-        if before.result is not None:
-            raise ValueError("Cannot play a candidate from a terminal study position.")
-        position, move = apply_move(before.position, coordinate)
-        after = resolve_turn(position)
-        self._preview = StudyNode(
-            len(self._nodes), parent.node_id, after.position,
-            move=move.coordinate, passed=after.passed, result=after.result,
-        )
-        return after.position
+        staged = []
+        for node_id, coordinate in enumerate(moves, len(self._nodes)):
+            before = resolve_turn(parent.position)
+            if before.result is not None:
+                raise ValueError("Cannot play a candidate from a terminal study position.")
+            position, move = apply_move(before.position, coordinate)
+            after = resolve_turn(position)
+            parent = StudyNode(
+                node_id, parent.node_id, after.position,
+                move=move.coordinate, passed=after.passed, result=after.result,
+            )
+            staged.append(parent)
+        self._preview_line = tuple(staged)
+        self._preview = staged[0]
+        return self._preview.position
+
+    def advance_preview(self) -> bool:
+        if self._preview is None:
+            return False
+        next_index = self._preview.node_id - len(self._nodes) + 1
+        if next_index == len(self._preview_line):
+            return False
+        self._preview = self._preview_line[next_index]
+        return True
 
     def clear_preview(self) -> None:
         self._preview = None
+        self._preview_line = ()
 
     def create_branch(self) -> StudyNode:
         """Keep the current preview as a new branch and select its node."""
         preview = self._preview
         if preview is None:
             raise ValueError("Preview a candidate before creating a branch.")
-        self._nodes.append(preview)
+        self._nodes.extend(self._preview_line[:preview.node_id - len(self._nodes) + 1])
         return self.select_node(preview.node_id)
 
     def return_to_mainline(self) -> StudyNode:

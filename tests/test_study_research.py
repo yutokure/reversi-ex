@@ -1,0 +1,257 @@
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+import unittest
+from unittest.mock import patch
+
+import pygame
+
+from reversi_ex.ai.runtime import SearchRuntime
+from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
+from reversi_ex.application.game import GameSession, StudySource
+from reversi_ex.domain import Cell, Mode, Victory, assemble_dungeon_position, initial_position, legal_moves
+from reversi_ex.presentation.research import ResearchPanel
+from reversi_ex.presentation.widgets import Skin
+from reversi_ex.storage.legacy_board import parse_legacy_board
+from reversi_ex.storage.study_records import load_study, load_study_analysis
+from reversi_ex.study import StudyDocument
+from reversi_ex.study.openings import OpeningTable
+from reversi_ex.study.standard import (
+    format_standard_position, format_standard_transcript, parse_standard_position, parse_standard_transcript,
+)
+
+
+def wait_for(panel, ready, timeout=8):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        panel.update()
+        if ready():
+            return
+        sleep(0.01)
+    raise AssertionError(f"Research did not finish: {panel.analysis.progress}, {panel.analysis.current_reply}")
+
+
+class StudyResearchTest(unittest.TestCase):
+    def test_standard_formats_and_opening_capability(self):
+        imported = parse_standard_transcript("F5 d6")
+        self.assertIsNone(imported.source_match_id)
+        self.assertEqual(format_standard_transcript(imported), "f5d6")
+        self.assertEqual(imported.mainline[1].move, (5, 4))
+        self.assertEqual(imported.mainline[2].move, (3, 5))
+        self.assertEqual(parse_standard_position(format_standard_position(imported.displayed_position)),
+                         imported.displayed_position)
+        external = parse_standard_position("01X....." + "." * 56 + " w")
+        legacy = parse_legacy_board("\n".join(("01X.....", *("........",) * 7)))
+        self.assertEqual(tuple(external.stones[:3]), (Cell.BLACK, Cell.WHITE, Cell.BLACK))
+        self.assertEqual(legacy.topology.wall_mask[:3], bytes((0, 1, 1)))
+        self.assertIs(external.side_to_move, Cell.WHITE)
+        with self.assertRaisesRegex(ValueError, "Move 2 .*a1"):
+            parse_standard_transcript("f5a1")
+        with self.assertRaisesRegex(ValueError, "Move 2 .*f"):
+            parse_standard_transcript("f5f")
+        forced_pass = "d3c3b3b2b1a1c4c1c2d2d1e1a2a3f5e2f1g1"
+        implicit = parse_standard_transcript(forced_pass + "f2")
+        explicit = parse_standard_transcript(forced_pass + "PA f2")
+        self.assertEqual(implicit.mainline, explicit.mainline)
+        pass_node, = (node for node in explicit.mainline if node.passed is not None and
+                      explicit.mainline[node.parent_id].move == (6, 0))
+        self.assertEqual(explicit.mainline[pass_node.node_id + 1].move, (5, 1))
+        self.assertEqual(format_standard_transcript(explicit), forced_pass + "f2")
+        with self.assertRaises(ValueError):
+            format_standard_position(initial_position(Mode.LEAST))
+        table = OpeningTable.basic(japanese=True)
+        self.assertEqual(table.name(imported.displayed_position), "縦取り")
+        self.assertEqual(dict(table.suggestions(imported.mainline[1].position)), {
+            (3, 5): "縦取り", (5, 5): "斜め取り", (5, 3): "平行取り",
+        })
+        self.assertEqual(table.suggestions(initial_position(Mode.LEAST)), ())
+
+    def test_terminal_study_can_edit_but_cannot_start_a_match(self):
+        study = StudyDocument(parse_legacy_board("BBBB\nBBBB\nB...\n....", victory=Victory.LEAST))
+        self.assertFalse(study.origin().can_start_match)
+        self.assertEqual(study.origin().position, study.displayed_position)
+        with self.assertRaisesRegex(ValueError, "neither color"):
+            study.origin(for_match=True)
+
+    def test_shared_windows_runtime_all_six_modes_and_source_protection(self):
+        dungeon = assemble_dungeon_position(
+            8, 9, tuple(tuple(y not in (0, 8) and x not in (0, 7) for x in range(8)) for y in range(9)),
+            (3, 3),
+        )
+        sandbox = parse_legacy_board("#....\n..WB.\n..BW.\n.....", side_to_move=Cell.WHITE)
+        runtime = SearchRuntime()
+        self.addCleanup(runtime.wait_closed, 4)
+        self.addCleanup(runtime.close)
+        config = AnalysisConfig.choose("ex", "very_easy", visible=True)
+        cases = {
+            Mode.NORMAL: initial_position(),
+            Mode.CORNER_WALLS: initial_position(Mode.CORNER_WALLS),
+            Mode.LEAST: initial_position(Mode.LEAST, 6, 7),
+            Mode.RIVER64: initial_position(Mode.RIVER64),
+            Mode.SANDBOX: sandbox,
+            Mode.DUNGEON: dungeon,
+        }
+        with TemporaryDirectory() as directory:
+            for mode, position in cases.items():
+                with self.subTest(mode=mode):
+                    settings = MatchSettings(black=None, white=None)
+                    game = GameSession.start(position, settings=settings, mode=mode, animate=False)
+                    first, second = legal_moves(position)[:2]
+                    game.submit_move(first.coordinate)
+                    game.show_first()
+                    original = game.history, game.displayed, game.settings, game.reward
+                    doc = StudyDocument.from_match(game, analysis_config=config)
+                    save_dir = Path(directory) / mode.value
+                    panel = ResearchPanel(doc, runtime, save_dir=save_dir)
+                    panel.update()
+                    wait_for(panel, lambda: panel.analysis.current_reply is not None)
+                    current = panel.analysis.current_reply
+                    self.assertIsNotNone(current.result.score, current)
+                    self.assertTrue(current.result.candidates)
+                    self.assertTrue(panel.preview_move(second.coordinate))
+                    origin = doc.origin(for_match=True)
+                    derived = GameSession.start(
+                        origin.position, settings=settings, mode=mode, animate=False,
+                        study_source=StudySource(origin.document_id, origin.node_id, origin.preview_move),
+                    )
+                    self.assertNotEqual(derived.match_id, game.match_id)
+                    self.assertEqual(derived.initial_position, doc.displayed_position)
+                    self.assertEqual(origin.mode, mode)
+                    self.assertEqual(derived.study_source.preview_move, second.coordinate)
+                    panel.create_branch()
+                    doc.set_annotation("別案")
+                    panel.select_node(0)
+                    panel.preview_move(first.coordinate)
+                    panel.create_branch()
+                    doc.set_annotation("本譜と同手を別枝に保存")
+                    panel.analysis.start_full()
+                    wait_for(panel, lambda: not panel.analysis.full_pending)
+                    self.assertEqual(panel.analysis.progress, (len(doc.mainline), len(doc.mainline)))
+                    self.assertFalse(panel.analysis.issues)
+                    panel.save()
+                    loaded = load_study(save_dir / "study.rexstudy.json")
+                    self.assertEqual(loaded.nodes, doc.nodes)
+                    self.assertEqual(loaded.selected_node, doc.selected_node)
+                    self.assertEqual(loaded.origin().mode, mode)
+                    restored_origin = loaded.origin(for_match=True)
+                    self.assertEqual(GameSession.start(
+                        restored_origin.position, settings=settings, mode=restored_origin.mode, animate=False,
+                    ).initial_position, loaded.displayed_position)
+                    loaded_panel = ResearchPanel(loaded, runtime, save_dir=save_dir)
+                    self.assertEqual(loaded_panel.analysis.evaluations, panel.analysis.evaluations)
+                    cache_file, = save_dir.glob("*.analysis.json")
+                    self.assertTrue(load_study_analysis(cache_file, loaded))
+                    cache_file.unlink()
+                    self.assertEqual(load_study(save_dir / "study.rexstudy.json").nodes, doc.nodes)
+                    self.assertEqual((game.history, game.displayed, game.settings, game.reward), original)
+                    panel.stop()
+
+    def test_pygame_buttons_preview_import_annotations_and_export_files(self):
+        previous_driver = os.environ.get("SDL_VIDEODRIVER")
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+        self.addCleanup(_restore_driver, previous_driver)
+        pygame.display.init()
+        pygame.font.init()
+        self.addCleanup(pygame.display.quit)
+        self.addCleanup(pygame.font.quit)
+        pygame.display.set_mode((500, 440))
+        runtime = SearchRuntime()
+        self.addCleanup(runtime.wait_closed, 4)
+        self.addCleanup(runtime.close)
+        doc = parse_standard_transcript("f5d6")
+        doc.set_analysis_config(AnalysisConfig.choose("ex", "easy", visible=True))
+        edits, matches, opened = [], [], []
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            panel = ResearchPanel(doc, runtime, save_dir=path, on_edit=edits.append,
+                                  on_play=matches.append, on_open=opened.append)
+            skin = Skin()
+            surface = pygame.display.get_surface()
+
+            def click(key):
+                skin.begin((-1, -1))
+                panel.draw(surface, skin, surface.get_rect().inflate(-20, -20))
+                selected = next(button for button in skin.buttons if button.key == f"research-{key}")
+                self.assertTrue(skin.click(selected.rect.center))
+
+            panel.select_node(0)
+            wait_for(panel, lambda: panel.analysis.current_reply is not None)
+            with patch("reversi_ex.presentation.research.pygame.time.get_ticks", return_value=1000) as ticks:
+                click("pv")
+                first_preview = doc.preview_position
+                ticks.return_value = 1600
+                panel.update()
+                self.assertNotEqual(doc.preview_position, first_preview)
+                self.assertEqual(doc.nodes, doc.mainline)
+                self.assertTrue(panel.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)))
+                self.assertIsNotNone(doc.preview_position)
+            click("clear-preview")
+            click("candidates")
+            click("candidate-page")
+            candidate = panel.analysis.current_reply.result.candidates[3]
+            click(f"candidate-{candidate.move}")
+            self.assertEqual(len(doc.nodes), len(doc.mainline))
+            click("edit")
+            click("play")
+            self.assertEqual(edits, matches)
+            self.assertEqual(edits[0].position, doc.displayed_position)
+            click("branch")
+            click("timeline")
+            click("annotation")
+            self.assertTrue(panel.handle(pygame.event.Event(pygame.TEXTINPUT, text="試案")))
+            self.assertTrue(panel.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)))
+            self.assertEqual(doc.selected_node.annotation, "試案")
+            click("files")
+            click("png")
+            click("csv")
+            click("save")
+            self.assertEqual(pygame.image.load(path / "board.png").get_size(), (880, 880))
+            self.assertIn("profile_fingerprint", (path / "analysis.csv").read_text(encoding="utf-8-sig"))
+            (path / "transcript.txt").write_text("f5d6", encoding="utf-8")
+            click("import-transcript")
+            self.assertEqual(opened, [])
+            click("accept-import")
+            self.assertEqual(format_standard_transcript(opened[0]), "f5d6")
+            self.assertEqual(doc.selected_node.annotation, "試案")
+            click("clear-cache")
+            self.assertEqual(load_study(path / "study.rexstudy.json").selected_node.annotation, "試案")
+            panel.stop()
+
+    @unittest.skipUnless(os.environ.get("REVERSI_EX_NATIVE_BRIDGE_TEST") == "1", "needs the pinned Generic build")
+    def test_native_candidates_and_provenance_survive_research_save(self):
+        bridge = Path("native/egaroucid_bridge/build/egaroucid-bridge-generic.exe").resolve()
+        manifest_path = bridge.with_name("build-manifest.json")
+        if not bridge.is_file() or not manifest_path.is_file():
+            self.skipTest("Build the pinned RX10 bridge to run native research integration.")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        assets = json.dumps(manifest["assets"], sort_keys=True, separators=(",", ":"))
+        runtime = SearchRuntime(bridge_path=bridge)
+        self.addCleanup(runtime.wait_closed, 4)
+        self.addCleanup(runtime.close)
+        doc = parse_standard_transcript("f5d6")
+        doc.set_analysis_config(AnalysisConfig.choose("ex", "very_easy", visible=True))
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            panel = ResearchPanel(doc, runtime, save_dir=path, native_asset_id=assets)
+            wait_for(panel, lambda: panel.analysis.current_reply is not None)
+            self.assertEqual(panel.analysis.current_reply.result.value_kind, "ex_points")
+            doc.set_analysis_config(AnalysisConfig.choose("egaroucid", "easy", visible=True))
+            wait_for(panel, lambda: panel.analysis.current_reply is not None)
+            result = panel.analysis.current_reply.result
+            self.assertEqual(result.value_kind, "egaroucid_disc_difference", panel.analysis.current_reply)
+            self.assertTrue(result.all_candidates)
+            self.assertEqual(len(result.candidates), len(legal_moves(doc.selected_node.position)))
+            self.assertTrue(all(candidate.pv_sources for candidate in result.candidates))
+            self.assertEqual({entry.asset_id for entry in panel.analysis.evaluations}, {"builtin", assets})
+            panel.save()
+            loaded = ResearchPanel(load_study(path / "study.rexstudy.json"), runtime, save_dir=path)
+            self.assertEqual(loaded.analysis.evaluations, panel.analysis.evaluations)
+
+
+def _restore_driver(value):
+    if value is None:
+        os.environ.pop("SDL_VIDEODRIVER", None)
+    else:
+        os.environ["SDL_VIDEODRIVER"] = value

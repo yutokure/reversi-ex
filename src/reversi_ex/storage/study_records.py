@@ -1,10 +1,13 @@
 """Save and replay versioned study documents using the shared JSON writer."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile
+from reversi_ex.ai.result import Candidate, EngineResult
 from reversi_ex.ai.runtime import RULES_ID
+from reversi_ex.analysis.series import legal_candidates
+from reversi_ex.analysis.study_analysis import NodeEvaluation
 from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.application.match import MatchSession
 from reversi_ex.domain import Cell, Coordinate, Position, Victory
@@ -28,6 +31,7 @@ def save_study(path: Path | str, document: StudyDocument) -> None:
         "rules_id": RULES_ID,
         "document_id": document.document_id,
         "source_match_id": document.source_match_id,
+        "mode": document.mode,
         "name": document.name,
         "initial_position": {
             "board": serialize_legacy_board(position),
@@ -62,6 +66,142 @@ def load_study(path: Path | str) -> StudyDocument:
         raise ValueError(f"Missing study field: {error.args[0]!r}.") from error
 
 
+def save_study_analysis(
+    path: Path | str, document: StudyDocument, evaluations: tuple[NodeEvaluation, ...],
+) -> None:
+    """Replace an independent analysis cache without touching the study tree."""
+    nodes = document.nodes
+    write_json(path, {
+        "type": "study_analysis",
+        "schema_version": _SCHEMA_VERSION,
+        "document_id": document.document_id,
+        "evaluations": [
+            {
+                **asdict(replace(entry, result=replace(
+                    entry.result,
+                    candidates=legal_candidates(nodes[entry.node_id].position, entry.result),
+                ))),
+                "profile": {**asdict(entry.profile), "fingerprint": entry.profile.fingerprint},
+            }
+            for entry in evaluations
+        ],
+    })
+
+
+def load_study_analysis(path: Path | str, document: StudyDocument) -> tuple[NodeEvaluation, ...]:
+    value = _object(read_json(path), "study analysis")
+    try:
+        if value["type"] != "study_analysis" or _integer(value["schema_version"], "schema_version") != _SCHEMA_VERSION:
+            raise ValueError("Unsupported study analysis schema version.")
+        if value["document_id"] != document.document_id:
+            raise ValueError("Analysis cache belongs to a different study.")
+        nodes = document.nodes
+        entries = {}
+        for item in _array(value["evaluations"], "evaluations"):
+            entry = _read_evaluation(_object(item, "evaluation"), nodes)
+            if entry.key in entries:
+                raise ValueError("Duplicate evaluation in the study analysis cache.")
+            entries[entry.key] = entry
+        return tuple(entries.values())
+    except (ImportError, KeyError, TypeError) as error:
+        raise ValueError(f"Invalid study analysis field: {error}") from error
+
+
+def _optional_text(value: object, field: str) -> str | None:
+    return None if value is None else _nonempty_text(value, field)
+
+
+def _optional_integer(value: object, field: str) -> int | None:
+    return None if value is None else _integer(value, field)
+
+
+def _optional_percent(value: object, field: str) -> float | None:
+    if value is None:
+        return None
+    if type(value) not in (int, float) or not 0 <= value <= 100:
+        raise ValueError(f"{field} must be between 0 and 100.")
+    return value
+
+
+def _read_candidate(candidate: dict) -> Candidate:
+    args = (
+        _coordinate(candidate["move"]), _score(candidate["score"]),
+        tuple(_coordinate(move) for move in _array(candidate["pv"], "PV")),
+    )
+    if "pv_sources" not in candidate:
+        return Candidate(*args)
+    from reversi_ex.ai.native import NativeCandidate
+
+    sources = tuple(_nonempty_text(source, "PV source") for source in _array(candidate["pv_sources"], "PV sources"))
+    if len(sources) != len(args[2]):
+        raise ValueError("Every native PV placement requires a source.")
+    return NativeCandidate(
+        *args, _nonempty_text(candidate["source"], "candidate source"),
+        _optional_integer(candidate["depth"], "candidate depth"),
+        _optional_percent(candidate["mpc_percent"], "candidate MPC"),
+        _nonempty_text(candidate["bound"], "candidate bound"),
+        _nonempty_text(candidate["completeness"], "candidate completeness"), sources,
+    )
+
+
+def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation:
+    node_id = _integer(item["node_id"], "analysis node")
+    if node_id >= len(nodes):
+        raise ValueError(f"Unknown analysis node: {node_id}.")
+    node = nodes[node_id]
+    if item["position_hash"] != node.position.position_hash or item["rules_id"] != RULES_ID:
+        raise ValueError(f"Analysis identity does not match node {node_id}.")
+    saved = _object(item["result"], "engine result")
+    if type(saved["perspective"]) is not int or saved["perspective"] != node.position.side_to_move:
+        raise ValueError("Analysis perspective does not match the node.")
+    passed = saved["passed"]
+    if passed is not None and (type(passed) is not int or passed not in (Cell.BLACK, Cell.WHITE)):
+        raise ValueError("Analysis pass color is invalid.")
+    candidates = tuple(_read_candidate(_object(raw, "candidate")) for raw in _array(saved["candidates"], "candidates"))
+    args = (
+        candidates, _nonempty_text(saved["value_kind"], "value kind"),
+        node.position.side_to_move, _nonempty_text(saved["scoring_id"], "scoring policy"),
+        _nonempty_text(saved["source"], "result source"), _nonempty_text(saved["status"], "result status"),
+        _optional_integer(saved["depth"], "depth"),
+    )
+    kwargs = dict(
+        score=_score(saved["score"]), passed=None if passed is None else Cell(passed),
+        bound=_optional_text(saved["bound"], "bound"), completeness=_optional_text(saved["completeness"], "completeness"),
+    )
+    if "all_candidates" in saved:
+        from reversi_ex.ai.native import NativeResult
+
+        preliminary = saved.get("preliminary", False)
+        if type(saved["all_candidates"]) is not bool or type(preliminary) is not bool:
+            raise ValueError("Native candidate coverage and preliminary status must be boolean.")
+        result = NativeResult(
+            *args, **kwargs,
+            search_mode=_nonempty_text(saved["search_mode"], "search mode"),
+            level=_optional_integer(saved["level"], "level"),
+            book_accuracy=_optional_integer(saved["book_accuracy"], "book accuracy"),
+            mpc_percent=_optional_percent(saved["mpc_percent"], "MPC"),
+            all_candidates=saved["all_candidates"],
+            preliminary=preliminary,
+            comparison_depth=_optional_integer(saved["comparison_depth"], "comparison depth"),
+            comparison_mpc_percent=_optional_percent(saved["comparison_mpc_percent"], "comparison MPC"),
+        )
+    else:
+        result = EngineResult(*args, **kwargs)
+    if legal_candidates(node.position, result) != result.candidates:
+        raise ValueError(f"Invalid candidates or principal variation at node {node_id}.")
+    return NodeEvaluation(
+        node_id, node.position.position_hash, _read_profile(item["profile"]),
+        _optional_text(item["requested_scoring_id"], "requested scoring policy"),
+        RULES_ID, _nonempty_text(item["asset_id"], "asset identity"), result,
+    )
+
+
+def _score(value: object) -> int:
+    if type(value) is not int:
+        raise ValueError("An evaluated score must be an integer.")
+    return value
+
+
 def _read_study(value: dict) -> StudyDocument:
     if value["type"] != "study" or _integer(value["schema_version"], "schema_version") != _SCHEMA_VERSION:
         raise ValueError("Unsupported study document type or schema version.")
@@ -81,16 +221,20 @@ def _read_study(value: dict) -> StudyDocument:
         "document_id": _nonempty_text(value["document_id"], "document_id"),
         "analysis_config": config,
         "analysis_revision": _integer(analysis["revision"], "analysis revision"),
+        "mode": value.get("mode"),
     }
-    if source is None:
-        document = StudyDocument(initial_position, **settings)
-    else:
+    moves = tuple(
+        _coordinate(action["move"])
+        for action in (_object(item, "mainline action") for item in mainline)
+        if action["kind"] == "move"
+    )
+    if source is not None:
         session = MatchSession(_nonempty_text(source, "source_match_id"), initial_position)
-        for item in mainline:
-            action = _object(item, "mainline action")
-            if action["kind"] == "move":
-                session.submit_move(_coordinate(action["move"]))
+        for move in moves:
+            session.submit_move(move)
         document = StudyDocument.from_match(session, **settings)
+    else:
+        document = StudyDocument.from_moves(initial_position, moves, **settings)
     if mainline != _mainline_actions(document.mainline):
         raise ValueError("Recorded study mainline does not match the replayed events.")
 

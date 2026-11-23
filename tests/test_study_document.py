@@ -83,6 +83,20 @@ class StudyDocumentTest(unittest.TestCase):
             study.select_node(False)
         self.assertEqual(study.nodes, study.mainline)
 
+    def test_pv_branch_only_persists_the_explicitly_displayed_prefix(self):
+        study = StudyDocument(initial_position())
+        line = ((5, 4), (3, 5), (2, 6))
+        first = study.preview_line(line)
+        self.assertTrue(study.advance_preview())
+        second = study.displayed_position
+        self.assertNotEqual(first, second)
+        self.assertEqual(len(study.nodes), 1)
+        branch = study.create_branch()
+        self.assertEqual(len(study.nodes), 3)
+        self.assertEqual(tuple(node.move for node in study.nodes[1:]), line[:2])
+        self.assertEqual(branch.position, second)
+        self.assertIsNone(study.preview_position)
+
     def test_branch_normalizes_forced_pass_and_preserves_terminal_source(self):
         session = MatchSession("forced", initial_position(width=4, height=4))
         for square in ((2, 3), (3, 3), (3, 2), (1, 3), (0, 3), (3, 1), (3, 0)):
