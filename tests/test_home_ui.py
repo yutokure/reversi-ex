@@ -1,0 +1,278 @@
+"""Home navigation and settings through the desktop application's entry points."""
+
+import ctypes
+import os
+import subprocess
+import sys
+import unittest
+from ctypes import wintypes
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from unittest.mock import patch
+
+import pygame
+
+from reversi_ex.ai.runtime import SearchRuntime
+from reversi_ex.application.game import MatchPhase
+from reversi_ex.presentation.editor_fields import position_text_input
+from reversi_ex.presentation.game import GameUI, draw_game
+from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
+from reversi_ex.storage.match_records import load_match
+from reversi_ex.storage.view_preferences import MotionMode, load_view_preferences
+from tests.pygame_support import init_dummy_display
+from tests.test_runtime_windows import post, visible_windows
+
+
+class HomeUITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        init_dummy_display()
+        pygame.font.init()
+        pygame.display.set_mode((8, 8))
+
+    @classmethod
+    def tearDownClass(cls):
+        pygame.quit()
+
+    def setUp(self):
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.runtime = SearchRuntime()
+        self.addCleanup(self.runtime.wait_closed)
+        self.addCleanup(self.runtime.close)
+        self.game = GameUI(self.runtime, self.directory, start_home=True)
+        self.canvas = pygame.Surface(CANVAS_SIZE)
+        self.viewport = Viewport.fit(CANVAS_SIZE)
+
+    def buttons(self):
+        draw_game(self.canvas, self.game, (-1, -1), 0)
+        return {button.key: button.rect.center for button in self.game.skin.buttons}
+
+    def click(self, key):
+        point = self.buttons()[key]
+        for kind in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP):
+            self.game.handle(pygame.event.Event(kind, pos=point, button=1), self.viewport)
+
+    def key(self, key):
+        self.game.handle(pygame.event.Event(pygame.KEYDOWN, key=key, mod=0), self.viewport)
+
+    def test_first_launch_routes_to_play_study_editor_and_help(self):
+        self.assertTrue(self.game.in_home)
+        self.assertNotIn("home-continue", self.buttons())
+        self.click("home-help")
+        self.assertEqual(set(self.buttons()), {"home-help-close"})
+        self.key(pygame.K_ESCAPE)
+        self.click("home-play")
+        self.assertEqual((self.game.setup.width, self.game.setup.height), (8, 8))
+        self.assertEqual(self.game.settings.choices.white.profile.difficulty_id.value, "normal")
+        self.click("close-setup")
+        self.assertTrue(self.game.in_home)
+        self.assertNotIn("home-current", self.buttons())
+
+        self.click("home-editor")
+        self.assertTrue(self.game.in_editor)
+        self.assertIs(self.game.editor.skin, self.game.skin)
+        self.click("exit")
+        self.assertTrue(self.game.in_home)
+        self.click("home-study")
+        self.assertTrue(self.game.in_study)
+        self.assertIsNone(self.game.study.source_match_id)
+        self.click("match-tab")
+        self.assertTrue(self.game.in_home)
+
+    def test_saved_game_continues_and_can_open_as_a_study(self):
+        self.click("home-play")
+        self.click("human-2")
+        self.click("confirm-setup")
+        match = self.game.session
+        self.game.play_square((3, 2))
+        self.click("save")
+        self.click("home")
+        self.assertIs(match.phase, MatchPhase.PAUSED)
+        self.assertIsNone(match.animation_token)
+        self.click("home-current")
+        self.assertIs(self.game.session, match)
+        self.click("home")
+        self.click("home-records")
+        self.click("home-record-current")
+        self.assertEqual(self.game.study.source_match_id, match.match_id)
+        self.assertEqual(self.game.study.displayed_position, match.displayed.position)
+        self.assertIs(self.game.session, match)
+        self.click("save")
+        document_id = self.game.study.document_id
+
+        self.game = GameUI(self.runtime, self.directory, start_home=True)
+        self.click("home-records")
+        self.click(f"home-record-{document_id}")
+        self.assertEqual(self.game.study.document_id, document_id)
+        self.click("home")
+        self.click("home-continue")
+        self.assertEqual(self.game.session.match_id, match.match_id)
+        self.assertEqual(self.game.session.history, match.history)
+
+    def test_shared_preferences_restore_and_affect_only_the_intended_paths(self):
+        self.click("home-preferences")
+        self.click("pref-language-en")
+        self.click("pref-text_scale-150")
+        self.click("pref-motion-none")
+        self.click("pref-volume-down")
+        self.click("preferences-controls")
+        self.click("pref-show_match_analysis-1")
+        self.click("pref-show_study_analysis-0")
+        self.click("pref-legal-N")
+        self.click("pref-history-1")
+        self.click("preferences-close")
+        self.game = GameUI(self.runtime, self.directory, start_home=True)
+        self.assertEqual(self.game.skin.language("日本語", "English"), "English")
+        self.assertEqual(self.game.skin.text_scale, 1.5)
+        self.assertEqual(self.game.preferences.volume, .45)
+        self.assertIs(self.game.preferences.motion, MotionMode.NONE)
+        self.click("home-play")
+        self.click("human-2")
+        self.click("confirm-setup")
+        self.assertTrue(self.game.analysis_config.visible)
+        self.key(pygame.K_l)
+        self.assertIsNone(self.game.skin.focus)
+        self.key(pygame.K_n)
+        self.assertEqual(self.game.skin.focus, "board")
+        self.key(pygame.K_RETURN)
+        self.assertEqual(self.game.session.latest.sequence, 1)
+        self.assertIsNone(self.game.session.animation_token)
+        self.key(pygame.K_PAGEUP)
+        self.assertEqual(self.game.session.displayed.sequence, 0)
+        self.key(pygame.K_PAGEDOWN)
+        self.assertEqual(self.game.session.displayed.sequence, 1)
+        events = self.game.session.events
+        self.click("pause")
+        self.click("pause-preferences")
+        self.click("pref-motion-fast")
+        self.click("preferences-close")
+        self.assertTrue(self.game.paused)
+        self.assertEqual(self.game.session.events, events)
+        self.click("study-tab")
+        self.assertFalse(self.game.analysis_config.visible)
+        self.assertIs(load_view_preferences(self.game.preferences_path).motion, MotionMode.FAST)
+
+    def test_editor_and_study_refresh_language_and_ime_uses_window_coordinates(self):
+        def rendered_labels():
+            with patch.object(self.game.skin, "text", wraps=self.game.skin.text) as draw_text:
+                self.buttons()
+            return {call.args[1] for call in draw_text.call_args_list}
+
+        self.click("home-editor")
+        self.assertIn("盤面作成", rendered_labels())
+        self.click("exit")
+        self.click("home-preferences")
+        self.click("pref-language-en")
+        self.click("preferences-close")
+        self.click("home-editor")
+        self.assertIn("Board editor", rendered_labels())
+        self.click("exit")
+        self.click("home-study")
+        self.assertIn("Library", rendered_labels())
+        self.click("preferences")
+        self.click("pref-language-ja")
+        self.click("preferences-close")
+        self.assertIn("研究一覧", rendered_labels())
+
+        viewport = Viewport.fit((2048, 1440), window_size=(1024, 720))
+        self.assertEqual(viewport.rect, pygame.Rect(0, 80, 2048, 1280))
+        with patch("pygame.key.set_text_input_rect") as set_input_rect:
+            position_text_input(pygame.Rect(400, 200, 200, 30), viewport)
+        set_input_rect.assert_called_once_with(pygame.Rect(320, 200, 160, 24))
+
+    def test_dpi_ratios_map_letterboxed_mouse_input_to_the_same_logical_point(self):
+        for ratio in (1, 1.25, 1.5, 2):
+            with self.subTest(ratio=ratio):
+                drawable = (round(1024 * ratio), round(720 * ratio))
+                viewport = Viewport.fit(drawable, window_size=(1024, 720))
+                self.assertEqual(viewport.logical((512, 360)), (640, 400))
+                self.assertEqual(viewport.logical((320, 200)), (400, 200))
+                self.assertLess(viewport.logical((512, 20))[1], 0)
+
+
+@unittest.skipUnless(sys.platform == "win32" and os.environ.get("REVERSI_EX_SMOKE") == "source",
+                     "opt-in real Windows application smoke")
+class WindowsHomeSmoke(unittest.TestCase):
+    def test_source_home_settings_and_resized_match(self):
+        repository = Path(__file__).resolve().parents[1]
+        root = Path(self.enterContext(TemporaryDirectory()))
+        data = root / "ReversiEX"
+        env = os.environ.copy()
+        env.pop("SDL_VIDEODRIVER", None)
+        env.update(PYTHONPATH=str(repository / "src"), LOCALAPPDATA=str(root))
+        pid_file = root / "ui-pid.txt"
+        # The Windows venv launcher can have a different PID from the Python process with the SDL window.
+        launcher = (
+            "import os, runpy, sys; from pathlib import Path; "
+            "Path(sys.argv.pop(1)).write_text(str(os.getpid()), encoding='ascii'); "
+            "runpy.run_module('reversi_ex', run_name='__main__', alter_sys=True)"
+        )
+        process = subprocess.Popen([sys.executable, "-c", launcher, str(pid_file)], cwd=repository, env=env)
+        self.addCleanup(self.stop_process, process, pid_file)
+        self.wait_for(pid_file.is_file)
+        ui_pid = int(pid_file.read_text(encoding="ascii"))
+        window, *_ = self.wait_for(lambda: visible_windows(ui_pid))
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+        user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_int, wintypes.UINT)
+
+        def client_size():
+            rect = wintypes.RECT()
+            self.assertTrue(user32.GetClientRect(window, ctypes.byref(rect)))
+            return rect.right, rect.bottom
+
+        def click(x, y):
+            rect = Viewport.fit(client_size()).window_rect
+            x, y = rect.x + x * rect.width // CANVAS_SIZE[0], rect.y + y * rect.height // CANVAS_SIZE[1]
+            location = x | y << 16
+            post(window, 0x0200, 0, location)
+            post(window, 0x0201, 1, location)
+            post(window, 0x0202, 0, location)
+
+        click(505, 695)  # Home settings
+        click(939, 410)  # Motion off
+        prefs = data / "view-preferences.json"
+        self.wait_for(prefs.is_file)
+        self.assertIs(load_view_preferences(prefs).motion, MotionMode.NONE)
+        click(941, 147)  # Close settings
+        click(314, 202)  # Play a match
+        click(886, 459)  # White human
+        click(930, 665)  # Start match
+        self.wait_for((data / "mode-setups.json").is_file)
+
+        self.assertTrue(user32.SetWindowPos(window, None, 0, 0, 1052, 758, 0x0016))
+        self.wait_for(lambda: client_size()[0] < 1120)
+        sleep(.2)
+        click(609, 325)  # D3 on the board after automatic folding
+        click(909, 42)  # Save match
+        match_path = data / "match.json"
+        self.wait_for(match_path.is_file)
+        match = load_match(match_path)
+        self.assertIsNone(match.settings.white)
+        self.assertEqual(match.latest.last_move.move.coordinate, (3, 2))
+        post(window, 0x0010)
+        self.assertEqual(process.wait(timeout=12), 0)
+
+    def wait_for(self, condition):
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            if result := condition():
+                return result
+            sleep(.05)
+        self.fail(f"The application did not reach the expected state ({condition}).")
+
+    @staticmethod
+    def stop_process(process, pid_file):
+        if process.poll() is None and pid_file.is_file():
+            ui_pid = int(pid_file.read_text(encoding="ascii"))
+            for window in visible_windows(ui_pid):
+                post(window, 0x0010)
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)

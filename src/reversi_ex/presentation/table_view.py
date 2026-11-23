@@ -12,7 +12,10 @@ from . import palette
 from .board_view import draw_stone, square_name
 from .widgets import Skin, panel
 
-BOARD_AREA = pygame.Rect(92, 114, 576, 576)
+BOARD_AREA = pygame.Rect(92, 114, 576, 550)
+WIDE_BOARD_AREA = pygame.Rect(210, 170, 860, 494)
+MINIMAP_AREA = pygame.Rect(43, 679, 75, 43)
+WIDE_MINIMAP_AREA = pygame.Rect(63, 644, 90, 69)
 SIDE = (723, 100, 505, 618)
 SIDE_LEFT = 744
 SIDE_RIGHT = 1207
@@ -57,9 +60,28 @@ def draw_scores(
         if color is active:
             pygame.draw.rect(surface, palette.ACCENT, rect, width=1, border_radius=14)
         draw_stone(surface, color, 13, (x + 25, 183))
-        skin.text(surface, color_label(skin, color), (x + 47, 170), bold=True)
-        skin.text(surface, str(count), (x + 209, 161), size=34, bold=True, align="topright")
+        number = str(count)
+        number_size = 27 if count >= 1000 else 34
+        label_width = 152 - skin.font(number_size, True).size(number)[0]
+        skin.text(surface, color_label(skin, color), (x + 47, 182), size=16, bold=True,
+                  align="midleft", width=label_width)
+        skin.text(surface, number, (x + 209, 182), size=number_size, bold=True, align="midright")
         skin.text(surface, owner, (x + 17, 209), size=15, color=palette.TEXT_MUTED, width=195)
+
+
+def draw_compact_scores(surface: pygame.Surface, skin: Skin, position: Position, active: Color | None) -> None:
+    counts = count_discs(position)
+    for index, (color, count) in enumerate(((Cell.BLACK, counts.black), (Cell.WHITE, counts.white))):
+        x = 325 + 150 * index
+        rect = pygame.Rect(x, 97, 143, 43)
+        panel(surface, rect, color=palette.CONTROL_HOVER if color is active else palette.BACKGROUND)
+        if color is active:
+            pygame.draw.rect(surface, palette.ACCENT, rect, width=1, border_radius=14)
+        draw_stone(surface, color, 10, (x + 17, 119))
+        number = str(count)
+        label_width = 96 - skin.font(19, True).size(number)[0]
+        skin.text(surface, color_label(skin, color), (x + 31, 118), size=14, align="midleft", width=label_width)
+        skin.text(surface, number, (x + 133, 118), size=19, bold=True, align="midright")
 
 
 def draw_recent(

@@ -2,11 +2,11 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
 
 import pygame
 
 from . import palette
+from .fonts import get_font
 
 CANVAS_SIZE = (1280, 800)
 Action = Callable[[], None]
@@ -15,20 +15,27 @@ Action = Callable[[], None]
 @dataclass(frozen=True, slots=True)
 class Viewport:
     rect: pygame.Rect
+    window_rect: pygame.Rect
 
     @classmethod
-    def fit(cls, size: tuple[int, int]) -> "Viewport":
+    def fit(cls, size: tuple[int, int], *, window_size: tuple[int, int] | None = None) -> "Viewport":
         width, height = size
         scale = min(width / CANVAS_SIZE[0], height / CANVAS_SIZE[1])
         fitted = pygame.Rect(0, 0, max(1, int(CANVAS_SIZE[0] * scale)), max(1, int(CANVAS_SIZE[1] * scale)))
         fitted.center = (width // 2, height // 2)
-        return cls(fitted)
+        if window_size is None or min(size) <= 0:
+            return cls(fitted, fitted.copy())
+        window_width, window_height = window_size
+        left, right = (round(x * window_width / width) for x in (fitted.left, fitted.right))
+        top, bottom = (round(y * window_height / height) for y in (fitted.top, fitted.bottom))
+        return cls(fitted, pygame.Rect(left, top, max(1, right - left), max(1, bottom - top)))
 
     def logical(self, point: tuple[int, int]) -> tuple[int, int]:
         x, y = point
+        rect = self.window_rect
         return (
-            (x - self.rect.x) * CANVAS_SIZE[0] // self.rect.width,
-            (y - self.rect.y) * CANVAS_SIZE[1] // self.rect.height,
+            (x - rect.x) * CANVAS_SIZE[0] // rect.width,
+            (y - rect.y) * CANVAS_SIZE[1] // rect.height,
         )
 
 
@@ -40,27 +47,27 @@ class Button:
 
 
 class Skin:
-    def __init__(self) -> None:
-        self.font_path = pygame.font.match_font(("meiryo", "yugothic", "msgothic", "notosanscjkjp"))
+    def __init__(self, *, language: str = "ja", text_scale: float = 1.0) -> None:
+        self.language_id = language
+        self.text_scale = text_scale
         self.buttons: list[Button] = []
         self.focus: str | None = None
         self.pointer = (-1, -1)
 
     def language(self, japanese: str, english: str) -> str:
-        return japanese if self.font_path else english
+        return japanese if self.language_id == "ja" else english
 
-    @lru_cache(maxsize=12)
     def font(self, size: int, bold: bool) -> pygame.font.Font:
-        font = pygame.font.Font(self.font_path, size)
-        font.bold = bold
-        return font
+        return get_font(round(size * self.text_scale), bold=bold)
 
     def begin(self, pointer: tuple[int, int]) -> None:
         self.pointer = pointer
         self.buttons.clear()
 
-    def cycle_focus(self, reverse: bool) -> None:
+    def cycle_focus(self, reverse: bool, *, board: bool = False) -> None:
         keys = [button.key for button in self.buttons]
+        if board:
+            keys.append("board")
         if keys:
             if self.focus in keys:
                 index = keys.index(self.focus) + (-1 if reverse else 1)
@@ -124,7 +131,7 @@ class Skin:
 
     def button(
         self, surface: pygame.Surface, key: str, label: str, bounds: tuple[int, int, int, int],
-        action: Action, *, enabled: bool = True, primary: bool = False, selected: bool = False,
+        action: Action, *, enabled: bool = True, primary: bool = False, selected: bool = False, text_size: int = 17,
     ) -> None:
         rect = pygame.Rect(bounds)
         hover = enabled and rect.collidepoint(self.pointer)
@@ -143,9 +150,24 @@ class Skin:
             stroke = palette.ACCENT
         pygame.draw.rect(surface, fill, rect, border_radius=8)
         pygame.draw.rect(surface, stroke, rect, width=2 if focus else 1, border_radius=8)
-        self.text(surface, label, rect.center, size=17, color=color, bold=primary, align="center", width=rect.width - 12)
+        text_width = rect.width - 12
+        while text_size > 11:
+            font = self.font(text_size, primary)
+            if font.get_height() <= rect.height - 6 and font.size(label)[0] <= text_width:
+                break
+            text_size -= 1
+        self.text(surface, label, rect.center, size=text_size, color=color, bold=primary,
+                  align="center", width=text_width)
 
 
 def panel(surface: pygame.Surface, bounds: tuple[int, int, int, int], *, color: str = palette.PANEL) -> None:
     pygame.draw.rect(surface, color, bounds, border_radius=14)
     pygame.draw.rect(surface, palette.SEPARATOR, bounds, width=1, border_radius=14)
+
+
+def dialog_panel(surface: pygame.Surface, skin: Skin, bounds: tuple[int, int, int, int]) -> None:
+    shade = pygame.Surface(surface.get_size(), pygame.SRCALPHA)
+    shade.fill((5, 11, 21, 179))
+    surface.blit(shade, (0, 0))
+    skin.buttons.clear()
+    panel(surface, bounds)

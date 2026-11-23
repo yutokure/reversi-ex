@@ -9,6 +9,7 @@ import pygame
 
 from reversi_ex.ai.worker import ProbeKind, ProbeReply, ProbeWorker
 from reversi_ex.presentation import palette
+from reversi_ex.presentation.fonts import get_font
 
 TITLE = "リバーシEX"
 RUN_BUTTON = pygame.Rect(36, 268, 250, 48)
@@ -51,12 +52,9 @@ def run_startup(kind: ProbeKind, report: Path | None = None) -> int:
         pygame.font.init()
         surface = pygame.display.set_mode((724, 376))
         pygame.display.set_caption(TITLE)
-        japanese_font = pygame.font.match_font(("yugothic", "meiryo", "msgothic"))
-        title = pygame.font.Font(japanese_font, 48).render(
-            TITLE if japanese_font else "Reversi EX", True, palette.LIGHT_STONE
-        )
-        body = pygame.font.Font(None, 25)
-        small = pygame.font.Font(None, 20)
+        title = get_font(48, bold=True).render(TITLE, True, palette.LIGHT_STONE)
+        body = get_font(20)
+        small = get_font(17)
         clock = pygame.time.Clock()
         message = "Ready to run in a separate process."
         report_data = {

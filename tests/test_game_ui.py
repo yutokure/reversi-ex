@@ -17,6 +17,7 @@ from reversi_ex.application.match import AiConfigurationChanged
 from reversi_ex.domain import Cell, Mode, Position, Victory, count_discs, legal_moves
 from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.storage.study_records import StudyLibrary
+from reversi_ex.storage.view_preferences import MotionMode
 from reversi_ex.presentation.game import GameUI, draw_game
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
 from tests.pygame_support import init_dummy_display
@@ -142,6 +143,110 @@ class GameUITests(unittest.TestCase):
         self.click("rematch")
         self.assertNotEqual(self.game.session.match_id, match_id)
         self.assertEqual(self.game.display.position, initial)
+
+    def test_large_board_camera_consumes_first_click_and_preserves_match_across_study(self):
+        cells = [[Cell.EMPTY] * 64 for _ in range(64)]
+        cells[31][31], cells[31][32] = Cell.WHITE, Cell.BLACK
+        cells[32][31], cells[32][32] = Cell.BLACK, Cell.WHITE
+        initial = Position.from_rows(cells)
+        session = GameSession.start(initial, settings=MatchSettings(white=None), mode=Mode.SANDBOX)
+        self.game = GameUI(self.runtime, self.directory, session=session)
+        self.viewport = Viewport.fit((2100, 1440), window_size=(1050, 720))
+        self.game.update_layout(self.viewport)
+        self.assertFalse(self.game.info_open)
+
+        def window_point(point):
+            x, y = point
+            view = self.viewport.window_rect
+            return view.x + x * view.width // 1280, view.y + y * view.height // 800
+
+        self.game.toggle_info()
+        self.assertTrue(self.game.info_open)
+        self.game.toggle_info()
+        square = legal_moves(initial)[0].coordinate
+        original_tile = self.game.geometry.tile
+        self.draw()
+        self.click_at(window_point(self.game.geometry.bounds(square).center))
+        self.assertEqual(session.latest.sequence, 0)
+        self.assertGreater(self.game.geometry.tile, original_tile)
+        center = self.game.geometry.bounds(square).center
+        at = window_point(center)
+        self.game.handle(pygame.event.Event(pygame.MOUSEWHEEL, pos=at, y=1), self.viewport)
+        old_rect = self.game.geometry.rect
+        self.game.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, pos=at, button=2), self.viewport)
+        dragged = window_point((center[0] + 60, center[1]))
+        self.game.handle(pygame.event.Event(pygame.MOUSEMOTION, pos=dragged), self.viewport)
+        self.game.handle(pygame.event.Event(pygame.MOUSEBUTTONUP, pos=dragged, button=2), self.viewport)
+        self.assertNotEqual(self.game.geometry.rect, old_rect)
+        self.assertEqual(session.latest.sequence, 0)
+        self.key(pygame.K_l)
+        focus = self.game.board_focus
+        self.assertIn(focus, self.game.markers)
+        self.key(pygame.K_RETURN)
+        self.assertEqual(session.latest.last_move.move.coordinate, focus)
+        match_geometry = self.game.geometry
+
+        self.game.show_study()
+        self.assertLess(self.game.geometry.tile, match_geometry.tile)
+        self.draw()
+        self.click_at(window_point(self.game.geometry.bounds(square).center))
+        self.assertIsNone(self.game.preview)
+        self.click_at(window_point(self.game.geometry.bounds(square).center))
+        self.assertEqual(self.game.preview, square)
+        self.game.show_match()
+        self.assertEqual(self.game.geometry, match_geometry)
+        self.assertEqual(session.latest.sequence, 1)
+
+    def test_motion_preferences_share_the_same_result_and_animation_token_path(self):
+        row = [Cell.EMPTY, Cell.WHITE, *([Cell.BLACK] * 6)]
+        initial = Position.from_rows([row, *([[Cell.BLACK] * 8] * 7)])
+        outcomes = []
+        durations = {}
+        for mode in MotionMode:
+            with self.subTest(mode=mode):
+                self.game = GameUI(self.runtime, self.directory, session=GameSession.start(initial))
+                self.game.change_preferences(motion=mode, volume=0)
+                self.game.play_square((0, 0))
+                self.assertEqual(self.game.session.phase, MatchPhase.FINISHED)
+                if mode is MotionMode.NONE:
+                    self.assertIsNone(self.game.animation)
+                    self.assertIsNone(self.game.session.animation_token)
+                else:
+                    durations[mode] = self.game.animation.duration_ms
+                    self.assertIsNotNone(self.game.session.animation_token)
+                    if mode is MotionMode.REDUCED:
+                        with patch("reversi_ex.presentation.game_view.draw_board") as draw_board:
+                            self.draw()
+                        self.assertIsNone(draw_board.call_args.kwargs["animation"])
+                    self.key(pygame.K_SPACE)
+                    self.assertIsNone(self.game.session.animation_token)
+                view = self.game.session.latest
+                outcomes.append((view.position, view.result, self.game.session.reward.exp))
+        self.assertTrue(all(outcome == outcomes[0] for outcome in outcomes))
+        self.assertGreater(durations[MotionMode.NORMAL], durations[MotionMode.FAST])
+        self.assertGreater(durations[MotionMode.FAST], durations[MotionMode.REDUCED])
+
+    def test_study_forward_animation_and_feedback_reset_after_reloading_same_match(self):
+        session = GameSession.start(settings=MatchSettings(white=None))
+        self.game = GameUI(self.runtime, self.directory, session=session)
+        self.game.change_preferences(volume=0)
+        self.game.play_square((3, 2))
+        normal_duration = self.game.animation.duration_ms
+        self.click("save")
+        with patch.object(self.game.feedback, "clear", wraps=self.game.feedback.clear) as clear:
+            self.click("load")
+            clear.assert_called_with(reset_move=True)
+        self.assertEqual(self.game.session.match_id, session.match_id)
+        self.click("review")
+        self.click("study-new")
+        self.click("history-0")
+        self.assertIsNone(self.game.animation_for_display(1))
+        self.click("history-2")
+        animation = self.game.animation_for_display(2)
+        self.assertLess(animation.duration_ms, normal_duration)
+        self.assertIsNone(self.game.session.animation_token)
+        self.assertEqual(self.game.session.latest.sequence, 1)
+        self.assertIsNone(self.game.animation_for_display(2 + animation.duration_ms))
 
     def test_real_ex_reply_separate_analysis_and_study_save_roundtrip(self):
         self.draw()
