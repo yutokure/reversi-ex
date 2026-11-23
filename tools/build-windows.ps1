@@ -217,10 +217,29 @@ try {
     $env:PYINSTALLER_CONFIG_DIR = $previousCache
 }
 
+$exVerification = $null
+if (Test-Path -LiteralPath (Join-Path $app 'src/reversi_ex/ai/verification.py')) {
+    $sourceReport = Join-Path $work 'source-ex.json'
+    $frozenReport = Join-Path $work 'frozen-ex.json'
+    & $python -I -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from reversi_ex.ai.verification import write_ex_verification; write_ex_verification(Path(sys.argv[2]))' (Join-Path $app 'src') $sourceReport
+    if ($LASTEXITCODE -ne 0) { throw 'EX verification failed against the source snapshot.' }
+
+    $probe = Start-Process -FilePath (Join-Path $runtime 'ReversiEX.exe') -PassThru `
+        -ArgumentList ('--verify-ex "' + $frozenReport + '"')
+    if (-not $probe.WaitForExit(30000)) {
+        $probe.Kill($true)
+        throw 'Frozen EX verification timed out.'
+    }
+    if ($probe.ExitCode -ne 0) { throw 'Frozen EX verification failed.' }
+    Assert-Sha256 $frozenReport (Get-Sha256 $sourceReport)
+    $exVerification = Read-Json $frozenReport
+}
+
 & (Join-Path $PSScriptRoot 'package-windows.ps1') -Runtime $runtime -SourceBundle $sourceBundle `
     -SourceCommit $commit -App $app -Upstream $upstream -NativeCommit $nativeCommit `
     -GenerationCommit $generationCommit -Environment $environment -Dependencies $dependencies `
-    -NativeBinaries $nativeBinaries -NativeAssets $nativeLock.assets -FontAssets $fontLock.files
+    -NativeBinaries $nativeBinaries -NativeAssets $nativeLock.assets -FontAssets $fontLock.files `
+    -ExVerification $exVerification
 
 [IO.Directory]::CreateDirectory((Split-Path -Parent $output)) | Out-Null
 # Directory.Move fails if a parallel invocation already published this target.

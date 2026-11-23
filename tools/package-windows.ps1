@@ -11,7 +11,8 @@ param(
     [Parameter(Mandatory)] [System.Collections.IDictionary] $Dependencies,
     [Parameter(Mandatory)] [System.Collections.IDictionary] $NativeBinaries,
     [Parameter(Mandatory)] [System.Collections.IDictionary] $NativeAssets,
-    [Parameter(Mandatory)] [System.Collections.IDictionary] $FontAssets
+    [Parameter(Mandatory)] [System.Collections.IDictionary] $FontAssets,
+    [System.Collections.IDictionary] $ExVerification
 )
 
 $ErrorActionPreference = 'Stop'
@@ -96,6 +97,7 @@ $manifest = [ordered]@{
     dependencies = $Dependencies
     files = [ordered]@{}
 }
+if ($null -ne $ExVerification) { $manifest.ex_verification = $ExVerification }
 foreach ($file in Get-ChildItem -LiteralPath $Runtime -Recurse -File | Sort-Object FullName) {
     $relative = [IO.Path]::GetRelativePath($Runtime, $file.FullName).Replace('\', '/')
     $manifest.files[$relative] = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()

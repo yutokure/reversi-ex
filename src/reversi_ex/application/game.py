@@ -132,7 +132,7 @@ class GameSession:
     ) -> "GameSession":
         return cls(
             MatchSession(uuid4().hex if match_id is None else match_id, position or initial_position(mode)),
-            settings or MatchSettings(), mode, animate=animate, dungeon_source=dungeon_source,
+            (settings or MatchSettings()).for_new_match(), mode, animate=animate, dungeon_source=dungeon_source,
             study_source=study_source,
         )
 
@@ -147,7 +147,7 @@ class GameSession:
             uuid4().hex if match_id is None else match_id, draft,
             player_color=player_color, starting_color=starting_color,
         )
-        return cls(match, settings, Mode.SANDBOX, animate=animate)
+        return cls(match, settings.for_new_match(), Mode.SANDBOX, animate=animate)
 
     @classmethod
     def restore(
@@ -420,10 +420,22 @@ class GameSession:
     def retry_ai(self) -> None:
         self._invalidate_game_search()
 
+    def _upgrade_live_seats(self) -> tuple[AiConfigurationChanged, ...]:
+        events = []
+        for color in (Cell.BLACK, Cell.WHITE):
+            seat = self.settings.seat(color)
+            if seat is not None:
+                event = self.change_ai(color, seat.for_new_search())
+                if event is not None:
+                    events.append(event)
+        return tuple(events)
+
     def submit_move(self, coordinate: Coordinate) -> tuple[MatchEvent, ...]:
         if not self.can_move:
             raise MatchStateError("A human may move only on their own live turn after animation.")
-        return self._commit_move(coordinate)
+        # Only an accepted live action can advance the saved profiles.
+        upgrades = self._upgrade_live_seats() if self._legal(coordinate) else ()
+        return upgrades + self._commit_move(coordinate)
 
     def _commit_move(self, coordinate: Coordinate) -> tuple[MatchEvent, ...]:
         color = self.controller_color
@@ -520,6 +532,7 @@ class GameSession:
         if self._suspended or self.phase is MatchPhase.STOPPED:
             return None
         self._bind_runtime(runtime)
+        self.change_analysis(self.settings.analysis.for_new_search())
         self._analysis_suppressed = False
         if self._analysis_request is None and self._can_prepare(self._analysis_reply):
             request = self._preparing_request(self._analysis_reply) or SearchRequest(**self._request_fields(SearchKind.ANALYSIS))
@@ -568,6 +581,7 @@ class GameSession:
         events = ()
         if self._is_live() and self.settings.seat(self.controller_color) is not None:
             if self._game_request is None and self._can_prepare(self._ai_reply):
+                events = self._upgrade_live_seats()
                 request = self._preparing_request(self._ai_reply) or SearchRequest(**self._request_fields(SearchKind.GAME))
                 self._ai_reply = self._native_readiness(runtime, request)
                 if self._ai_reply is None and runtime.submit(request):
@@ -575,7 +589,7 @@ class GameSession:
             if self._game_request is not None and self._ai_reply is None:
                 reply = runtime.poll(self._game_request)
                 if reply is not None:
-                    events = self.accept_ai_reply(reply)
+                    events += self.accept_ai_reply(reply)
         if not self._analysis_suppressed and (
             (self.settings.analysis.visible and self.phase in (MatchPhase.ACTIVE, MatchPhase.FINISHED))
             or (self._analysis_reply is not None and self._analysis_reply.status == "native_preparing")

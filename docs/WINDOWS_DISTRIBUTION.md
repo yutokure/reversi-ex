@@ -65,6 +65,10 @@ $commit = git rev-parse HEAD
 
 Generic単体の配布は `-IncludeAvx2` を省きます。作成先には `ReversiEX/`、`ReversiEX-windows-x64.zip`、`SHA256SUMS.txt` が出ます。ZIPとフォルダーに含まれる各ファイルのハッシュは `ReversiEX/package-manifest.json` にあります。出力とビルド作業域はGit対象外です。
 
+EXAI以降のソースでは、ビルド時に展開したソースと凍結したexeでEXの探索ワーカーを起動します。壁付き7×9の少数勝利局面を使い、対局の最善手と解析の全候補が黒視点の実石差−4を確定することを検査します。EXの版、全6プロファイルの指紋と探索結果が一致した場合に限り、配布マニフェストの `ex_verification` に結果を記録してZIPを作成します。
+
+GitHub Actionsの `Windows candidate` は、対象ファイルを変更するPRのコミットから同じ手順で候補を作成し、ZIPとハッシュを実行結果に添付します。画面操作と別Windows実機の確認は下記の手順で行います。
+
 ## Windowsでの確認
 
 日本語入りのフォルダーに置いた実行ファイルを指定します。テストは実行先のプロセスだけにWindows標準ディレクトリのPATHと一時 `LOCALAPPDATA` を設定します。Pythonのテストランナーはビルド用PC側のハーネスです。このsmokeをPython未導入PCでも行う場合は、ZIPを展開し通常対局、両エンジンの6難易度、研究解析の停止、旧盤面・標準棋譜の入出力、日本語入力、ダンジョン生成、子プロセス終了を実画面で確認します。

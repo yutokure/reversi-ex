@@ -6,12 +6,13 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId
+from reversi_ex.ai.profiles import EX_ENGINE_VERSION, EX_PROFILE_VERSION, DifficultyId, EngineId, legacy_ex_profile
+from reversi_ex.ai.runtime import SearchKind
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
 from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase, StudySource
-from reversi_ex.application.match import MatchEnded
+from reversi_ex.application.match import AiConfigurationChanged, MatchEnded, MoveApplied
 from reversi_ex.application.rewards import ExpReward, RewardOutcome, match_reward
-from reversi_ex.domain import Cell, DiscCounts, MatchResult, Mode, Victory, initial_position, legal_moves
+from reversi_ex.domain import Cell, DiscCounts, IllegalMove, MatchResult, Mode, Victory, initial_position, legal_moves
 from reversi_ex.storage.json_files import read_json, write_json
 from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.storage.match_records import (
@@ -91,6 +92,88 @@ class MatchRecordTests(unittest.TestCase):
         self.assertEqual(loaded.settings.white.profile.difficulty_id, DifficultyId.MASTER)
         self.assertEqual(loaded.settings.white.profile.engine_version, "ex-v1")
         self.assertEqual(match_from_dict(match_to_dict(loaded)).settings, loaded.settings)
+
+    def test_engine_less_very_hard_keeps_historical_profile_until_new_play(self):
+        record = match_to_dict(GameSession.start())
+        for key in ("initial_settings", "current_settings"):
+            record[key]["white"] = {"difficulty_id": "very_hard", "budget_ms": 2713}
+        record["origin"] = "legacy_ex"
+        loaded = match_from_dict(record, animate=False)
+        old = loaded.settings.white.profile
+        self.assertEqual(old, replace(legacy_ex_profile("very_hard"), budget_ms=2713))
+        self.assertFalse(loaded.events)
+        with self.assertRaises(IllegalMove):
+            loaded.submit_move((0, 0))
+        self.assertFalse(loaded.events)
+        events = loaded.submit_move(legal_moves(loaded.latest.position)[0].coordinate)
+        upgraded = loaded.settings.white.profile
+        self.assertEqual((upgraded.engine_version, upgraded.profile_version, upgraded.level, upgraded.budget_ms),
+                         (EX_ENGINE_VERSION, EX_PROFILE_VERSION, 12, 2713))
+        self.assertEqual(events[0], AiConfigurationChanged(loaded.match_id, 1, Cell.WHITE, AiSeatConfig(old),
+                                                           AiSeatConfig(upgraded), 1))
+        self.assertIsInstance(events[1], MoveApplied)
+        self.assertEqual(match_from_dict(match_to_dict(loaded)).events, loaded.events)
+
+    def test_reopening_does_not_record_upgrades_until_live_game_request(self):
+        old_black = AiSeatConfig(replace(legacy_ex_profile("master", engine_version="ex-v2"), budget_ms=10000))
+        old_white = AiSeatConfig(legacy_ex_profile("very_hard", engine_version="ex-v2"))
+        old_analysis = AnalysisConfig(legacy_ex_profile("normal", engine_version="ex-v2"))
+        settings = MatchSettings(old_black, old_white, old_analysis)
+        opening = initial_position(Mode.CORNER_WALLS, 7, 9, victory=Victory.LEAST)
+        original = GameSession.restore(
+            "old", opening, (), initial_settings=settings, analysis=old_analysis, analysis_revision=3,
+            display_sequence=0, phase=MatchPhase.PAUSED, mode=Mode.CORNER_WALLS,
+        )
+        saved = match_to_dict(original)
+        loaded = match_from_dict(saved)
+        runtime = unittest.mock.Mock()
+        runtime.poll.return_value = None
+        self.assertEqual(match_to_dict(loaded), saved)
+        loaded.activate()
+        loaded.show_latest()
+        self.assertEqual(loaded.update(runtime), ())
+        runtime.submit.assert_not_called()
+        self.assertEqual(loaded.request_analysis(runtime).profile.engine_version, EX_ENGINE_VERSION)
+        self.assertEqual(loaded.analysis_revision, 4)
+        self.assertEqual(loaded.settings.black, old_black)
+        self.assertFalse(loaded.events)
+        loaded.resume()
+        runtime.reset_mock()
+        events_at_submit = []
+
+        def submit(request):
+            events_at_submit.append(loaded.events)
+            return True
+
+        runtime.submit.side_effect = submit
+        events = loaded.update(runtime)
+        self.assertEqual(events_at_submit, [events])
+        self.assertEqual([event.color for event in events], [Cell.BLACK, Cell.WHITE])
+        self.assertEqual([event.before for event in events], [old_black, old_white])
+        request = runtime.submit.call_args.args[0]
+        self.assertEqual((request.kind, request.profile.engine_version, request.profile.budget_ms),
+                         (SearchKind.GAME, EX_ENGINE_VERSION, 10000))
+        self.assertEqual((request.node_id, request.position_revision, request.settings_revision), (2, 0, 1))
+        self.assertEqual(request.position, opening)
+        self.assertEqual(loaded.update(runtime), ())
+        persisted = match_from_dict(match_to_dict(loaded))
+        self.assertEqual(persisted.initial_settings, settings)
+        self.assertEqual(persisted.events, events)
+        persisted.show_first()
+        runtime.reset_mock()
+        self.assertEqual(persisted.update(runtime), ())
+        runtime.submit.assert_not_called()
+
+    def test_new_game_migrates_preset_but_keeps_explicit_legacy_customization(self):
+        preset = legacy_ex_profile("master", engine_version="ex-v2")
+        custom = replace(legacy_ex_profile("very_hard", engine_version="ex-v2"), level=7)
+        unknown = replace(preset, engine_version="future-ex-version")
+        for profile in (custom, unknown):
+            with self.subTest(profile=profile):
+                game = GameSession.start(settings=MatchSettings(AiSeatConfig(profile), AiSeatConfig(preset)))
+                self.assertEqual(game.initial_settings.black.profile, profile)
+                self.assertEqual(game.initial_settings.white.profile.engine_version, EX_ENGINE_VERSION)
+                self.assertFalse(game.events)
 
     def test_extended_match_provenance_round_trips_and_stays_with_the_board(self):
         path = self.root / "match.json"

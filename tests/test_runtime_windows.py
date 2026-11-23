@@ -324,6 +324,13 @@ class WindowsRuntimeTests(unittest.TestCase):
                     self.assertTrue(any(name.startswith("egaroucid-bridge-") for name in children.values()), children)
                     if variant := os.environ.get("REVERSI_EX_SMOKE_NATIVE_VARIANT"):
                         self.assertIn(f"egaroucid-bridge-{variant}.exe", children.values())
+                elif PACKAGE_ROOT:
+                    path = Path(PACKAGE_ROOT) / "ReversiEX" / "package-manifest.json"
+                    verification = json.loads(path.read_text(encoding="utf-8")).get("ex_verification")
+                    if verification is not None:
+                        self.assertEqual(profile["engine_version"], verification["engine_version"])
+                        self.assertEqual(profile["profile_version"], verification["profile_version"])
+                        self.assertEqual(profile["fingerprint"], verification["profiles"][profile["difficulty_id"]])
                 moves = [(event["color"], event["move"]["coordinate"]) for event in record["events"][:2]]
                 self.assertEqual([color for color, _ in moves], ["black", "white"])
                 self.close_app(process, window, (*children, ui_pid))
@@ -442,6 +449,16 @@ class WindowsPackageTests(unittest.TestCase):
         self.assertIn("sources/egaroucid-upstream.zip", expected)
         with zipfile.ZipFile(folder / "sources/reversi-ex.zip") as app:
             self.assertEqual(app.comment.decode("ascii"), data["app_commit"])
+            if "src/reversi_ex/ai/verification.py" in app.namelist():
+                ex = data["ex_verification"]
+                self.assertEqual(ex["engine_id"], "ex")
+                self.assertCountEqual(ex["profiles"], ("very_easy", "easy", "normal", "hard", "very_hard", "master"))
+                self.assertEqual(ex["checks"], {
+                    "game": {"candidate_range": "best_move", "legal_count": 3, "move": [2, 4],
+                             "value_kind": "exact_disc_difference", "score": -4},
+                    "analysis": {"candidate_range": "all_candidates", "legal_count": 3, "move": [2, 4],
+                                 "value_kind": "exact_disc_difference", "score": -4},
+                })
         native_build = json.loads((folder / "sources/bridge/build-manifest.json").read_text(encoding="utf-8-sig"))
         for name, digest in native_build["binaries"].items():
             packaged = f"{native}/build/{name}"

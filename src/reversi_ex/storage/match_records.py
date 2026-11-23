@@ -1,12 +1,12 @@
 """Versioned match records and an idempotent local EXP ledger."""
 
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from hashlib import sha256
 import os
 from pathlib import Path
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
+from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, legacy_ex_profile
 from reversi_ex.ai.runtime import RULES_ID
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
 from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase, StudySource, TrialParent
@@ -85,7 +85,7 @@ def _read_profile(value: object, legacy_ex: bool) -> EngineProfile:
     difficulty = DifficultyId(_string(data.get("difficulty_id")))
     if migrated:
         # The engine-less schema predates the current EX evaluation.
-        defaults = asdict(replace(resolve_profile(EngineId.EX, difficulty), engine_version="ex-v1"))
+        defaults = asdict(legacy_ex_profile(difficulty))
         data = defaults | data
     profile = EngineProfile(
         engine_id=EngineId(_string(data.get("engine_id"))),
