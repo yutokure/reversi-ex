@@ -454,9 +454,9 @@ class WindowsPackageTests(unittest.TestCase):
                 self.assertEqual(ex["engine_id"], "ex")
                 self.assertCountEqual(ex["profiles"], ("very_easy", "easy", "normal", "hard", "very_hard", "master"))
                 self.assertEqual(ex["checks"], {
-                    "game": {"candidate_range": "best_move", "legal_count": 3, "move": [2, 4],
+                    "game": {"candidate_range": "best_move", "legal_count": 3, "move": [3, 4],
                              "value_kind": "exact_disc_difference", "score": -4},
-                    "analysis": {"candidate_range": "all_candidates", "legal_count": 3, "move": [2, 4],
+                    "analysis": {"candidate_range": "all_candidates", "legal_count": 3, "move": [3, 4],
                                  "value_kind": "exact_disc_difference", "score": -4},
                 })
         native_build = json.loads((folder / "sources/bridge/build-manifest.json").read_text(encoding="utf-8-sig"))

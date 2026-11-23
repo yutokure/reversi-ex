@@ -14,10 +14,10 @@ from .runtime import SearchKind, SearchRequest, SearchRuntime
 def write_ex_verification(path: Path) -> None:
     profiles = {difficulty: resolve_profile(EngineId.EX, difficulty) for difficulty in DifficultyId}
     profile = profiles[DifficultyId.VERY_HARD]
-    # This edited 7×9 least-discs board has three black moves. Its independent
-    # terminal margins are +5, -4 and +3; black minimizes the raw disc margin.
+    # This edited 7×9 least-discs board has five empties and three black moves.
+    # The independent terminal margins are 0, 0 and -4.
     position = parse_legacy_board(
-        "#######\n#######\n#.B..##\n#BWW.##\n#....##\n#....##\n#######\n#######\n#######",
+        "#######\n#######\n#BWB.##\n#BW.W##\n#WW.B##\n#W.B.##\n#######\n#######\n#######",
         victory=Victory.LEAST,
     )
     runtime = SearchRuntime()
@@ -41,7 +41,7 @@ def write_ex_verification(path: Path) -> None:
             result = reply.result
             count = 1 if kind is SearchKind.GAME else 3
             if (result.candidate_range != scope or result.legal_count != 3
-                    or len(result.candidates) != count or result.candidates[0].move != (2, 4)
+                    or len(result.candidates) != count or result.candidates[0].move != (3, 4)
                     or result.value_kind != "exact_disc_difference" or result.score != -4):
                 raise RuntimeError(f"Unexpected EX {kind.name} result: {result!r}")
             checks[kind.name.lower()] = {
