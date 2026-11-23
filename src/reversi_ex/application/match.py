@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 from reversi_ex.domain import Color, Coordinate, MatchResult, Move, Position, apply_move, resolve_turn
 
+from .configuration import AiSeatConfig
+
 
 @dataclass(frozen=True, slots=True)
 class MoveApplied:
@@ -28,7 +30,17 @@ class MatchEnded:
     result: MatchResult
 
 
-type MatchEvent = MoveApplied | TurnPassed | MatchEnded
+@dataclass(frozen=True, slots=True)
+class AiConfigurationChanged:
+    match_id: str
+    sequence: int
+    color: Color
+    before: AiSeatConfig
+    after: AiSeatConfig
+    controller_revision: int
+
+
+type MatchEvent = MoveApplied | TurnPassed | MatchEnded | AiConfigurationChanged
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +50,7 @@ class HistoryEntry:
     event: MatchEvent | None = None
     last_move: MoveApplied | None = None
     result: MatchResult | None = None
+    position_revision: int = 0
 
 
 class MatchStateError(ValueError):
@@ -49,10 +62,15 @@ def _resolve_entry(match_id: str, entry: HistoryEntry) -> tuple[HistoryEntry, ..
     sequence = entry.sequence + 1
     if resolution.passed is not None:
         passed = TurnPassed(match_id, sequence, resolution.passed)
-        return (HistoryEntry(sequence, resolution.position, passed, entry.last_move),)
+        return (HistoryEntry(
+            sequence, resolution.position, passed, entry.last_move,
+            position_revision=entry.position_revision + 1,
+        ),)
     if resolution.result is not None:
         ended = MatchEnded(match_id, sequence, resolution.result)
-        return (HistoryEntry(sequence, resolution.position, ended, entry.last_move, ended.result),)
+        return (HistoryEntry(
+            sequence, resolution.position, ended, entry.last_move, ended.result, entry.position_revision,
+        ),)
     return ()
 
 
@@ -74,7 +92,7 @@ def _move_entries(
     position, move = apply_move(previous.position, coordinate)
     sequence = previous.sequence + 1
     applied = MoveApplied(match_id, sequence, previous.position.side_to_move, move)
-    entry = HistoryEntry(sequence, position, applied, applied)
+    entry = HistoryEntry(sequence, position, applied, applied, position_revision=previous.position_revision + 1)
     return entry, *_resolve_entry(match_id, entry)
 
 
@@ -97,6 +115,16 @@ def replay_history(
         raise ValueError("Recorded events do not match the starting turn.")
     while offset < len(recorded):
         event = recorded[offset]
+        if isinstance(event, AiConfigurationChanged):
+            previous = entries[-1]
+            if event.match_id != match_id or event.sequence != offset + 1 or previous.result is not None:
+                raise ValueError(f"Invalid configuration change at event {offset + 1}.")
+            entries.append(HistoryEntry(
+                event.sequence, previous.position, event, previous.last_move,
+                position_revision=previous.position_revision,
+            ))
+            offset += 1
+            continue
         if not isinstance(event, MoveApplied):
             raise ValueError(f"Expected a move at event {offset + 1}.")
         new_entries = _move_entries(match_id, entries[-1], event.move.coordinate)
@@ -120,6 +148,17 @@ class MatchSession:
         self._entries = list(_starting_entries(match_id, initial_position))
         self._match_id = match_id
         self._display_sequence = self.latest.sequence
+
+    @classmethod
+    def restore(
+        cls, match_id: str, initial_position: Position, events: Iterable[MatchEvent],
+        *, display_sequence: int,
+    ) -> "MatchSession":
+        session = cls.__new__(cls)
+        session._match_id = match_id
+        session._entries = list(replay_history(match_id, initial_position, events))
+        session.show_sequence(display_sequence)
+        return session
 
     @classmethod
     def start_trial(
@@ -169,6 +208,22 @@ class MatchSession:
         self._entries.extend(new_entries)
         self._display_sequence = self.latest.sequence
         return _events(new_entries)
+
+    def record_ai_change(
+        self, color: Color, before: AiSeatConfig, after: AiSeatConfig, controller_revision: int,
+    ) -> AiConfigurationChanged:
+        previous = self.latest
+        if not self.at_latest or previous.result is not None:
+            raise MatchStateError("AI configuration can change only at the live position.")
+        event = AiConfigurationChanged(
+            self.match_id, previous.sequence + 1, color, before, after, controller_revision,
+        )
+        self._entries.append(HistoryEntry(
+            event.sequence, previous.position, event, previous.last_move,
+            position_revision=previous.position_revision,
+        ))
+        self._display_sequence = event.sequence
+        return event
 
     def show_sequence(self, sequence: int) -> HistoryEntry:
         if type(sequence) is not int or not 0 <= sequence <= self.latest.sequence:

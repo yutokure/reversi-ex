@@ -1,6 +1,7 @@
 """Match commitment and history navigation for Reversi EX."""
 
 from .match import (
+    AiConfigurationChanged,
     HistoryEntry,
     MatchEnded,
     MatchEvent,
@@ -12,6 +13,7 @@ from .match import (
 )
 
 __all__ = [
+    "AiConfigurationChanged",
     "HistoryEntry",
     "MatchEnded",
     "MatchEvent",
