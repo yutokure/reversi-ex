@@ -15,23 +15,23 @@ from reversi_ex.ai.runtime import SearchReply, SearchRequest, SearchRuntime
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
 from reversi_ex.application.dungeon import DungeonReply, DungeonRequest, DungeonRuntime
 from reversi_ex.application.game import AnimationToken, DungeonSource, GameSession, MatchPhase, StudySource
-from reversi_ex.application.match import MatchEvent, MoveApplied, TurnPassed
+from reversi_ex.application.match import MatchEnded, MatchEvent, MoveApplied, TurnPassed
 from reversi_ex.domain import (
     MODE_DEFINITIONS, Cell, Color, Coordinate, MatchResult, Mode, Position, Victory, initial_position, legal_moves, opponent,
 )
 from reversi_ex.editor import BoardDraft, GenerationSource, TrialStart
 from reversi_ex.storage.board_records import BoardLibrary
 from reversi_ex.storage.match_records import ExpLedger, load_match, load_mode_setups, save_match, save_mode_setups
-from reversi_ex.storage.study_records import load_study
+from reversi_ex.storage.study_records import StudyLibrary, StudySummary, load_study
 from reversi_ex.study import StudyDocument, StudyOrigin
 
 from . import palette
 from .board_view import BoardGeometry, MoveAnimation, square_name
 from .editor import EditorScreen, copy_board_text
-from .game_view import draw_game
+from .game_view import draw_game as draw_workspace
 from .research import ResearchPanel
 from .table_view import BOARD_AREA, color_label, profile_label
-from .widgets import CANVAS_SIZE, Skin, Viewport
+from .widgets import CANVAS_SIZE, Skin, Viewport, panel
 
 
 @dataclass(slots=True)
@@ -51,6 +51,18 @@ class SettingsDialog:
     study_origin: StudyOrigin | None = None
 
 
+@dataclass(slots=True)
+class MatchStudyDialog:
+    match_id: str
+    choices: tuple[StudySummary | StudyDocument, ...]
+    latest_saved: StudyDocument | None
+    analysis: AnalysisConfig | None
+    resume_on_cancel: bool
+    match_has_advanced: bool
+    error: str = ""
+    page: int = 0
+
+
 def data_directory() -> Path:
     if root := os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_DATA_HOME"):
         return Path(root) / "ReversiEX"
@@ -66,6 +78,7 @@ def _frozen_bridge() -> Path | None:
 
 _ARROWS = {pygame.K_LEFT: (-1, 0), pygame.K_RIGHT: (1, 0), pygame.K_UP: (0, -1), pygame.K_DOWN: (0, 1)}
 _RESULT_STATUSES = {"ok", "complete", "partial", "timeout"}
+_STUDIES_PER_PAGE = 4
 
 
 @lru_cache(maxsize=24)
@@ -96,7 +109,9 @@ class GameUI:
         self._prepared_dungeon: DungeonReply | None = None
         self.research: ResearchPanel | None = None
         self.in_study = False
-        self._match_studies: dict[tuple[str, tuple[Position, ...]], ResearchPanel] = {}
+        self._study_library = StudyLibrary(save_dir)
+        self._match_studies: dict[str, ResearchPanel] = {}
+        self.match_study_dialog: MatchStudyDialog | None = None
         self.editor: EditorScreen | None = None
         self.in_editor = False
         self._editor_from_study = False
@@ -394,6 +409,7 @@ class GameUI:
     def _replace_match(self, game: GameSession) -> None:
         self._cancel_generation()
         self.picker = None
+        self.match_study_dialog = None
         if self.research is not None:
             self.research.stop()
         self.session.end()
@@ -847,25 +863,85 @@ class GameUI:
             self._activate_study(self.research)
 
     def study_from_match(self) -> None:
+        match_id = self.session.match_id
         reply = self.session.analysis_reply
         config = None
         if reply is not None and reply.result is not None and reply.result.value_kind != "uncomputed":
             config = replace(self.session.settings.analysis, visible=True)
-        study = StudyDocument.from_match(self.session, analysis_config=config)
-        key = (self.session.match_id, tuple(node.position for node in study.mainline))
-        panel = self._match_studies.get(key)
-        if panel is None:
-            self._open_study(study)
-            self._match_studies[key] = self.research
-        else:
-            self._activate_study(panel)
-            panel.select_node(study.selected_node.node_id)
+        saved = ()
+        latest = None
+        error = ""
+        try:
+            saved = self._study_library.search(source_match_id=match_id)
+            latest = self._study_library.open_for_match(match_id)
+        except (OSError, ValueError) as exc:
+            error = str(exc)
+        working = {
+            identity: panel.document for identity, panel in self._match_studies.items()
+            if panel.document.source_match_id == match_id
+        }
+        choices = [working.pop(entry.document_id, entry) for entry in saved]
+        if latest is not None and all(choice.document_id != latest.document_id for choice in choices):
+            choices.insert(0, working.pop(latest.document_id, latest))
+        choices.extend(working.values())
+        active = self.session.phase is MatchPhase.ACTIVE
+        self.session.pause()
+        self._clear_animation()
+        self._reset_match_analysis_control()
+        self.match_study_dialog = MatchStudyDialog(
+            match_id, tuple(choices), latest, config, active,
+            latest is not None and self._has_moves_after(latest), error,
+        )
 
-    def _open_study(self, study: StudyDocument) -> None:
-        self._activate_study(ResearchPanel(
+    def _has_moves_after(self, study: StudyDocument) -> bool:
+        saved_line = tuple(node.position for node in study.mainline)
+        match_line = tuple(
+            entry.position for entry in self.session.history if entry.event is None
+            or isinstance(entry.event, (MoveApplied, TurnPassed, MatchEnded))
+        )
+        return len(match_line) > len(saved_line) and match_line[:len(saved_line)] == saved_line
+
+    def new_study_from_match(self) -> None:
+        dialog = self.match_study_dialog
+        study = StudyDocument.from_match(self.session, analysis_config=dialog.analysis)
+        self.match_study_dialog = None
+        self._open_study(study)
+
+    def open_match_study(self, document_id: str) -> None:
+        dialog = self.match_study_dialog
+        study = dialog.latest_saved
+        working = self._match_studies.get(document_id)
+        try:
+            if working is not None:
+                study = working.document
+            elif study is None or study.document_id != document_id:
+                study = self._study_library.load(document_id)
+            if study.source_match_id != dialog.match_id:
+                raise ValueError("Saved study does not match this source match.")
+        except (OSError, ValueError) as error:
+            dialog.error = str(error)
+            return
+        self.match_study_dialog = None
+        self._open_study(study)
+
+    def close_match_study_dialog(self) -> None:
+        dialog = self.match_study_dialog
+        self.match_study_dialog = None
+        if dialog.resume_on_cancel and self.session.match_id == dialog.match_id:
+            self.session.resume()
+
+    def _open_study(self, study: StudyDocument, *, reload: bool = False) -> None:
+        existing = self._match_studies.get(study.document_id)
+        if existing is not None and not reload:
+            self._activate_study(existing)
+            return
+        research = ResearchPanel(
             study, self.runtime, save_dir=self.save_dir,
             on_edit=self.edit_study_position, on_play=self.play_study_position, on_open=self._open_study,
-        ))
+        )
+        if study.source_match_id is not None:
+            self._match_studies[study.document_id] = research
+        self._activate_study(research)
 
     def _activate_study(self, panel: ResearchPanel) -> None:
         if self.research is not None and self.research is not panel:
@@ -979,7 +1055,7 @@ class GameUI:
                     study = load_study(self.save_dir / "study.rexstudy.json")
                 except FileNotFoundError:
                     study = load_study(self.save_dir / "study.json")
-                self._open_study(study)
+                self._open_study(study, reload=True)
             else:
                 match = load_match(self.save_dir / "match.json")
                 self._replace_match(match)
@@ -998,7 +1074,8 @@ class GameUI:
             return
         if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             point = viewport.logical(event.pos)
-            if not self.skin.click(point) and self.settings is None and self.picker is None:
+            modal = self.settings is not None or self.picker is not None or self.match_study_dialog is not None
+            if not self.skin.click(point) and not modal:
                 if (square := self.geometry.square_at(point)) is not None:
                     self.board_focus = square
                     self.play_square(square)
@@ -1009,7 +1086,9 @@ class GameUI:
         if key == pygame.K_TAB:
             self.skin.cycle_focus(bool(mods & pygame.KMOD_SHIFT))
         elif key == pygame.K_ESCAPE:
-            if self.settings is not None or self.picker is not None:
+            if self.match_study_dialog is not None:
+                self.close_match_study_dialog()
+            elif self.settings is not None or self.picker is not None:
                 self.close_dialog()
             elif self.in_study:
                 self.show_match()
@@ -1017,7 +1096,7 @@ class GameUI:
                 self.toggle_pause()
         elif key in (pygame.K_RETURN, pygame.K_KP_ENTER) and self.skin.activate_focused():
             return
-        elif self.settings is None and self.picker is None:
+        elif self.settings is None and self.picker is None and self.match_study_dialog is None:
             if key in _ARROWS:
                 self._move_focus(_ARROWS[key])
             elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
@@ -1038,6 +1117,55 @@ class GameUI:
             topology = self.display.position.topology
             self.board_focus = max(0, min(x + dx, topology.width - 1)), max(0, min(y + dy, topology.height - 1))
         self.skin.focus = "board"
+
+
+def draw_game(surface: pygame.Surface, game: GameUI, pointer: tuple[int, int], now: int) -> None:
+    draw_workspace(surface, game, pointer, now)
+    dialog = game.match_study_dialog
+    if dialog is None:
+        return
+    skin = game.skin
+    t = skin.language
+    skin.buttons.clear()
+    shade = pygame.Surface(CANVAS_SIZE, pygame.SRCALPHA)
+    shade.fill((5, 11, 21, 179))
+    surface.blit(shade, (0, 0))
+    panel(surface, (270, 145, 740, 510))
+    skin.text(surface, t("この対局の研究", "Study this match"), (300, 169), size=28, bold=True)
+    skin.button(surface, "study-cancel", t("閉じる", "Close"), (864, 167, 116, 38),
+                game.close_match_study_dialog)
+
+    if not dialog.choices:
+        skin.text(surface, t("この対局の保存済み研究はありません。", "There are no saved studies for this match."),
+                  (300, 238), size=17, color=palette.TEXT_MUTED)
+    start = dialog.page * _STUDIES_PER_PAGE
+    choices = dialog.choices[start:start + _STUDIES_PER_PAGE]
+    for index, study in enumerate(choices):
+        if isinstance(study, StudyDocument) and study.document_id in game._match_studies:
+            label = t("作業中", "In progress")
+        elif dialog.latest_saved is not None and study.document_id == dialog.latest_saved.document_id:
+            label = t("最新の保存", "Last saved")
+        else:
+            label = t("保存済み", "Saved")
+        name = study.name or t("無題", "Untitled")
+        skin.button(surface, f"study-open-{study.document_id}", f"{label} · {name}",
+                    (300, 232 + index * 49, 680, 42),
+                    lambda identity=study.document_id: game.open_match_study(identity))
+    if len(dialog.choices) > _STUDIES_PER_PAGE:
+        skin.button(surface, "study-prev", t("前", "Previous"), (300, 438, 118, 35),
+                    lambda: setattr(dialog, "page", dialog.page - 1), enabled=dialog.page > 0)
+        skin.button(surface, "study-next", t("次", "Next"), (862, 438, 118, 35),
+                    lambda: setattr(dialog, "page", dialog.page + 1),
+                    enabled=start + _STUDIES_PER_PAGE < len(dialog.choices))
+    if dialog.match_has_advanced:
+        skin.paragraph(surface, t(
+            "対局は保存時より進んでいます。続きの棋譜も含めるには新規研究を作成してください。",
+            "The match has advanced since the last save. Create a new study to include the later moves.",
+        ), pygame.Rect(300, 493, 680, 53))
+    if dialog.error:
+        skin.paragraph(surface, dialog.error, pygame.Rect(300, 545, 680, 34), color=palette.NOTICE)
+    skin.button(surface, "study-new", t("現在の棋譜で新規研究", "New study from current record"),
+                (650, 587, 330, 42), game.new_study_from_match, primary=True)
 
 
 def run_game() -> int:

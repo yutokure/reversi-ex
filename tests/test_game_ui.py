@@ -11,11 +11,13 @@ import pygame
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId
 from reversi_ex.ai.runtime import SearchRuntime
+from reversi_ex.application.configuration import MatchSettings
 from reversi_ex.application.dungeon import DungeonRuntime
 from reversi_ex.application.game import GameSession, MatchPhase
 from reversi_ex.application.match import AiConfigurationChanged
 from reversi_ex.domain import Cell, Mode, Position, Victory, count_discs, legal_moves
 from reversi_ex.storage.legacy_board import parse_legacy_board
+from reversi_ex.storage.study_records import StudyLibrary
 from reversi_ex.presentation.game import GameUI, draw_game
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
 
@@ -64,8 +66,14 @@ class GameUITests(unittest.TestCase):
             self.game.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, pos=point, button=1), self.viewport)
         self.game.handle(pygame.event.Event(pygame.MOUSEBUTTONUP, pos=point, button=1), self.viewport)
 
-    def key(self, key):
-        self.game.handle(pygame.event.Event(pygame.KEYDOWN, key=key, mod=0), self.viewport)
+    def key(self, key, mod=0):
+        self.game.handle(pygame.event.Event(pygame.KEYDOWN, key=key, mod=mod), self.viewport)
+
+    def edit_study_field(self, field, text):
+        self.click(f"research-library-{field}")
+        self.key(pygame.K_a, pygame.KMOD_CTRL)
+        self.game.handle(pygame.event.Event(pygame.TEXTINPUT, text=text), self.viewport)
+        self.key(pygame.K_RETURN)
 
     def choose_profile(self, button, engine, difficulty):
         self.click(button)
@@ -158,6 +166,7 @@ class GameUITests(unittest.TestCase):
         self.assertEqual(self.game.session.settings.white.profile.difficulty_id, DifficultyId.NORMAL)
         self.assertEqual(self.game.analysis_config.profile.difficulty_id, DifficultyId.EASY)
         self.click("review")
+        self.click("study-new")
         self.assertTrue(self.game.in_study)
         self.wait_for(lambda: self.game.analysis_reply is not None)
         self.assertEqual(self.game.analysis_reply.request.document_id, self.game.study.document_id)
@@ -172,12 +181,14 @@ class GameUITests(unittest.TestCase):
         self.assertEqual(self.game.study.nodes, self.game.study.mainline)
         self.click("research-branch")
         branch = self.game.study.selected_node
+        document_id = self.game.study.document_id
         self.assertEqual(branch.parent_id, parent.node_id)
         self.assertEqual(self.game.session.latest.position, game_position)
         self.click("match-tab")
         self.click("review")
+        self.click(f"study-open-{document_id}")
         self.assertIn(branch, self.game.study.nodes)
-        self.click("history-3")
+        self.assertEqual(self.game.study.selected_node, branch)
         self.click("save")
 
         self.game.show_match()
@@ -191,6 +202,97 @@ class GameUITests(unittest.TestCase):
         self.assertEqual(self.game.study.selected_node, parent)
         self.click("history-3")
         self.assertEqual(self.game.study.selected_node, branch)
+
+    def test_match_reopens_saved_studies_and_creates_a_separate_copy_of_advanced_play(self):
+        session = GameSession.start(mode=Mode.CORNER_WALLS, settings=MatchSettings(white=None), animate=False)
+        self.game = GameUI(self.runtime, self.directory, session=session)
+        self.draw()
+        first, older_move, newer_move = (move.coordinate for move in legal_moves(session.initial_position)[:3])
+        self.click_at(self.game.geometry.bounds(first).center)
+        self.click("history-0")
+        self.click("review")
+        self.assertTrue(self.game.paused)
+        self.key(pygame.K_ESCAPE)
+        self.assertFalse(self.game.paused)
+        self.assertFalse(self.game.in_study)
+        self.assertEqual(session.displayed.sequence, 0)
+
+        studies = []
+        for name, tag, branch_move in (("先の研究", "序盤", older_move), ("後の研究", "候補比較", newer_move)):
+            self.click("review")
+            self.click("study-new")
+            self.assertEqual(self.game.study.selected_node.node_id, 0)
+            self.click_at(self.game.geometry.bounds(branch_move).center)
+            self.click("research-branch")
+            self.click("research-library")
+            self.click("research-library-view")
+            self.edit_study_field("name", name)
+            self.edit_study_field("tags", tag)
+            self.click("research-library-save")
+            studies.append(self.game.study)
+            self.click("match-tab")
+        older, newer = studies
+        self.assertNotEqual(older.document_id, newer.document_id)
+        self.assertEqual(older.mainline, newer.mainline)
+        self.assertNotEqual(older.selected_node.position, newer.selected_node.position)
+
+        self.click("history-3")
+        self.click("pause")
+        next_move = legal_moves(session.latest.position)[0].coordinate
+        self.click_at(self.game.geometry.bounds(next_move).center)
+        self.click("history-0")
+        self.click("save")
+        match_path = self.directory / "match.json"
+        recorded_match = match_path.read_bytes()
+        self.game = GameUI(self.runtime, self.directory)
+        self.click("study-tab")
+        self.click("research-library")
+        self.click("research-library-save")
+        unrelated = self.game.study
+        self.assertIsNone(unrelated.source_match_id)
+        self.click("match-tab")
+        self.game = GameUI(self.runtime, self.directory)
+        self.click("load")
+        session = self.game.session
+        original = session.history, session.displayed, session.settings, session.reward
+        library = StudyLibrary(self.directory)
+        self.assertEqual([item.document_id for item in library.search(source_match_id=session.match_id)],
+                         [newer.document_id, older.document_id])
+
+        self.click("review")
+        self.assertTrue(self.game.match_study_dialog.match_has_advanced)
+        self.assertEqual(self.game.match_study_dialog.latest_saved.document_id, newer.document_id)
+        self.assertNotIn(unrelated.document_id, tuple(item.document_id for item in self.game.match_study_dialog.choices))
+        self.click(f"study-open-{newer.document_id}")
+        self.assertEqual(self.game.display.position, newer.selected_node.position)
+        self.assertEqual(self.game.study.nodes, newer.nodes)
+        self.assertEqual(self.game.study.metadata.tags, ("候補比較",))
+
+        self.click("match-tab")
+        self.click("review")
+        self.click(f"study-open-{older.document_id}")
+        self.assertEqual(self.game.study.selected_node, older.selected_node)
+        self.assertEqual(self.game.study.metadata.tags, ("序盤",))
+
+        self.click("match-tab")
+        self.click("review")
+        self.click("study-new")
+        extended = self.game.study
+        self.assertEqual(extended.source_match_id, session.match_id)
+        self.assertNotIn(extended.document_id, (older.document_id, newer.document_id))
+        self.assertEqual(extended.mainline[-1].position, session.latest.position)
+        self.assertEqual(extended.selected_node.position, session.displayed.position)
+        self.assertEqual(extended.nodes, extended.mainline)
+        self.assertEqual((session.history, session.displayed, session.settings, session.reward), original)
+        self.click("research-library")
+        self.click("research-library-save")
+        self.assertEqual(library.open_for_match(session.match_id).document_id, extended.document_id)
+        self.assertEqual(match_path.read_bytes(), recorded_match)
+        for study in studies:
+            reopened = library.load(study.document_id)
+            self.assertEqual(reopened.nodes, study.nodes)
+            self.assertEqual(reopened.selected_node, study.selected_node)
+            self.assertEqual(reopened.metadata, study.metadata)
 
     def test_finish_and_load_a_rewarded_match_without_duplicate_exp(self):
         row = [Cell.EMPTY, Cell.WHITE, *([Cell.BLACK] * 6)]
@@ -390,6 +492,7 @@ class GameUITests(unittest.TestCase):
         self.click_at(self.game.geometry.bounds(legal_moves(initial)[0].coordinate).center)
         self.key(pygame.K_SPACE)
         self.click("review")
+        self.click("study-new")
         self.assertTrue(self.game.in_study)
         study = self.game.study
         source = study.selected_node
