@@ -438,7 +438,8 @@ def game(position, players, baseline, egaroucid, stop_at, *, equal_native_time=F
         result, data = measure(side, level, current, baseline, egaroucid, diagnostics=False,
                                stop_at=stop_at, budget_override=override)
         if not result.candidates:
-            return None, fallbacks, placements, result.status
+            reason = "comparison_timeout" if perf_counter() >= stop_at else result.status
+            return None, fallbacks, placements, reason
         if data["fallback"]:
             fallbacks[player] += 1
         position = apply_move(current, result.candidates[0].move)[0]
