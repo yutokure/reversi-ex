@@ -111,6 +111,8 @@ def _draw_workspace_dialogs(surface: pygame.Surface, game: "GameUI") -> None:
         _draw_picker(surface, game)
     if game.legacy_export is not None:
         _draw_legacy_export(surface, game)
+    if game.dungeon_details_open and game.dungeon_trace is not None:
+        _draw_dungeon_details(surface, game)
     if game.preferences_open:
         _draw_preferences(surface, game)
 
@@ -214,6 +216,45 @@ def _draw_match(surface: pygame.Surface, game: "GameUI") -> None:
     elif game.session.mode is Mode.DUNGEON:
         s.button(surface, "regenerate", t("別seedで生成", "New map"), (1095, 674, 112, 33),
                  game.regenerate_dungeon)
+        if game.dungeon_trace is not None:
+            s.button(surface, "dungeon-match-details", t("生成の詳細", "Map details"), (979, 637, 228, 32),
+                     game.open_dungeon_details)
+
+
+def _draw_dungeon_details(surface: pygame.Surface, game: "GameUI") -> None:
+    s = game.skin
+    t = s.language
+    trace = game.dungeon_trace
+    dialog_panel(surface, s, (219, 100, 842, 584))
+    s.text(surface, t("ダンジョンの生成記録", "Dungeon generation record"), (249, 127), size=27, bold=True)
+    s.button(surface, "dungeon-details-close", t("閉じる", "Close"), (916, 123, 113, 42), game.close_dungeon_details)
+    s.text(surface, f"Seed {trace.seed}  ·  {trace.generator_id or '–'}", (249, 182), size=20, width=780)
+    if trace.failure_reason is not None:
+        reason = trace.failure_reason.value
+        text = t("着手できる初期局面を生成できませんでした。", "No attempt produced a playable opening.") if (
+            reason == "no_playable_opening"
+        ) else t("生成に失敗しました。", "Generation failed.")
+        s.text(surface, f"{text} ({reason})", (249, 217), size=17, color=palette.NOTICE, width=780)
+    if not trace.attempts:
+        return
+    index = game.dungeon_details_attempt
+    attempt = trace.attempts[index]
+    status = {True: t("着手可能", "Playable"), False: t("着手不能", "Unplayable"),
+              None: t("未確認", "Unvalidated")}[attempt.playable]
+    actual = attempt.actual_generator_id
+    if attempt.used_fallback:
+        actual = t(f"代替生成器 {actual}", f"Fallback generator {actual}")
+    s.text(surface, t(f"試行 {index + 1}/{len(trace.attempts)}", f"Attempt {index + 1}/{len(trace.attempts)}"),
+           (249, 272), size=19, bold=True)
+    s.text(surface, f"Seed {attempt.seed}  ·  {attempt.generator_id} → {actual}  ·  {status}",
+           (249, 306), size=16, width=780)
+    s.paragraph(surface, "\n".join(attempt.diagnostics), pygame.Rect(249, 344, 774, 212), size=16)
+    s.text(surface, f"{trace.generator_version or '–'}  ·  {trace.rng_version or '–'}",
+           (249, 565), size=15, color=palette.TEXT_MUTED, width=780)
+    s.button(surface, "dungeon-details-prev", t("前の試行", "Previous attempt"), (249, 610, 170, 40),
+             lambda: setattr(game, "dungeon_details_attempt", index - 1), enabled=index > 0)
+    s.button(surface, "dungeon-details-next", t("次の試行", "Next attempt"), (858, 610, 170, 40),
+             lambda: setattr(game, "dungeon_details_attempt", index + 1), enabled=index + 1 < len(trace.attempts))
 
 
 def _draw_legacy_export(surface: pygame.Surface, game: "GameUI") -> None:
@@ -242,7 +283,11 @@ def _draw_study(surface: pygame.Surface, game: "GameUI") -> None:
     if preview_status := game.study_preview_status:
         last = square_name(game.display.last)
         status = f"{status} · {preview_status} · " + t(f"最終着手 {last}", f"Last {last}")
-    s.text(surface, status, (SIDE_LEFT, 257), size=17, color=palette.TEXT_MUTED, width=462)
+    can_return = game.can_return_to_unedited_study
+    s.text(surface, status, (SIDE_LEFT, 257), size=17, color=palette.TEXT_MUTED, width=282 if can_return else 462)
+    if can_return:
+        s.button(surface, "return-edited-study", t("元の研究へ戻る", "Back to source study"), (1027, 248, 180, 34),
+                 game.return_to_unedited_study)
     game.research.draw(surface, s, pygame.Rect(SIDE_LEFT, 286, 462, 419))
 
 
@@ -372,6 +417,9 @@ def _draw_setup(surface: pygame.Surface, game: "GameUI") -> None:
             s.text(surface, t("人間", "Human"), (x + 16, 495), size=18, color=palette.TEXT_MUTED)
     if not dialog.live and derived is None:
         s.button(surface, "defaults", t("初期値に戻す", "Reset defaults"), (240, 643, 164, 42), game.reset_setup)
+        if game.dungeon_trace is not None:
+            s.button(surface, "dungeon-setup-details", t("生成の詳細", "Map details"), (414, 643, 167, 42),
+                     game.open_dungeon_details)
     for index, (color, reason) in enumerate((dialog.issues or {}).items()):
         s.text(surface, f"{color_label(s, color)} · {game.capability_text(reason)}", (240, 554 + 24 * index),
                size=17, color=palette.NOTICE, width=795)

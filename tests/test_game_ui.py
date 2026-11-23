@@ -12,11 +12,13 @@ from reversi_ex.ai.profiles import DifficultyId, EngineId
 from reversi_ex.ai.result import EngineResult, ExCandidate
 from reversi_ex.ai.runtime import SearchReply, SearchRuntime
 from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
-from reversi_ex.application.dungeon import DungeonRuntime
-from reversi_ex.application.game import GameSession, MatchPhase
+from reversi_ex.application.dungeon import DungeonReply, DungeonRuntime
+from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase
 from reversi_ex.application.match import AiConfigurationChanged
 from reversi_ex.domain import Cell, Mode, Position, Victory, count_discs, legal_moves
+from reversi_ex.generation import DungeonAttempt, DungeonFailureReason, DungeonProvenance
 from reversi_ex.storage.legacy_board import parse_legacy_board
+from reversi_ex.storage.match_records import load_match, match_record_path, save_match
 from reversi_ex.storage.study_records import StudyLibrary
 from reversi_ex.storage.view_preferences import MotionMode
 from reversi_ex.study import StudyDocument
@@ -304,10 +306,14 @@ class GameUITests(unittest.TestCase):
         self.click("load")
         self.assertEqual(self.game.study.selected_node, branch)
         self.assertEqual(self.game.analysis_config.profile.difficulty_id, DifficultyId.EASY)
+        self.key(pygame.K_HOME)
+        self.key(pygame.K_END)
+        self.assertEqual(self.game.study.selected_node, branch)
         self.click("research-mainline")
         self.assertEqual(self.game.study.selected_node, parent)
-        self.click("history-3")
-        self.assertEqual(self.game.study.selected_node, branch)
+        self.assertFalse(self.game.can_history_forward)
+        self.key(pygame.K_END)
+        self.assertEqual(self.game.study.selected_node, self.game.study.mainline[-1])
 
     def test_match_reopens_saved_studies_and_creates_a_separate_copy_of_advanced_play(self):
         session = GameSession.start(mode=Mode.CORNER_WALLS, settings=MatchSettings(white=None), animate=False)
@@ -343,7 +349,7 @@ class GameUITests(unittest.TestCase):
         self.assertNotEqual(older.selected_node.position, newer.selected_node.position)
 
         self.click("history-3")
-        self.click("pause")
+        self.assertFalse(self.game.paused)
         next_move = legal_moves(session.latest.position)[0].coordinate
         self.click_at(self.game.geometry.bounds(next_move).center)
         self.click("history-0")
@@ -605,7 +611,8 @@ class GameUITests(unittest.TestCase):
         opening = legal_moves(self.game.session.latest.position)[0].coordinate
         self.click_at(self.game.geometry.bounds(opening).center)
         self.key(pygame.K_SPACE)
-        with patch.object(self.runtime, "submit", return_value=False) as submit:
+        with (patch.object(self.runtime, "prepare_native", return_value=None),
+              patch.object(self.runtime, "submit", return_value=False) as submit):
             self.game.update(self.now)
         request, = submit.call_args.args
         self.assertIs(request.profile.engine_id, EngineId.EGAROUCID)
@@ -613,7 +620,8 @@ class GameUITests(unittest.TestCase):
         self.click("analysis-visibility")
         self.click("analysis-profile")
         self.click("master-budget-3000")
-        self.click("choose-profile")
+        with patch.object(self.runtime, "prepare_native", return_value=None):
+            self.click("choose-profile")
         self.assertEqual(self.game._match_request.profile.budget_ms, 3000)
         self.game = GameUI(self.runtime, self.directory, start_home=True)
         self.click("home-play")
@@ -680,6 +688,195 @@ class GameUITests(unittest.TestCase):
         reply = self.game.analysis_reply
         self.assertIsNotNone(reply.result, reply.error)
         self.assertEqual(reply.result.scoring_id, "actual_discs")
+
+    def test_repeated_and_chained_research_launches_restore_exact_match_and_cold_saved_source(self):
+        settings = MatchSettings(white=None)
+        source = GameSession.start(settings=settings, animate=False)
+        source.submit_move((3, 2))
+        source.change_analysis(AnalysisConfig.choose("ex", "hard"))
+        source.show_first()
+        source.pause()
+        snapshot = (source.history, source.displayed, source.settings, source.phase)
+        self.game = GameUI(self.runtime, self.directory, session=source)
+        self.click("review")
+        self.click("study-new")
+        study = self.game.study
+        self.game.save()
+        self.game.play_study_position(study.origin())
+        first = self.game.session
+        self.click("study-tab")
+        self.game.play_study_position(study.origin())
+        second = self.game.session
+        self.assertEqual(first.study_source, second.study_source)
+        self.assertNotEqual(first.match_id, second.match_id)
+        self.click("review")
+        self.click("study-new")
+        descendant_study = self.game.study
+        self.game.play_study_position(descendant_study.origin())
+        third = self.game.session
+        self.assertEqual(third.study_source.document_id, descendant_study.document_id)
+        self.assertEqual(len({source.match_id, first.match_id, second.match_id, third.match_id}), 4)
+        self.click("study-tab")
+        self.click("match-tab")
+        self.assertIs(self.game.session, second)
+
+        self.game.open_home_study(study.document_id)
+        self.click("match-tab")
+        self.assertIs(self.game.session, source)
+        self.assertEqual((source.history, source.displayed, source.settings, source.phase), snapshot)
+        self.assertFalse(source.can_move)
+        self.assertEqual(self.game.ledger.total, 0)
+
+        save_match(self.directory / "match.json", third)
+        self.game = GameUI(self.runtime, self.directory, start_home=True)
+        self.game.open_home_study(study.document_id)
+        self.click("match-tab")
+        self.assertEqual(self.game.session.match_id, source.match_id)
+        loaded = self.game.session
+        self.assertEqual((loaded.history, loaded.displayed, loaded.settings, loaded.phase), snapshot)
+
+        archive = match_record_path(self.directory, source.match_id)
+        for corrupt in (False, True):
+            if corrupt:
+                archive.write_text("{", encoding="utf-8")
+            else:
+                archive.unlink()
+            self.game = GameUI(self.runtime, self.directory, start_home=True)
+            self.game.open_home_study(study.document_id)
+            self.click("match-tab")
+            self.assertTrue(self.game.in_study)
+            self.assertEqual(self.game.study.document_id, study.document_id)
+            self.assertTrue(self.game.notice)
+
+    def test_trial_archive_and_reward_failures_preserve_exact_trial_until_retry(self):
+        opening = parse_legacy_board(".WB#\n####\n####\n####")
+        self.game.open_editor()
+        draft = self.game.editor.draft
+        draft.edit_displayed(opening)
+        draft.set_starting_color(None)
+        self.assertTrue(draft.undo())
+        original_draft = draft.state
+        self.click("try")
+        trial = self.game.session
+        self.assertIs(trial.mode, Mode.SANDBOX)
+        archive = match_record_path(self.directory, trial.match_id)
+        with patch.object(self.game.ledger, "award", side_effect=OSError("EXP is unavailable")):
+            self.game.play_square((0, 0))
+            self.click("rematch")
+            self.assertIs(self.game.session, trial)
+            self.assertTrue(self.game.can_restore_draft)
+        with patch("reversi_ex.presentation.game.save_match", side_effect=OSError("match is unavailable")):
+            self.click("rematch")
+            self.assertIs(self.game.session, trial)
+            self.assertEqual(self.game.ledger.total, 0)
+
+        self.click("rematch")
+        self.assertNotEqual(self.game.session.match_id, trial.match_id)
+        self.assertEqual(load_match(archive).history, trial.history)
+        self.assertEqual(self.game.ledger.total, trial.reward.exp)
+        self.click("restore-draft")
+        self.assertEqual(self.game.editor.draft.state, original_draft)
+        self.assertTrue(self.game.editor.draft.can_undo)
+        self.assertTrue(self.game.editor.draft.can_redo)
+
+    def test_ordinary_rematch_retries_first_failed_terminal_award(self):
+        opening = parse_legacy_board(".WB#\n####\n####\n####")
+        match = GameSession.start(opening)
+        self.game = GameUI(self.runtime, self.directory, session=match)
+        with patch.object(self.game.ledger, "award", side_effect=OSError("EXP is unavailable")):
+            self.game.play_square((0, 0))
+            self.assertEqual(self.game.ledger.total, 0)
+            self.click("rematch")
+            self.assertIs(self.game.session, match)
+        self.click("rematch")
+        self.assertNotEqual(self.game.session.match_id, match.match_id)
+        self.assertEqual(self.game.ledger.total, match.reward.exp)
+        self.assertFalse(self.game.ledger.award(match.reward))
+
+    def test_trial_relaunch_from_history_blocks_on_unpaid_reward_and_keeps_cursor(self):
+        opening = parse_legacy_board(".WB#\n####\n####\n####")
+        self.game.open_editor()
+        self.game.editor.draft.edit_displayed(opening)
+        self.click("try")
+        trial = self.game.session
+        with patch.object(self.game.ledger, "award", side_effect=OSError("EXP is unavailable")):
+            self.game.play_square((0, 0))
+            self.click("history-0")
+            self.click("retry-trial")
+            self.assertIs(self.game.session, trial)
+            self.assertEqual(trial.displayed.sequence, 0)
+            self.assertIs(trial.phase, MatchPhase.FINISHED)
+            self.assertTrue(self.game.can_restore_draft)
+        self.click("retry-trial")
+        self.assertEqual(self.game.session.trial_parent.match_id, trial.match_id)
+        self.assertEqual(self.game.session.trial_parent.sequence, 0)
+        self.assertEqual(self.game.ledger.total, trial.reward.exp)
+
+    def test_edited_position_opens_independent_terminal_or_playable_study(self):
+        self.click("review")
+        self.click("study-new")
+        source = self.game.study
+        snapshot = source.nodes, source.metadata, source.selected_node
+        for text in ("B###\n####\n####\n####", "....\n.WB.\n.BW.\n...."):
+            self.click("research-edit")
+            draft = self.game.editor.draft
+            position = parse_legacy_board(text, side_to_move=Cell.WHITE, victory=Victory.LEAST)
+            draft.edit_displayed(position)
+            self.click("new-study")
+            child = self.game.study
+            self.assertNotEqual(child.document_id, source.document_id)
+            self.assertIsNone(child.source_match_id)
+            self.assertEqual(child.initial_position, position)
+            self.assertEqual(child.metadata, source.metadata)
+            self.assertEqual(child.selected_node.result is not None, not bool(legal_moves(position)))
+            self.click("return-edited-study")
+            self.assertIs(self.game.study, source)
+            self.assertEqual((source.nodes, source.metadata, source.selected_node), snapshot)
+
+    def test_dungeon_diagnostics_show_failure_retries_and_save_a_successful_fallback(self):
+        from reversi_ex.domain import initial_position
+
+        dungeon = self.enterContext(patch("reversi_ex.presentation.game.DungeonRuntime"))()
+        self.game.dungeon = dungeon
+        self.click("new")
+        self.click("mode-dungeon")
+        self.click("human-2")
+        with patch("reversi_ex.presentation.game.randbits", return_value=5486):
+            self.click("confirm-setup")
+        request, = dungeon.submit.call_args.args
+        name = "geo-fixed-labyrinth"
+        attempts = tuple(DungeonAttempt(seed, name, name, (40, 40), (19, 19), (), 9, ("No legal opening",), False)
+                         for seed in range(5486, 5494))
+        failure = DungeonProvenance(5486, "fixture-v1", "mulberry32-v1", attempts, DungeonFailureReason.NO_PLAYABLE_OPENING)
+        dungeon.poll.return_value = DungeonReply(request, error="No playable opening", provenance=failure)
+        self.game.update(1)
+        self.assertEqual(self.game.dungeon_trace, failure)
+        self.click("dungeon-setup-details")
+        for _ in range(7):
+            self.click("dungeon-details-next")
+        with patch.object(self.game.skin, "text", wraps=self.game.skin.text) as draw_text:
+            self.draw()
+        self.assertTrue(any("5493" in call.args[1] for call in draw_text.call_args_list))
+        self.key(pygame.K_ESCAPE)
+
+        with patch("reversi_ex.presentation.game.randbits", return_value=2897):
+            self.click("confirm-setup")
+        request, = dungeon.submit.call_args.args
+        position = initial_position(Mode.NORMAL, request.width, request.height)
+        attempt = DungeonAttempt(2897, "axis-gallery", "field", (17, 13), (7, 5), (), 17, ("fixture failure",), True)
+        trace = DungeonProvenance(2897, "fixture-v1", "mulberry32-v1", (attempt,))
+        dungeon.poll.return_value = DungeonReply(
+            request, position, DungeonSource(2897, "axis-gallery", "fixture-v1"), provenance=trace,
+        )
+        self.game.update(2)
+        self.assertEqual(self.game.dungeon_trace, trace)
+        self.click("dungeon-match-details")
+        with patch.object(self.game.skin, "text", wraps=self.game.skin.text) as draw_text:
+            self.draw()
+        self.assertTrue(any("axis-gallery" in call.args[1] and "field" in call.args[1] for call in draw_text.call_args_list))
+        self.key(pygame.K_ESCAPE)
+        self.click("save")
+        self.assertEqual(load_match(self.directory / "match.json").dungeon_source.provenance, trace)
 
     def test_study_pv_draws_current_move_turn_and_terminal_result(self):
         session = GameSession.start(parse_legacy_board("....\n.WB.\n.BW.\n...."),

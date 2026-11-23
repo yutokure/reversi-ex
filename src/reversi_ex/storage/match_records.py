@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import asdict, replace
+from hashlib import sha256
 import os
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase, 
 from reversi_ex.application.match import AiConfigurationChanged, MatchEnded, MatchEvent, MoveApplied, TurnPassed
 from reversi_ex.application.rewards import ExpReward, RewardOutcome
 from reversi_ex.domain import Capture, Cell, Color, DiscCounts, MatchResult, Mode, Move, Victory
+from reversi_ex.generation import DungeonAttempt, DungeonProvenance
 
 from .json_files import read_json, write_json
 from .legacy_board import parse_legacy_board, serialize_legacy_board
@@ -196,7 +198,25 @@ def _read_event(value: object, legacy_ex: bool) -> MatchEvent:
     raise ValueError(f"Unknown match event type: {kind!r}")
 
 
+def _result_export(game: GameSession, reward: ExpReward | None) -> dict | None:
+    result = game.latest.result
+    if result is None:
+        return None
+    reason = "draw" if result.winner is None else "completed"
+    if reward is not None:
+        reason = reward.outcome.value
+    return {
+        "gameId": "exothello",
+        "reason": reason,
+        "mode": game.mode,
+        "match_id": game.match_id,
+        "exp": reward.exp if reward is not None else 0,
+        "reward_event_id": reward.event_id if reward is not None else None,
+    }
+
+
 def match_to_dict(game: GameSession) -> dict:
+    reward = game.reward
     record = _envelope("match") | {
         "origin": "reversi_ex",
         "rules_id": RULES_ID,
@@ -218,18 +238,63 @@ def match_to_dict(game: GameSession) -> dict:
         "phase": game.phase,
         "display_sequence": game.displayed.sequence,
         "events": [_write_event(event) for event in game.events],
-        "reward": None if game.reward is None else asdict(game.reward),
+        "reward": None if reward is None else asdict(reward),
     }
+    if (result := _result_export(game, reward)) is not None:
+        record["result"] = result
     if game.trial_parent is not None:
         record["trial_parent"] = asdict(game.trial_parent)
     if game.dungeon_source is not None:
-        record["dungeon_source"] = asdict(game.dungeon_source)
+        dungeon = asdict(game.dungeon_source)
+        if game.dungeon_source.provenance is None:
+            del dungeon["provenance"]
+        else:
+            # JSON arrays are also used by the in-memory match_to_dict round trip.
+            for attempt in dungeon["provenance"]["attempts"]:
+                attempt["source_size"] = list(attempt["source_size"])
+                attempt["opening"] = list(attempt["opening"])
+                attempt["wall_overrides"] = [list(square) for square in attempt["wall_overrides"]]
+                attempt["diagnostics"] = list(attempt["diagnostics"])
+            dungeon["provenance"]["attempts"] = list(dungeon["provenance"]["attempts"])
+        record["dungeon_source"] = dungeon
     if game.study_source is not None:
         source = asdict(game.study_source)
         if game.study_source.preview_move is not None:
             source["preview_move"] = list(game.study_source.preview_move)
         record["study_source"] = source
     return record
+
+
+def _read_dungeon_attempt(value: object) -> DungeonAttempt:
+    data = _object(value)
+    playable = data.get("playable")
+    return DungeonAttempt(
+        seed=_integer(data.get("seed")),
+        generator_id=_string(data.get("generator_id")),
+        actual_generator_id=_string(data.get("actual_generator_id")),
+        source_size=_pair(data.get("source_size"), 1),
+        opening=_pair(data.get("opening")),
+        wall_overrides=tuple(_pair(square) for square in _array(data.get("wall_overrides"))),
+        random_draws=_integer(data.get("random_draws")),
+        diagnostics=tuple(_string(detail) for detail in _array(data.get("diagnostics"))),
+        playable=None if playable is None else _boolean(playable),
+    )
+
+
+def _read_dungeon_source(value: object) -> DungeonSource:
+    data = _object(value)
+    trace = None
+    if (raw_trace := data.get("provenance")) is not None:
+        provenance = _object(raw_trace)
+        seed = provenance.get("seed")
+        attempts = _array(provenance.get("attempts"))
+        if type(seed) is not int or not 1 <= len(attempts) <= 8 or provenance.get("failure_reason") is not None:
+            raise ValueError("Invalid trace for a playable dungeon match.")
+        trace = DungeonProvenance(
+            seed, _string(provenance.get("generator_version")), _string(provenance.get("rng_version")),
+            tuple(_read_dungeon_attempt(attempt) for attempt in attempts),
+        )
+    return DungeonSource(data.get("seed"), data.get("generator_id"), data.get("generator_version"), trace)
 
 
 def match_from_dict(value: object, *, animate: bool = True) -> GameSession:
@@ -256,9 +321,7 @@ def match_from_dict(value: object, *, animate: bool = True) -> GameSession:
         trial_parent=None if parent is None else TrialParent(
             _string(parent.get("match_id")), _integer(parent.get("sequence")),
         ),
-        dungeon_source=None if dungeon is None else DungeonSource(
-            dungeon.get("seed"), dungeon.get("generator_id"), dungeon.get("generator_version"),
-        ),
+        dungeon_source=None if dungeon is None else _read_dungeon_source(dungeon),
         study_source=None if study is None else StudySource(
             _string(study.get("document_id")), _integer(study.get("node_id")),
             None if study.get("preview_move") is None else _pair(study["preview_move"]),
@@ -271,6 +334,11 @@ def match_from_dict(value: object, *, animate: bool = True) -> GameSession:
             or game.controller_revision(Cell.WHITE) != _integer(revisions.get("white"))
             or game.reward != (None if reward is None else _read_reward(reward))):
         raise ValueError("Current match data disagrees with the recorded events.")
+    if "result" in data:
+        result = _object(data["result"])
+        _integer(result.get("exp"))
+        if result != _result_export(game, game.reward):
+            raise ValueError("Result export disagrees with the recorded events.")
     return game
 
 
@@ -280,6 +348,38 @@ def save_match(path: Path | str, game: GameSession) -> None:
 
 def load_match(path: Path | str, *, animate: bool = True) -> GameSession:
     return match_from_dict(read_json(path), animate=animate)
+
+
+def match_record_path(root: Path, match_id: str) -> Path:
+    """Locate the existing per-match record without treating an ID as a path."""
+    identity = sha256(_string(match_id).encode("utf-8")).hexdigest()
+    return root / "matches" / f"{identity}.json"
+
+
+def load_match_by_id(root: Path, match_id: str, *, animate: bool = True) -> GameSession:
+    """Restore the newest valid exact-ID record from the archive or continue slot."""
+    paths = (match_record_path(root, match_id), root / "match.json")
+    candidates = []
+    error = None
+    for path in paths:
+        try:
+            candidates.append((path.stat().st_mtime_ns, path))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            error = exc
+    for _, path in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
+        try:
+            game = load_match(path, animate=animate)
+            if game.match_id == match_id:
+                return game
+            if path == paths[0]:
+                raise ValueError("Archived match ID does not match the requested match.")
+        except (OSError, ValueError) as exc:
+            error = exc
+    if error is not None:
+        raise error
+    raise FileNotFoundError("No saved record for the requested match.")
 
 
 def save_mode_setups(path: Path | str, selected: Mode, setups: dict[Mode, ModeSetup]) -> None:

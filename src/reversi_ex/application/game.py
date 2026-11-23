@@ -7,12 +7,13 @@ from hashlib import blake2b
 from random import Random
 from uuid import uuid4
 
-from reversi_ex.ai.profiles import DifficultyId
+from reversi_ex.ai.profiles import DifficultyId, EngineId
 from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime, capability_reason
 from reversi_ex.domain import (
     MODE_DEFINITIONS, Cell, Color, Coordinate, Mode, Position, initial_position, legal_moves, move_at, opponent,
     resolve_turn,
 )
+from reversi_ex.generation import DungeonProvenance
 
 from .configuration import AiSeatConfig, AnalysisConfig, MatchSettings
 from .match import AiConfigurationChanged, HistoryEntry, MatchEnded, MatchEvent, MatchSession, MatchStateError, MoveApplied
@@ -50,6 +51,7 @@ class DungeonSource:
     seed: int
     generator_id: str
     generator_version: str | None = None
+    provenance: DungeonProvenance | None = None
 
     def __post_init__(self) -> None:
         if type(self.seed) is not int or not isinstance(self.generator_id, str) or not self.generator_id.strip():
@@ -58,6 +60,12 @@ class DungeonSource:
             not isinstance(self.generator_version, str) or not self.generator_version.strip()
         ):
             raise ValueError("The generator version must be nonempty text.")
+        if self.provenance is not None:
+            trace = self.provenance
+            if (trace.seed != self.seed or trace.generator_id != self.generator_id
+                    or trace.generator_version != self.generator_version or trace.failure_reason is not None
+                    or not 1 <= len(trace.attempts) <= 8 or trace.attempts[-1].playable is not True):
+                raise ValueError("Generation trace does not match the playable dungeon source.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +109,7 @@ class GameSession:
         self._dungeon_source = dungeon_source
         self._study_source = study_source
         self._phase = MatchPhase.ACTIVE
+        self._suspended = False
         self._animate = animate
         self._controller_revisions = {Cell.BLACK: 0, Cell.WHITE: 0}
         self._analysis_revision = 0
@@ -254,6 +263,10 @@ class GameSession:
         return self._analysis_reply
 
     @property
+    def analysis_request(self) -> SearchRequest | None:
+        return self._analysis_request
+
+    @property
     def reward(self) -> ExpReward | None:
         event = self.latest.event
         if isinstance(event, MatchEnded):
@@ -266,7 +279,7 @@ class GameSession:
 
     def _is_live(self) -> bool:
         return (
-            self.phase is MatchPhase.ACTIVE and self.at_latest
+            not self._suspended and self.phase is MatchPhase.ACTIVE and self.at_latest
             and (self.latest.last_move is not None or self.start_issue() is None)
         )
 
@@ -298,6 +311,15 @@ class GameSession:
             self._phase = MatchPhase.PAUSED
         self._invalidate()
 
+    def suspend(self) -> None:
+        """Remove the session from play without changing its saved phase."""
+        self._suspended = True
+        self._invalidate()
+
+    def activate(self) -> None:
+        """Return to the foreground, respecting the explicit pause and history cursor."""
+        self._suspended = False
+
     def resume(self) -> None:
         if self.phase is MatchPhase.PAUSED:
             self._invalidate()
@@ -308,15 +330,17 @@ class GameSession:
             self._phase = MatchPhase.STOPPED
         self._invalidate()
 
-    def rematch(self, *, match_id: str | None = None, settings: MatchSettings | None = None) -> "GameSession":
+    def rematch(
+        self, *, match_id: str | None = None, settings: MatchSettings | None = None, pause_source: bool = True,
+    ) -> "GameSession":
         if match_id == self.match_id:
             raise ValueError("A rematch needs a new match ID.")
         game = self.start(
             self.initial_position, settings=settings or self.settings, match_id=match_id,
             animate=self._animate, mode=self.mode, dungeon_source=self.dungeon_source, study_source=self.study_source,
         )
-        self.pause()
-        self._invalidate()
+        if pause_source:
+            self.pause()
         return game
 
     @property
@@ -329,7 +353,7 @@ class GameSession:
             and bool(legal_moves(entry.position))
         )
 
-    def retry_from_displayed(self, *, match_id: str | None = None) -> "GameSession":
+    def retry_from_displayed(self, *, match_id: str | None = None, pause_source: bool = True) -> "GameSession":
         if not self.can_retry_from_displayed:
             raise MatchStateError("Choose a past sandbox position where a human can move.")
         new_id = uuid4().hex if match_id is None else match_id
@@ -341,7 +365,8 @@ class GameSession:
             display_sequence=sequence, phase=MatchPhase.ACTIVE, mode=self.mode, animate=self._animate,
             trial_parent=TrialParent(self.match_id, sequence),
         )
-        self.pause()
+        if pause_source:
+            self.pause()
         return child
 
     def show_sequence(self, sequence: int) -> HistoryEntry:
@@ -490,15 +515,28 @@ class GameSession:
             self._runtime = runtime
 
     def request_analysis(self, runtime: SearchRuntime) -> SearchRequest | None:
-        if self.phase is MatchPhase.STOPPED:
+        if self._suspended or self.phase is MatchPhase.STOPPED:
             return None
         self._bind_runtime(runtime)
         self._analysis_suppressed = False
-        if self._analysis_request is None:
+        if self._analysis_request is None and self._can_prepare(self._analysis_reply):
             request = SearchRequest(**self._request_fields(SearchKind.ANALYSIS))
-            if runtime.submit(request):
+            self._analysis_reply = self._native_readiness(runtime, request)
+            if self._analysis_reply is None and runtime.submit(request):
                 self._analysis_request = request
         return self._analysis_request
+
+    @staticmethod
+    def _can_prepare(reply: SearchReply | None) -> bool:
+        return reply is None or reply.status == "native_preparing"
+
+    @staticmethod
+    def _native_readiness(runtime: SearchRuntime, request: SearchRequest) -> SearchReply | None:
+        if request.profile.engine_id is EngineId.EGAROUCID:
+            status = runtime.prepare_native(request.position, request.profile)
+            if status is not None:
+                return SearchReply(request, status)
+        return None
 
     def _poll_analysis(self, runtime: SearchRuntime) -> None:
         request = self._analysis_request
@@ -513,19 +551,24 @@ class GameSession:
 
     def update(self, runtime: SearchRuntime) -> tuple[MatchEvent, ...]:
         """Advance game search by one frame and return newly committed events."""
+        if self._suspended:
+            return ()
         self._bind_runtime(runtime)
         events = ()
         if self._is_live() and self.settings.seat(self.controller_color) is not None:
-            if self._game_request is None:
+            if self._game_request is None and self._can_prepare(self._ai_reply):
                 request = SearchRequest(**self._request_fields(SearchKind.GAME))
-                if runtime.submit(request):
+                self._ai_reply = self._native_readiness(runtime, request)
+                if self._ai_reply is None and runtime.submit(request):
                     self._game_request = request
             if self._game_request is not None and self._ai_reply is None:
                 reply = runtime.poll(self._game_request)
                 if reply is not None:
                     events = self.accept_ai_reply(reply)
-        if (self.settings.analysis.visible and not self._analysis_suppressed
-                and self.phase in (MatchPhase.ACTIVE, MatchPhase.FINISHED)):
+        if not self._analysis_suppressed and (
+            (self.settings.analysis.visible and self.phase in (MatchPhase.ACTIVE, MatchPhase.FINISHED))
+            or (self._analysis_reply is not None and self._analysis_reply.status == "native_preparing")
+        ):
             # A lower-priority evaluation can be retried after game search preempts it.
             if self._analysis_reply is not None and self._analysis_reply.status == "preempted":
                 self._invalidate_analysis()

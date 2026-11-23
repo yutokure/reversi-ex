@@ -10,7 +10,7 @@ import pygame
 
 from reversi_ex.application.match import MatchStateError
 from reversi_ex.domain import MODE_DEFINITIONS, Cell, Coordinate, Mode, Position, Victory, opponent
-from reversi_ex.editor import BoardDraft, PaintMode, TrialStart
+from reversi_ex.editor import BoardDraft, DraftState, PaintMode, TrialStart
 from reversi_ex.storage.board_records import MAX_BOARD_NAME, BoardLibrary, BoardRecord
 from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
 
@@ -87,11 +87,13 @@ class EditorScreen:
 
     def __init__(self, draft: BoardDraft, library: BoardLibrary, *,
                  on_trial: Callable[[TrialStart], None], on_exit: Callable[[], None],
+                 on_study: Callable[[DraftState], None] | None = None,
                  skin: Skin | None = None) -> None:
         self.draft = draft
         self.library = library
         self.on_trial = on_trial
         self.on_exit = on_exit
+        self.on_study = on_study
         self.skin = Skin() if skin is None else skin
         self.board = EditorBoard(draft, pygame.Rect(_BOARD))
         self._paint = Cell.BLACK
@@ -565,6 +567,9 @@ class EditorScreen:
         skin.text(surface, t("盤面作成", "Board editor"), (40, 33), size=37, bold=True)
         if self.draft.dirty:
             skin.text(surface, t("未保存の変更", "Unsaved changes"), (44, 88), size=17, color=palette.TEXT_MUTED)
+        if self.on_study is not None:
+            skin.button(surface, "new-study", t("この盤面を研究", "Study this board"), (460, 43, 195, 42),
+                        lambda: self._report(lambda: self.on_study(self.draft.state)))
         skin.button(surface, "undo", t("元に戻す", "Undo"), (665, 43, 110, 42), self.draft.undo, enabled=self.draft.can_undo)
         skin.button(surface, "redo", t("やり直す", "Redo"), (785, 43, 110, 42), self.draft.redo, enabled=self.draft.can_redo)
         skin.button(surface, "try", t("試す", "Play test"), (905, 43, 157, 42), lambda: self._report(self._play), primary=True)

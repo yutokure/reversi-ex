@@ -36,6 +36,9 @@ class _FakeRuntime:
         self.cancelled = []
         self.inbox = {}
 
+    def prepare_native(self, position, profile):
+        return None
+
     def submit(self, request):
         self.requests.append(request)
         return True
@@ -436,7 +439,7 @@ class SearchRuntimeTests(unittest.TestCase):
         deadline = monotonic() + 15
         while game.latest.sequence < 2 and monotonic() < deadline:
             game.update(self.runtime)
-            if game.ai_reply is not None:
+            if game.ai_reply is not None and game.ai_reply.status != "native_preparing":
                 self.fail(f"Selected engine did not play: {game.ai_reply}")
             sleep(0.005)
         self.assertEqual([event.color for event in game.events], [Cell.BLACK, Cell.WHITE])
