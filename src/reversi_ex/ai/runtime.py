@@ -152,7 +152,7 @@ def _execute(
 
             result = search_ex(
                 resolution.position, request.profile, cancelled=cancelled, on_checkpoint=publish_checkpoint,
-                candidate_range=request.candidate_range,
+                candidate_range=request.candidate_range, scoring_id=request.scoring_id,
             )
         else:
             from .worker import search_ex_checkpoint

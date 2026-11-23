@@ -109,3 +109,10 @@ class CommonExTest(unittest.TestCase):
         self.assertEqual(result.scoring_id, "wdl")
         self.assertIsNone(result.score)
         self.assertIn(result.candidates[0].move, {move.coordinate for move in legal_moves(position)})
+
+    def test_explicit_wdl_request_does_not_bypass_easy_depth(self):
+        position = parse_legacy_board("..BW\n.WBW\n.BB.\n..BW")
+        profile = resolve_profile("ex", "easy")
+        result = search_ex(position, profile, scoring_id="wdl")
+        self.assertEqual((result.status, result.value_kind, result.score, result.depth),
+                         ("incomplete", "uncomputed", None, profile.level))

@@ -467,7 +467,7 @@ def search_ex(
         )
         master = profile.difficulty_id is DifficultyId.MASTER
         depth, previous, previous_nodes = 1, (), 0
-        next_scale = _WDL_SCORING if scoring_id == _WDL_SCORING and empties <= _MAX_DEPTH else None
+        next_scale = _WDL_SCORING if scoring_id == _WDL_SCORING and empties <= cap else None
         if metrics is not None:
             metrics.preprocess_ms = (monotonic() - started) * 1000
         while depth <= cap or next_scale is not None:

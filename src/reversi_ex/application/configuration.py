@@ -34,7 +34,7 @@ class AnalysisConfig:
 
     def for_new_search(self) -> "AnalysisConfig":
         # An explicit historical scoring scale selects its original engine.
-        if self.scoring_id not in (None, "actual_discs"):
+        if self.scoring_id not in (None, "actual_discs", "wdl"):
             return self
         profile = upgrade_ex_profile(self.profile)
         return self if profile == self.profile else replace(self, profile=profile)
@@ -54,8 +54,10 @@ class MatchSettings:
 
     def for_new_match(self) -> "MatchSettings":
         return replace(
-            self, black=self.black and self.black.for_new_search(),
-            white=self.white and self.white.for_new_search(), analysis=self.analysis.for_new_search(),
+            self,
+            black=None if self.black is None else self.black.for_new_search(),
+            white=None if self.white is None else self.white.for_new_search(),
+            analysis=self.analysis.for_new_search(),
         )
 
 

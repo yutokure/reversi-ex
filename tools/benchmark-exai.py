@@ -372,9 +372,10 @@ def performance(cases, baseline, *, timed):
             if result.depth != depth:
                 same_value = False
             else:
-                if expected is None:
-                    expected = result.score
-                same_value = result.score == expected
+                observed = result.score, result.scoring_id
+                if expected is None and side == "old":
+                    expected = observed
+                same_value = observed == expected
             emit("fixed", **label, side=side, level="very_hard", requested_depth=depth,
                  samples_ms=samples, median_ms=median(samples), same_value=same_value, **data)
 

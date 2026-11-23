@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pygame
 
 from reversi_ex.ai.native import NativeCandidate, NativeResult
-from reversi_ex.ai.profiles import ex_evaluation_asset, master_ms_options
+from reversi_ex.ai.profiles import master_ms_options
 from reversi_ex.ai.result import CandidateRange, ExCandidate
 from reversi_ex.ai.runtime import SearchReply, SearchRuntime
 from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
@@ -544,8 +544,7 @@ class StudyResearchTest(unittest.TestCase):
             self.assertTrue(all(candidate.pv_sources for candidate in result.candidates))
             actual_assets = result.asset_id
             self.assertRegex(actual_assets, r"^sha256:[0-9a-f]{64}$")
-            self.assertEqual({entry.asset_id for entry in panel.analysis.evaluations},
-                             {ex_evaluation_asset(panel.document.analysis_profile), actual_assets})
+            self.assertEqual({entry.asset_id for entry in panel.analysis.evaluations}, {"builtin", actual_assets})
             panel.save()
             saved_doc = load_study(path / "study.rexstudy.json")
             loaded = ResearchPanel(saved_doc, runtime, save_dir=path)
