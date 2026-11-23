@@ -39,12 +39,22 @@ g++ @flags -I build/upstream-src -I ../upstream/src bridge.cpp -o build/egarouci
 
 ビルド用のWindows x64にPowerShell 7、CPython 3.13.7、Git、Node.js、MinGW-w64 GCCを用意します。作成済みの `.venv` に `requirements-windows.lock` を導入します。ビルド入力として、[PyPIのpygame-ce 2.5.8公式ソース](https://pypi.org/project/pygame-ce/2.5.8/#files) の `pygame_ce-2.5.8.tar.gz` を `build/dependencies/` に置きます。期待SHA-256は `3c8e69088ead310037972c391306ea58e74d7296b35d1890067749235fd554ba` です。
 
-両参照ディレクトリは固定コミットの読み取り専用checkoutです。最終組み込み対象のコミットをcheckoutした後、一度ブリッジを作り直します。配布スクリプトは `-SourceCommit` からアプリを展開するため、編集中のファイルは凍結対象に入りません。既存の別の配布フォルダーを再利用する場合は `-OutputDirectory` に新しい名前を指定します。
+最初に、リポジトリのルートから固定版の参照ソースを取得します。取得済みの場合は各checkoutの `HEAD` が以下と一致することを確認してください。
 
 ```powershell
-$refs = 'C:/Users/youmi/AppData/Local/Temp/reversi-ex-reference-5886fd0'
+$refs = Join-Path (Get-Location).Path 'build/references'
 $native = Join-Path $refs 'egaroucid'
 $generation = Join-Path $refs 'yu-roguelike'
+New-Item -ItemType Directory -Force -Path $refs | Out-Null
+git clone https://github.com/Nyanyan/Egaroucid.git $native
+git -C $native checkout --detach 0c1b84ef12829b68b6d178deb35e2630e7ab5a18
+git clone https://github.com/yutokure/yu-roguelike.git $generation
+git -C $generation checkout --detach 465c38e74a9cd9450c31bc2f9a09e75082e7ff6f
+```
+
+最終組み込み対象のコミットをcheckoutした後、同じPowerShellでブリッジと配布物を作ります。配布スクリプトは `-SourceCommit` の内容を展開します。再作成する場合は `-OutputDirectory` に新しいフォルダーの名前を指定してください。
+
+```powershell
 $commit = git rev-parse HEAD
 & ./native/egaroucid_bridge/build.ps1 -UpstreamRoot $native
 & ./tools/build-windows.ps1 -UpstreamRoot $native -GenerationRoot $generation -SourceCommit $commit `
