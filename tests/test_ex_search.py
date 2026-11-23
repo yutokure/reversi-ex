@@ -8,6 +8,7 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
+from reversi_ex.ai.bitboard import BitBoard
 from reversi_ex.ai.profiles import DifficultyId, resolve_profile
 from reversi_ex.ai.runtime import SearchKind, SearchRequest, SearchRuntime
 from reversi_ex.ai.runtime import _ex_worker as run_ex_worker
@@ -22,7 +23,6 @@ from reversi_ex.domain import (
 )
 from reversi_ex.domain.board import opponent
 from reversi_ex.domain.modes import assemble_dungeon_position
-from reversi_ex.domain.rules import move_at
 from reversi_ex.storage.legacy_board import parse_legacy_board
 
 
@@ -471,7 +471,7 @@ class ExSearchTest(unittest.TestCase):
         legal = {move.coordinate for move in legal_moves(position)}
         with (
             patch("reversi_ex.ai.search.monotonic", side_effect=chain(repeat(0.0, 5), repeat(1.0))),
-            patch("reversi_ex.ai.search.move_at", wraps=move_at) as scan,
+            patch.object(BitBoard, "flips", autospec=True, side_effect=BitBoard.flips) as scan,
         ):
             result = search_ex(position, resolve_profile("ex", "very_easy"))
         self.assertEqual((result.status, result.source, result.depth), ("timeout", "fallback", None))

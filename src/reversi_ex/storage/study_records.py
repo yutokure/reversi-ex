@@ -8,10 +8,10 @@ from time import time_ns
 from unicodedata import normalize
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile
-from reversi_ex.ai.result import EX_POINT_LIMIT, Candidate, EngineResult, ExCandidate
+from reversi_ex.ai.result import EX_POINT_LIMIT, Candidate, CandidateRange, EngineResult, ExCandidate
 from reversi_ex.ai.runtime import RULES_ID
 from reversi_ex.analysis.series import legal_candidates
-from reversi_ex.analysis.study_analysis import NodeEvaluation
+from reversi_ex.analysis.study_analysis import NodeEvaluation, ex_all_candidates
 from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.application.match import MatchSession
 from reversi_ex.domain import Cell, Coordinate, Mode, Position, Victory, apply_move, resolve_turn
@@ -263,6 +263,12 @@ def _optional_integer(value: object, field: str) -> int | None:
     return None if value is None else _integer(value, field)
 
 
+def _optional_boolean(value: object, field: str) -> bool | None:
+    if value is not None and type(value) is not bool:
+        raise ValueError(f"{field} must be boolean or null.")
+    return value
+
+
 def _optional_percent(value: object, field: str) -> float | None:
     if value is None:
         return None
@@ -271,20 +277,31 @@ def _optional_percent(value: object, field: str) -> float | None:
     return value
 
 
+def _validate_wdl(value: EngineResult | ExCandidate) -> None:
+    if value.value_kind == "win_draw_loss" and (
+        value.score not in (-1, 0, 1) or value.scoring_id != "wdl"
+        or value.bound != "exact" or value.completeness != "exact"
+    ):
+        raise ValueError("A resolved win/draw/loss score requires an exact WDL outcome.")
+
+
 def _read_candidate(candidate: dict) -> Candidate:
     args = (
         _coordinate(candidate["move"]), _score(candidate["score"]),
         tuple(_coordinate(move) for move in _array(candidate["pv"], "PV")),
     )
     if "value_kind" in candidate:
-        return ExCandidate(
+        typed = ExCandidate(
             *args,
             value_kind=_nonempty_text(candidate["value_kind"], "candidate value kind"),
             scoring_id=_nonempty_text(candidate["scoring_id"], "candidate scoring policy"),
             depth=_integer(candidate["depth"], "candidate depth"),
             bound=_optional_text(candidate["bound"], "candidate bound"),
             completeness=_nonempty_text(candidate["completeness"], "candidate completeness"),
+            pv_complete=_optional_boolean(candidate.get("pv_complete"), "candidate PV completeness"),
         )
+        _validate_wdl(typed)
+        return typed
     if "pv_sources" not in candidate:
         return Candidate(*args)
     from reversi_ex.ai.native import NativeCandidate
@@ -399,6 +416,16 @@ def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation
         score=None if score is None else _score(score), passed=None if passed is None else Cell(passed),
         bound=_optional_text(saved["bound"], "bound"), completeness=_optional_text(saved["completeness"], "completeness"),
     )
+    scope = saved.get("candidate_range")
+    selective = saved.get("selective", False)
+    if type(selective) is not bool:
+        raise ValueError("Search selectivity must be boolean.")
+    kwargs.update(
+        candidate_range=None if scope is None else CandidateRange(scope),
+        legal_count=_optional_integer(saved.get("legal_count"), "legal move count"),
+        pv_complete=_optional_boolean(saved.get("pv_complete"), "PV completeness"),
+        selective=selective,
+    )
     asset_id = _nonempty_text(item["asset_id"], "asset identity")
     result_asset_id = _optional_text(saved.get("asset_id"), "result asset identity")
     if result_asset_id is not None:
@@ -424,11 +451,14 @@ def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation
         )
     else:
         result = EngineResult(*args, **kwargs)
+    _validate_wdl(result)
     if legal_candidates(node.position, result) != result.candidates:
         raise ValueError(f"Invalid candidates or principal variation at node {node_id}.")
     profile = _read_profile(item["profile"])
     requested_scoring = _optional_text(item["requested_scoring_id"], "requested scoring policy")
     if profile.engine_id is EngineId.EX and type(result) is EngineResult:
+        if result.candidate_range is CandidateRange.ALL_CANDIDATES and not ex_all_candidates(node.position, result):
+            raise ValueError(f"Analysis result does not cover the declared candidates at node {node_id}.")
         result = _restore_legacy_ex_scores(node.position, result)
         if (
             requested_scoring == "actual_discs" and result.status == "complete" and not (

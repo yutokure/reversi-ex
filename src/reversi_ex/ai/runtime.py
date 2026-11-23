@@ -12,8 +12,8 @@ from uuid import uuid4
 from reversi_ex.domain import Cell, Color, MatchResult, Position, TurnResolution, Victory, resolve_turn
 
 from . import native
-from .profiles import EX_ENGINE_VERSIONS, EngineId, EngineProfile, resolve_profile
-from .result import EngineResult
+from .profiles import EX_ENGINE_VERSIONS, DifficultyId, EngineId, EngineProfile, resolve_profile
+from .result import CandidateRange, EngineResult
 
 RULES_ID = "reversi-ex-v1"
 _STOP_GRACE = 0.15
@@ -48,6 +48,13 @@ class SearchRequest:
     @property
     def side_to_move(self) -> Color:
         return self.position.side_to_move
+
+    @property
+    def candidate_range(self) -> CandidateRange:
+        if (self.kind is SearchKind.GAME and self.profile.engine_id is EngineId.EX
+                and self.profile.difficulty_id not in (DifficultyId.VERY_EASY, DifficultyId.EASY)):
+            return CandidateRange.BEST_MOVE
+        return CandidateRange.ALL_CANDIDATES
 
     def matches(
         self, *, kind: SearchKind, document_id: str, node_id: int | str,
@@ -96,6 +103,10 @@ def capability_reason(position: Position, profile: EngineProfile, scoring_id: st
 
 def _prepare(request: SearchRequest) -> TurnResolution | SearchReply:
     position = request.position
+    if request.profile.engine_id is EngineId.EX and request.profile.engine_version in EX_ENGINE_VERSIONS:
+        # EX resolves the root with the same bitboard used by all descendants.
+        # Keep that work in the worker's deadline along with geometry setup.
+        return TurnResolution(position)
     resolution = resolve_turn(position)
     if resolution.result is not None:
         if request.profile.engine_id is EngineId.EGAROUCID:
@@ -108,6 +119,7 @@ def _prepare(request: SearchRequest) -> TurnResolution | SearchReply:
         result = EngineResult(
             (), "terminal_disc_difference", position.side_to_move, "actual_discs", "rules",
             "complete", 0, score=score, bound="exact", completeness="exact",
+            candidate_range=request.candidate_range, legal_count=0, pv_complete=True,
         )
         return SearchReply(request, "complete", result, terminal=resolution.result)
     reason = capability_reason(resolution.position, request.profile, request.scoring_id)
@@ -140,6 +152,7 @@ def _execute(
 
             result = search_ex(
                 resolution.position, request.profile, cancelled=cancelled, on_checkpoint=publish_checkpoint,
+                candidate_range=request.candidate_range, scoring_id=request.scoring_id,
             )
         else:
             from .worker import search_ex_checkpoint
@@ -159,6 +172,8 @@ def _execute(
 def _result_reply(request: SearchRequest, resolution: TurnResolution, result: EngineResult) -> SearchReply:
     if result.perspective is not resolution.position.side_to_move:
         return SearchReply(request, "failed", error="The engine returned the wrong score perspective.")
+    if request.profile.engine_id is EngineId.EX and result.candidate_range is not request.candidate_range:
+        return SearchReply(request, "failed", error="EX returned the wrong candidate range.")
     if (request.scoring_id is not None and result.candidates
             and result.scoring_id != request.scoring_id):
         return SearchReply(request, "incomplete", error="No result was computed with the requested scoring policy.")
@@ -171,7 +186,10 @@ def _result_reply(request: SearchRequest, resolution: TurnResolution, result: En
             score=None if result.score is None else -result.score,
             bound={"upper": "lower", "lower": "upper"}.get(result.bound, result.bound),
         )
-    return SearchReply(request, result.status, result)
+    terminal = None
+    if request.profile.engine_id is EngineId.EX and result.source == "rules":
+        terminal = resolve_turn(request.position).result
+    return SearchReply(request, result.status, result, terminal=terminal)
 
 
 def _guarded_search(

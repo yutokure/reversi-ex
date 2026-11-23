@@ -65,6 +65,10 @@ $commit = git rev-parse HEAD
 
 Generic単体の配布は `-IncludeAvx2` を省きます。作成先には `ReversiEX/`、`ReversiEX-windows-x64.zip`、`SHA256SUMS.txt` が出ます。ZIPとフォルダーに含まれる各ファイルのハッシュは `ReversiEX/package-manifest.json` にあります。出力とビルド作業域はGit対象外です。
 
+EXAI以降のソースでは、ビルド時に展開したソースと凍結したexeでEXの探索ワーカーを起動します。壁付き7×9の少数勝利局面を使い、対局の最善手と解析の全候補が黒視点の実石差−4を確定することを検査します。EXの版、全6プロファイルの指紋と探索結果が一致した場合に限り、配布マニフェストの `ex_verification` に結果を記録してZIPを作成します。
+
+GitHub Actionsの `Windows candidate` は、対象ファイルを変更するPRのコミットから同じ手順で候補を作成し、ZIPとハッシュを実行結果に添付します。画面操作と別Windows実機の確認は下記の手順で行います。
+
 ## Windowsでの確認
 
 日本語入りのフォルダーに置いた実行ファイルを指定します。テストは実行先のプロセスだけにWindows標準ディレクトリのPATHと一時 `LOCALAPPDATA` を設定します。Pythonのテストランナーはビルド用PC側のハーネスです。このsmokeをPython未導入PCでも行う場合は、ZIPを展開し通常対局、両エンジンの6難易度、研究解析の停止、旧盤面・標準棋譜の入出力、日本語入力、ダンジョン生成、子プロセス終了を実画面で確認します。
@@ -79,6 +83,17 @@ $env:REVERSI_EX_SMOKE_GENERATION = '1'
 ```
 
 ソースのsmokeは `REVERSI_EX_SMOKE=source` で別に実行できます。Generic強制のsmokeでは `REVERSI_EX_FORCE_GENERIC=1` を設定し、終了後に削除します。
+
+## EXAIの配布候補
+
+Windows x64 Generic候補を `dedec04f0374ecc9058739772b4ce5bc63c851fe` から作成しました。Debian 13上で公式のWindows AMD64 CPython 3.13.7をWine 10で起動し、PyInstaller 6.22.3で凍結しました。Egaroucid GenericはMinGW-w64 GCC 14.2でクロスコンパイルし、固定資産を照合しました。PowerShell 7.5.4でZIPを作成し、フォルダーとZIPの全ファイルをマニフェストに照合しました。
+
+| ファイル | SHA-256 |
+| --- | --- |
+| `dist/EXAI-dedec04-Wine-日本語/ReversiEX-windows-x64.zip`（94,382,958 bytes） | `14c921b19fc876dbd040503786556879defced5e8dd3091a06030fea9a4f03fb` |
+| 同フォルダー内の `ReversiEX/ReversiEX.exe` | `1046945edc76df077d7bf7d170d9ae2dcacdb09b8d2d1268d5a21c502d955a62` |
+
+Wine上のソース版と凍結版で、EX `ex-v3` のプロファイル版2、全6難易度の指紋、壁付き7×9の少数勝利局面の結果が一致しました。対局は合法3手から1手を、解析は合法3手すべてを返し、両方が黒視点の実石差−4を確定しました。日本語の配置先から起動し、通常対局ではEX Normalが黒のD3にC5と応手しました。ダンジョン生成と保存も確認しました。Egaroucid Genericブリッジ単体はWine上で資産読み込みと初期化を終えました。WineのEgaroucid対局では応手の観測が制限時間を超えました。Windows実機とAVX2版は未確認です。GitHub Actionsの候補ビルドはWindowsランナー割当て前に終了しました。[Actions実行結果](https://github.com/yutokure/reversi-ex/actions/runs/45179094048)
 
 ## RX08の実行記録
 

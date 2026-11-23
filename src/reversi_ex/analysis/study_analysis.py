@@ -2,14 +2,15 @@
 
 from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 from uuid import uuid4
 
 from reversi_ex.ai.native import NativeResult, native_terminal_result
-from reversi_ex.ai.profiles import EX_ENGINE_VERSIONS, EngineId, EngineProfile
-from reversi_ex.ai.result import EngineResult, ExCandidate
+from reversi_ex.ai.profiles import EX_ENGINE_VERSIONS, EngineId, EngineProfile, ex_evaluation_asset
+from reversi_ex.ai.result import CandidateRange, EngineResult, ExCandidate
 from reversi_ex.ai.runtime import RULES_ID, SearchKind, SearchReply, SearchRequest, SearchRuntime, capability_reason
 from reversi_ex.application.configuration import AnalysisConfig
-from reversi_ex.domain import legal_moves, resolve_turn
+from reversi_ex.domain import Color, Coordinate, Position, legal_moves, opponent, resolve_turn
 from reversi_ex.study import StudyDocument, StudyNode
 
 
@@ -21,6 +22,33 @@ def _has_evaluation(result: EngineResult, requested_scoring_id: str | None) -> b
             requested_scoring_id == result.scoring_id == "actual_discs" and result.source == "search"
             and any(isinstance(candidate, ExCandidate) for candidate in result.candidates)
         ))
+    )
+
+
+@lru_cache(maxsize=16)
+def _study_turn_moves(position: Position) -> tuple[Color | None, frozenset[Coordinate]]:
+    moves = legal_moves(position)
+    if moves:
+        return None, frozenset(move.coordinate for move in moves)
+    moves = legal_moves(position, opponent(position.side_to_move))
+    return position.side_to_move if moves else None, frozenset(move.coordinate for move in moves)
+
+
+def ex_all_candidates(position: Position, result: EngineResult) -> bool:
+    """Check the result covers one completed EX analysis iteration."""
+    if result.candidate_range not in (None, CandidateRange.ALL_CANDIDATES):
+        return False
+    passed, legal = _study_turn_moves(position)
+    legal_count = result.legal_count
+    if legal_count is None and result.candidate_range is None:
+        legal_count = len(legal)  # The format before EXAI did not record a count.
+    return (
+        result.passed is passed and legal_count == len(result.candidates) == len(legal)
+        and {candidate.move for candidate in result.candidates} == legal
+        and all(
+            not isinstance(candidate, ExCandidate) or candidate.depth == result.depth
+            for candidate in result.candidates
+        )
     )
 
 
@@ -43,6 +71,7 @@ class NodeEvaluation:
         return (
             self.node_id, self.position_hash, self.profile.fingerprint, self.requested_scoring_id,
             self.rules_id, asset, result.value_kind, result.scoring_id, result.source,
+            result.candidate_range, result.selective,
         )
 
 
@@ -115,12 +144,16 @@ class StudyAnalysis:
             return (
                 result.value_kind == "terminal_disc_difference" and result.scoring_id == "actual_discs"
                 and result.status == "complete" and result.bound == result.completeness == "exact"
+                and ex_all_candidates(node.position, result)
             )
         if config.scoring_id is not None and result.scoring_id != config.scoring_id:
             return False
         if config.profile.engine_id is EngineId.EX:
+            asset = ex_evaluation_asset(config.profile)
             return (config.profile.engine_version in EX_ENGINE_VERSIONS
-                    and entry.asset_id == "builtin" and result.asset_id in (None, "builtin"))
+                    and entry.asset_id == asset
+                    and (result.asset_id == asset or asset == "builtin" and result.asset_id is None)
+                    and ex_all_candidates(node.position, result))
         return active_asset is not None and entry.asset_id == result.asset_id == active_asset
 
     @staticmethod
@@ -128,8 +161,13 @@ class StudyAnalysis:
         if result.source == "rules":
             return True  # _can_reuse already verified the terminal result.
         if config.profile.engine_id is EngineId.EX:
-            if result.depth is None or result.depth <= 0:
+            if result.depth is None or result.depth <= 0 or not ex_all_candidates(node.position, result):
                 return False
+            if config.scoring_id == "wdl":
+                return (
+                    result.score in (-1, 0, 1) and result.value_kind == "win_draw_loss"
+                    and result.bound == result.completeness == "exact"
+                )
             return config.scoring_id != "actual_discs" or (
                 result.score is not None and result.value_kind == "exact_disc_difference"
                 and result.bound == result.completeness == "exact"
@@ -259,11 +297,19 @@ class StudyAnalysis:
             self._cursor = cursor
             self._revision = revision
 
+    def _migrate_for_search(self) -> None:
+        config = self.document.analysis_config
+        upgraded = config.for_new_search()
+        if upgraded != config:
+            self.document.set_analysis_config(upgraded)
+            self._sync()
+
     def start_current(self, *, retry_native: bool = False) -> bool:
         """Explicitly search the selected position even when a cached result exists."""
         self._sync()
         if self._current_stopping:
             return False
+        self._migrate_for_search()
         self._cancel_current(clear_reply=False)
         request = SearchRequest(**self._request_fields(SearchKind.ANALYSIS, self.document.selected_node))
         return self._start_current_when_ready(request, retry_native=retry_native)
@@ -294,6 +340,7 @@ class StudyAnalysis:
         self._sync()
         if self._full_stopping:
             return
+        self._migrate_for_search()
         self._cancel_full()
         self._issues.clear()
         config = self.document.analysis_config
@@ -366,6 +413,15 @@ class StudyAnalysis:
         self.evaluation_revision += 1
         return True
 
+    @staticmethod
+    def _check_candidate_scope(reply: SearchReply) -> SearchReply:
+        request, result = reply.request, reply.result
+        if (request.profile.engine_id is EngineId.EX and result is not None
+                and _has_evaluation(result, request.scoring_id)
+                and not ex_all_candidates(request.position, result)):
+            return SearchReply(request, "failed", error="The EX result does not cover all legal candidates.")
+        return reply
+
     def update(self) -> None:
         self._sync()
         if self._current_preparing is not None:
@@ -383,6 +439,7 @@ class StudyAnalysis:
                     if reply.status == "preempted" and not stopped:
                         self.start_current()
                     else:
+                        reply = self._check_candidate_scope(reply)
                         if reply.result is not None and reply.result.perspective is not request.side_to_move:
                             reply = SearchReply(request, "failed", error="The result has the wrong score perspective.")
                         if self._foreign_native_asset(reply):
@@ -401,6 +458,7 @@ class StudyAnalysis:
                 node = self.document.mainline[request.node_id]
                 if reply.request == request and request.matches(**self._request_fields(SearchKind.FULL_ANALYSIS, node)):
                     if stopped or reply.status != "preempted":
+                        reply = self._check_candidate_scope(reply)
                         if not stopped:
                             self._remaining.popleft()
                         recorded = self._record(reply)

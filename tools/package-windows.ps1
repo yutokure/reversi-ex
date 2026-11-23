@@ -11,7 +11,8 @@ param(
     [Parameter(Mandatory)] [System.Collections.IDictionary] $Dependencies,
     [Parameter(Mandatory)] [System.Collections.IDictionary] $NativeBinaries,
     [Parameter(Mandatory)] [System.Collections.IDictionary] $NativeAssets,
-    [Parameter(Mandatory)] [System.Collections.IDictionary] $FontAssets
+    [Parameter(Mandatory)] [System.Collections.IDictionary] $FontAssets,
+    [System.Collections.IDictionary] $ExVerification
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,7 +63,7 @@ foreach ($name in $FontAssets.Keys) { $expected["_internal/assets/fonts/$name"] 
 
 $generation = 'vendor/yu_roguelike_generation'
 $pack = Join-Path $App $generation
-$packFiles = @(Get-ChildItem -LiteralPath $pack -Recurse -File)
+$packFiles = @(Get-ChildItem -LiteralPath $pack -Recurse -File -Force)
 foreach ($file in $packFiles) {
     $relative = [IO.Path]::GetRelativePath($pack, $file.FullName).Replace('\', '/')
     $expected["_internal/$generation/$relative"] = (Get-FileHash -LiteralPath $file.FullName).Hash
@@ -72,7 +73,7 @@ foreach ($path in $expected.Keys) {
     if ($actual -ne $expected[$path]) { throw "Frozen bundle changed $path." }
 }
 
-$nativeFiles = (Get-ChildItem -LiteralPath (Join-Path $Runtime $native) -Recurse -File).Count
+$nativeFiles = (Get-ChildItem -LiteralPath (Join-Path $Runtime $native) -Recurse -File -Force).Count
 if ($nativeFiles -ne ($NativeBinaries.Count + $NativeAssets.Count)) {
     throw 'The bundle contains unexpected native files.'
 }
@@ -96,7 +97,8 @@ $manifest = [ordered]@{
     dependencies = $Dependencies
     files = [ordered]@{}
 }
-foreach ($file in Get-ChildItem -LiteralPath $Runtime -Recurse -File | Sort-Object FullName) {
+if ($null -ne $ExVerification) { $manifest.ex_verification = $ExVerification }
+foreach ($file in Get-ChildItem -LiteralPath $Runtime -Recurse -File -Force | Sort-Object FullName) {
     $relative = [IO.Path]::GetRelativePath($Runtime, $file.FullName).Replace('\', '/')
     $manifest.files[$relative] = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
 }

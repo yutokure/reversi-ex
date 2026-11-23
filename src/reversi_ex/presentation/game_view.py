@@ -15,7 +15,7 @@ from .board_view import board_preview, draw_board, draw_minimap, square_name
 from .editor import legacy_board_format_note
 from .table_view import (
     DIFFICULTY_LABELS, ENGINE_LABELS, SIDE, SIDE_LEFT, SIDE_RIGHT,
-    color_label, draw_compact_scores, draw_recent, draw_scores, evaluation_label, profile_label,
+    color_label, draw_compact_scores, draw_recent, draw_scores, evaluation_label, outcome_label, profile_label,
 )
 from .widgets import dialog_panel, panel
 
@@ -316,7 +316,9 @@ def _draw_analysis(surface: pygame.Surface, game: "GameUI", y: int) -> None:
 
     reply = game.analysis_reply
     result = reply.result if reply is not None else None
-    if result is None or result.value_kind == "uncomputed":
+    if result is None or (result.value_kind == "uncomputed" and (
+        not result.candidates or result.source == "fallback"
+    )):
         s.paragraph(surface, game.analysis_status, pygame.Rect(SIDE_LEFT, y + 56, 462, 70),
                     color=palette.NOTICE if reply is not None else palette.TEXT_MUTED)
         return
@@ -329,6 +331,8 @@ def _draw_analysis(surface: pygame.Surface, game: "GameUI", y: int) -> None:
         score = f"{value:+d} " + t("実石差・読み切った手順", "actual discs · resolved line")
     else:
         score = evaluation_label(s, result, value)
+        if result.value_kind == "ex_points":
+            score += t(" · 推定", " · Estimate")
     if value is not None:
         score = _bound_prefix(result.bound, flipped) + score
     s.text(surface, t(f"{perspective}視点  {score}", f"{perspective} view  {score}"), (SIDE_LEFT, y + 55),
@@ -347,11 +351,14 @@ def _draw_analysis(surface: pygame.Surface, game: "GameUI", y: int) -> None:
             unit = t("確定石差", "exact discs")
         else:
             unit = t("石", "discs") if evaluation.unit == "discs" else evaluation.unit
-        points = f"{coordinate}  {bound}{value:+d} {unit}"
+        points = (f"{coordinate}  {outcome_label(s, value)}" if evaluation.unit == "wdl"
+                  else f"{coordinate}  {bound}{value:+d} {unit}")
         s.button(surface, f"candidate-{index}", points, (x, y + 110, 146, 38),
                  lambda move=candidate.move: game.choose_candidate(move), enabled=game.in_study, selected=selected)
         if candidate.pv:
             pv = "  ".join(square_name(move) for move in candidate.pv[:3])
+            if len(candidate.pv) > 3 or evaluation.pv_complete is False:
+                pv += " …"
             s.text(surface, pv, (x + 5, y + 154), size=14, color=palette.TEXT_MUTED, width=140)
     if not game.in_study and result.candidates:
         s.text(surface, t("研究で候補を試せます", "Try these candidates in study"), (SIDE_LEFT, y + 184),

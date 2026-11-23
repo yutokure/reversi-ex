@@ -1,10 +1,16 @@
 """Shared engine results expressed from the original position's turn."""
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 from ..domain.board import Color, Coordinate
 
 EX_POINT_LIMIT = 8191
+
+
+class CandidateRange(StrEnum):
+    BEST_MOVE = "best_move"
+    ALL_CANDIDATES = "all_candidates"
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +29,7 @@ class ExCandidate(Candidate):
     depth: int
     bound: str | None
     completeness: str
+    pv_complete: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,3 +57,7 @@ class EngineResult:
     bound: str | None = None
     completeness: str | None = None
     asset_id: str | None = None
+    candidate_range: CandidateRange | None = None
+    legal_count: int | None = None
+    pv_complete: bool | None = None
+    selective: bool = False

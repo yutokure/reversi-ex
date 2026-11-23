@@ -31,8 +31,12 @@ def draw_graph(
         return plot.left + index * (plot.width - 1) // steps
 
     pygame.draw.line(surface, palette.EDGE, (plot.left, plot.centery), (plot.right, plot.centery))
-    for value, y in ((scale, plot.top), (0, plot.centery), (-scale, plot.bottom - 12)):
-        skin.text(surface, str(value), (plot.left - 5, y), size=12, align="topright", color=palette.TEXT_MUTED)
+    labels = (
+        (skin.language("勝", "Win"), skin.language("分", "Draw"), skin.language("負", "Loss"))
+        if series[0].unit == "wdl" else (str(scale), "0", str(-scale))
+    )
+    for label, y in zip(labels, (plot.top, plot.centery, plot.bottom - 12)):
+        skin.text(surface, label, (plot.left - 5, y), size=12, align="topright", color=palette.TEXT_MUTED)
     if selected < node_count:
         cursor = graph_x(selected)
         pygame.draw.line(surface, palette.TEXT_MUTED, (cursor, plot.top), (cursor, plot.bottom))

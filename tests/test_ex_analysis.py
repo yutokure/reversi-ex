@@ -6,6 +6,7 @@ import unittest
 
 from reversi_ex.ai.native import NativeCandidate, NativeResult
 from reversi_ex.ai.profiles import resolve_profile
+from reversi_ex.ai.result import CandidateRange
 from reversi_ex.ai.runtime import RULES_ID
 from reversi_ex.ai.search import search_ex
 from reversi_ex.analysis.export import export_analysis_csv
@@ -14,6 +15,7 @@ from reversi_ex.analysis.study_analysis import NodeEvaluation
 from reversi_ex.application.match import MatchSession
 from reversi_ex.domain import Cell, Victory, initial_position, legal_moves
 from reversi_ex.storage.legacy_board import parse_legacy_board
+from reversi_ex.storage.study_records import load_study_analysis, save_study_analysis
 from reversi_ex.study import StudyDocument
 
 
@@ -25,6 +27,33 @@ def _evaluation(node, profile):
 
 
 class ExAnalysisTest(unittest.TestCase):
+    def test_wdl_has_its_own_scale_and_pv_quality_in_cache_csv_and_graph(self):
+        position = parse_legacy_board(".WB#\n####\n####\n####", side_to_move=Cell.WHITE, victory=Victory.LEAST)
+        document = StudyDocument(position)
+        profile = resolve_profile("ex", "very_hard")
+        result = search_ex(position, profile, scoring_id="wdl")
+        self.assertEqual((result.value_kind, result.score, result.bound, result.completeness, result.passed),
+                         ("win_draw_loss", 1, "exact", "exact", Cell.WHITE))
+        self.assertEqual((result.candidate_range, result.legal_count), (CandidateRange.ALL_CANDIDATES, 1))
+        self.assertEqual(result.asset_id, "ex-v3-geometry-1")
+        entry = NodeEvaluation(0, position.position_hash, profile, "wdl", RULES_ID, result.asset_id, result)
+        with TemporaryDirectory() as directory:
+            cache = Path(directory) / "analysis.json"
+            save_study_analysis(cache, document, (entry,))
+            self.assertEqual(load_study_analysis(cache, document), (entry,))
+            path = Path(directory) / "analysis.csv"
+            export_analysis_csv(path, document, (entry,), view=Cell.BLACK)
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                rows = tuple(csv.DictReader(stream))
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(
+                (row["unit"], row["value"], row["candidate_range"], row["legal_move_count"], row["pv_complete"]),
+                ("wdl", "-1", CandidateRange.ALL_CANDIDATES, "1", "True"),
+            )
+        series, = evaluation_series(document, (entry,), view=Cell.BLACK)
+        self.assertEqual((series.unit, series.points[0].value), ("wdl", -1))
+
     def test_native_estimates_remain_comparable_under_level_and_time_results(self):
         position = initial_position()
         session = MatchSession("native-improvement", position)

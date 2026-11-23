@@ -3,11 +3,12 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 
+from reversi_ex.ai.profiles import EngineId
 from reversi_ex.ai.result import Candidate, EngineResult, ExCandidate
 from reversi_ex.domain import Cell, Color, IllegalMove, Position, Victory, apply_move, resolve_turn
 from reversi_ex.study import StudyDocument
 
-from .study_analysis import NodeEvaluation
+from .study_analysis import NodeEvaluation, ex_all_candidates
 
 
 _UNITS = {
@@ -16,6 +17,7 @@ _UNITS = {
     "exact_disc_difference": "discs",
     "confirmed_disc_difference": "discs",
     "terminal_disc_difference": "discs",
+    "win_draw_loss": "wdl",
 }
 
 
@@ -44,6 +46,8 @@ class CandidateEvaluation:
     asset_id: str | None
     mpc_percent: float | None
     pv_sources: tuple[str, ...]
+    pv_complete: bool | None
+    selective: bool
 
 
 def candidate_evaluation(result: EngineResult, candidate: Candidate) -> CandidateEvaluation:
@@ -64,6 +68,8 @@ def candidate_evaluation(result: EngineResult, candidate: Candidate) -> Candidat
         asset_id=getattr(candidate, "asset_id", result.asset_id),
         mpc_percent=getattr(candidate, "mpc_percent", getattr(result, "mpc_percent", None)),
         pv_sources=getattr(candidate, "pv_sources", (source,) * len(candidate.pv)),
+        pv_complete=getattr(candidate, "pv_complete", None),
+        selective=result.selective,
     )
 
 
@@ -100,9 +106,16 @@ def legal_candidates(position: Position, result: EngineResult) -> tuple[Candidat
                     if turn_after.result is not None:
                         raise IllegalMove("PV continues beyond the end of the game.")
                     after, _ = apply_move(turn_after.position, move)
+                if (isinstance(candidate, ExCandidate) and candidate.pv_complete is True
+                        and len(pv) != candidate.depth and resolve_turn(after).result is None):
+                    raise IllegalMove("A complete PV must reach the search horizon or game end.")
             except IllegalMove:
                 extra = {"pv_sources": ()} if hasattr(candidate, "pv_sources") else {}
+                if isinstance(candidate, ExCandidate) and candidate.pv_complete is not None:
+                    extra["pv_complete"] = False
                 candidate = replace(candidate, pv=(), **extra)
+        elif isinstance(candidate, ExCandidate) and candidate.pv_complete is True:
+            candidate = replace(candidate, pv_complete=False)
         candidates.append(candidate)
     return tuple(candidates)
 
@@ -174,11 +187,14 @@ def improvements(document: StudyDocument, evaluations: tuple[NodeEvaluation, ...
         if (
             played is None or result.bound not in ("exact", "unreported") or result.source != "search"
             or result.depth is None or result.score is None or result.value_kind not in _UNITS
+            or score_unit(result) == "wdl"
             or not getattr(result, "all_candidates", True)
         ):
             continue
         node = line[entry.node_id]
         if entry.position_hash != node.position.position_hash:
+            continue
+        if entry.profile.engine_id is EngineId.EX and not ex_all_candidates(node.position, result):
             continue
         candidates = legal_candidates(node.position, result)
         if not candidates or candidates[0].move != result.candidates[0].move or candidates[0].score != result.score:

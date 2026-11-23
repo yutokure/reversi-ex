@@ -4,8 +4,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from reversi_ex.ai.native import NativeResult
-from reversi_ex.ai.profiles import resolve_profile
-from reversi_ex.ai.result import Candidate, EngineResult, ExCandidate
+from reversi_ex.ai.profiles import ex_evaluation_asset, legacy_ex_profile, resolve_profile
+from reversi_ex.ai.result import Candidate, CandidateRange, EngineResult, ExCandidate
 from reversi_ex.ai.runtime import RULES_ID, SearchKind, SearchReply
 from reversi_ex.analysis import StudyAnalysis
 from reversi_ex.analysis.export import export_analysis_csv
@@ -429,6 +429,49 @@ class StudyAnalysisTest(unittest.TestCase):
         self.assertTrue(self.analysis.start_current())
         self.assertEqual(self.runtime.submitted[-1].kind, SearchKind.ANALYSIS)
         self.assertEqual(self.analysis.evaluations, (*incompatible, entry))
+
+    def test_best_move_and_wrong_candidate_count_are_not_full_research(self):
+        node = self.study.mainline[0]
+        self.study.select_node(node.node_id)
+        original = result_for(node.position)
+        partial = replace(original, candidates=original.candidates[:1], legal_count=len(original.candidates))
+        for candidate_range in (CandidateRange.BEST_MOVE, CandidateRange.ALL_CANDIDATES, None):
+            with self.subTest(candidate_range=candidate_range):
+                result = replace(partial, candidate_range=candidate_range)
+                entry = NodeEvaluation(0, node.position.position_hash, self.profile, None, RULES_ID, "builtin", result)
+                runtime = RecordedRuntime()
+                analysis = StudyAnalysis(self.study, runtime)
+                analysis.restore((entry,))
+                self.assertIsNone(analysis.selected_evaluation())
+                analysis.start_full()
+                request = runtime.submitted[0]
+                self.assertEqual((request.node_id, request.candidate_range), (0, CandidateRange.ALL_CANDIDATES))
+                runtime.replies[request.job_id] = SearchReply(request, result.status, result)
+                analysis.update()
+                self.assertEqual(analysis.progress, (0, 3))
+                self.assertEqual(analysis.issues[0].status, "failed")
+
+    def test_legacy_result_keeps_its_series_when_research_recomputes(self):
+        node = self.study.selected_node
+        old = replace(legacy_ex_profile("very_hard", engine_version="ex-v2"), budget_ms=1745)
+        self.study.set_analysis_profile(old)
+        result = replace(result_for(node.position), scoring_id="ex_pt_v2_most")
+        entry = NodeEvaluation(node.node_id, node.position.position_hash, old, None, RULES_ID, "builtin", result)
+        self.analysis.restore((entry,))
+        self.assertEqual(self.analysis.selected_evaluation(), entry)
+        self.assertTrue(self.analysis.start_current())
+        request = self.runtime.submitted[-1]
+        self.assertEqual((request.profile.budget_ms, request.profile.engine_version, request.candidate_range),
+                         (1745, resolve_profile("ex", "very_hard").engine_version, CandidateRange.ALL_CANDIDATES))
+        upgraded = replace(result, candidate_range=CandidateRange.ALL_CANDIDATES,
+                           legal_count=len(result.candidates), scoring_id="ex_pt_v3_most",
+                           asset_id=ex_evaluation_asset(request.profile))
+        self.runtime.replies[request.job_id] = SearchReply(request, upgraded.status, upgraded)
+        self.analysis.update()
+        historic, current = self.analysis.evaluations
+        self.assertEqual(historic, entry)
+        self.assertEqual(self.analysis.selected_evaluation(), current)
+        self.assertEqual(len(evaluation_series(self.study, (historic, current))), 2)
 
     def test_native_result_without_asset_id_stays_unverified_even_with_an_expected_id(self):
         config = AnalysisConfig.choose("egaroucid", "easy", visible=True)
