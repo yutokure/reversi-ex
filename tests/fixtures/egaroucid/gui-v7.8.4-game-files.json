@@ -1,0 +1,68 @@
+﻿{
+  "4": {
+    "black_time_msec": 0,
+    "board_opponent": 68853694464,
+    "board_player": 34628173824,
+    "is_random_generated_position": false,
+    "level": -1,
+    "next_policy": 26,
+    "player": 0,
+    "policy": -1,
+    "value": 100000000,
+    "white_time_msec": 0
+  },
+  "5": {
+    "black_time_msec": 0,
+    "board_opponent": 34829500416,
+    "board_player": 68719476736,
+    "is_random_generated_position": false,
+    "level": -1,
+    "next_policy": 20,
+    "player": 1,
+    "policy": 26,
+    "value": 100000000,
+    "white_time_msec": 0
+  },
+  "6": {
+    "black_time_msec": 0,
+    "board_opponent": 68988960768,
+    "board_player": 34561064960,
+    "is_random_generated_position": false,
+    "level": -1,
+    "next_policy": 45,
+    "player": 0,
+    "policy": 20,
+    "value": 100000000,
+    "white_time_msec": 0
+  },
+  "7": {
+    "black_time_msec": 0,
+    "board_opponent": 35287652630528,
+    "board_player": 269484032,
+    "is_random_generated_position": false,
+    "level": -1,
+    "next_policy": 44,
+    "player": 1,
+    "policy": 45,
+    "value": 100000000,
+    "white_time_msec": 0
+  },
+  "8": {
+    "black_time_msec": 0,
+    "board_opponent": 17661175005184,
+    "board_player": 35218933153792,
+    "is_random_generated_position": false,
+    "level": -1,
+    "next_policy": -1,
+    "player": 0,
+    "policy": 44,
+    "value": 100000000,
+    "white_time_msec": 0
+  },
+  "black_discs": -1,
+  "black_player": "Black 日本語",
+  "date": "2000-01-02",
+  "memo": "memo, comma\n日本語と中文",
+  "white_discs": -1,
+  "white_player": "White 中文"
+}

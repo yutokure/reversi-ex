@@ -1,0 +1,2 @@
+# Preserve the upstream license bytes, including its existing whitespace.
+OFL.txt text eol=lf -whitespace

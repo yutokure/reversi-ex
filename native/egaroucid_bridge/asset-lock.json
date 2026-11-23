@@ -1,0 +1,14 @@
+{
+  "upstream": {
+    "repository": "https://github.com/Nyanyan/Egaroucid",
+    "release": "console_v7.8.2",
+    "commit": "0c1b84ef12829b68b6d178deb35e2630e7ab5a18",
+    "source_license": "GPL-3.0-or-later"
+  },
+  "assets": {
+    "resources/eval.egev2": "0a8acbcbc23067933627f1bcc83c3f7ae6b7ff3e603d174a3364271fcaeeef2f",
+    "resources/eval_move_ordering_end.egev": "bd908885e8bb85e72a9be2b0399f8ca52ed40a138bcaaecca3d13710945b9a93",
+    "resources/book.egbk3": "5eb91a80d427e5824c4e5ee1cf75ad551c41e30af8167ce6ef0a63f6cbc79a2c",
+    "resources/hash/hash25.eghs": "66f2a6828037b27aff883ed45ce3b499aa653727789d1d2ef65f1bd3f42fda3c"
+  }
+}

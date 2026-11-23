@@ -1,0 +1,3570 @@
+{
+  "schemaVersion": 1,
+  "reference": {
+    "repository": "yutokure/yu-roguelike",
+    "commit": "465c38e74a9cd9450c31bc2f9a09e75082e7ff6f",
+    "manifest": "dungeontypes/manifest.json.js",
+    "registry": "main.js",
+    "consumer": "games/exothello.js"
+  },
+  "profile": "normalMixed",
+  "counts": {
+    "manifestEntries": 62,
+    "addonDefinitions": 447,
+    "standardCandidates": 13,
+    "addonCandidates": 443,
+    "duplicateIds": 4,
+    "candidates": 456,
+    "tickets": 4309
+  },
+  "manifestEntries": [
+    {
+      "id": "lava_pack",
+      "sourcePath": "dungeontypes/lava_caves.js",
+      "definitions": 1
+    },
+    {
+      "id": "ring_city_pack",
+      "sourcePath": "dungeontypes/ring_city.js",
+      "definitions": 1
+    },
+    {
+      "id": "grand_medieval_city_pack",
+      "sourcePath": "dungeontypes/grand_medieval_city.js",
+      "definitions": 4
+    },
+    {
+      "id": "medieval_stronghold_pack",
+      "sourcePath": "dungeontypes/medieval_stronghold.js",
+      "definitions": 1
+    },
+    {
+      "id": "icy_caverns_pack",
+      "sourcePath": "dungeontypes/icy_caverns.js",
+      "definitions": 1
+    },
+    {
+      "id": "serpentine_pack",
+      "sourcePath": "dungeontypes/serpentine_river.js",
+      "definitions": 1
+    },
+    {
+      "id": "ruins_pack",
+      "sourcePath": "dungeontypes/overgrown_ruins.js",
+      "definitions": 1
+    },
+    {
+      "id": "geometric_pack",
+      "sourcePath": "dungeontypes/geometric_structures.js",
+      "definitions": 10
+    },
+    {
+      "id": "corridor_pack",
+      "sourcePath": "dungeontypes/corridor_patterns.js",
+      "definitions": 7
+    },
+    {
+      "id": "wide_maze_variations_pack",
+      "sourcePath": "dungeontypes/wide_maze_variations_pack.js",
+      "definitions": 10
+    },
+    {
+      "id": "skyward_pack",
+      "sourcePath": "dungeontypes/skyward_bastions.js",
+      "definitions": 1
+    },
+    {
+      "id": "fungal_pack",
+      "sourcePath": "dungeontypes/fungal_bloom.js",
+      "definitions": 1
+    },
+    {
+      "id": "clockwork_pack",
+      "sourcePath": "dungeontypes/clockwork_labyrinth.js",
+      "definitions": 1
+    },
+    {
+      "id": "tidal_pack",
+      "sourcePath": "dungeontypes/tidal_catacombs.js",
+      "definitions": 1
+    },
+    {
+      "id": "prison_pack",
+      "sourcePath": "dungeontypes/underground_prison.js",
+      "definitions": 1
+    },
+    {
+      "id": "fairytale_wonderlands_pack",
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "definitions": 20
+    },
+    {
+      "id": "forest_pack",
+      "sourcePath": "dungeontypes/forest_caverns.js",
+      "definitions": 1
+    },
+    {
+      "id": "shore_pack",
+      "sourcePath": "dungeontypes/beach_shore.js",
+      "definitions": 1
+    },
+    {
+      "id": "desert_pack",
+      "sourcePath": "dungeontypes/desert_field.js",
+      "definitions": 1
+    },
+    {
+      "id": "bog_pack",
+      "sourcePath": "dungeontypes/poison_bogs.js",
+      "definitions": 1
+    },
+    {
+      "id": "bomb_pack",
+      "sourcePath": "dungeontypes/bomb_fields.js",
+      "definitions": 3
+    },
+    {
+      "id": "shadowed_caverns_pack",
+      "sourcePath": "dungeontypes/dark_caverns.js",
+      "definitions": 1
+    },
+    {
+      "id": "sandstorm_dunes_pack",
+      "sourcePath": "dungeontypes/sandstorm_desert.js",
+      "definitions": 1
+    },
+    {
+      "id": "sun_kings_necropolis_pack",
+      "sourcePath": "dungeontypes/egyptian_sun_kings.js",
+      "definitions": 3
+    },
+    {
+      "id": "irradiated_plains_pack",
+      "sourcePath": "dungeontypes/irradiated_plains.js",
+      "definitions": 1
+    },
+    {
+      "id": "conveyor_foundry_pack",
+      "sourcePath": "dungeontypes/conveyor_foundry.js",
+      "definitions": 1
+    },
+    {
+      "id": "oneway_labyrinth_pack",
+      "sourcePath": "dungeontypes/oneway_labyrinth.js",
+      "definitions": 1
+    },
+    {
+      "id": "axis_gallery_pack",
+      "sourcePath": "dungeontypes/axis_gallery.js",
+      "definitions": 1
+    },
+    {
+      "id": "fantasical-sci-fi-dream-pack",
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "definitions": 40
+    },
+    {
+      "id": "luminescent_glade_pack",
+      "sourcePath": "dungeontypes/luminescent_glade.js",
+      "definitions": 1
+    },
+    {
+      "id": "coral_garden_pack",
+      "sourcePath": "dungeontypes/coral_garden.js",
+      "definitions": 1
+    },
+    {
+      "id": "amber_marsh_pack",
+      "sourcePath": "dungeontypes/amber_marsh.js",
+      "definitions": 1
+    },
+    {
+      "id": "bamboo_hollows_pack",
+      "sourcePath": "dungeontypes/bamboo_hollows.js",
+      "definitions": 1
+    },
+    {
+      "id": "starlit_canopy_pack",
+      "sourcePath": "dungeontypes/starlit_canopy.js",
+      "definitions": 1
+    },
+    {
+      "id": "prismatic_stalactites_pack",
+      "sourcePath": "dungeontypes/prismatic_stalactites.js",
+      "definitions": 1
+    },
+    {
+      "id": "churning_karst_pack",
+      "sourcePath": "dungeontypes/churning_karst.js",
+      "definitions": 1
+    },
+    {
+      "id": "echo_vaults_pack",
+      "sourcePath": "dungeontypes/echo_vaults.js",
+      "definitions": 1
+    },
+    {
+      "id": "emberglass_caverns_pack",
+      "sourcePath": "dungeontypes/emberglass_caverns.js",
+      "definitions": 1
+    },
+    {
+      "id": "abyssal_whorl_pack",
+      "sourcePath": "dungeontypes/abyssal_whorl.js",
+      "definitions": 1
+    },
+    {
+      "id": "ruined_labyrinth_pack",
+      "sourcePath": "dungeontypes/ruined_labyrinth.js",
+      "definitions": 1
+    },
+    {
+      "id": "ancient_enigma_pack",
+      "sourcePath": "dungeontypes/ancient_enigma.js",
+      "definitions": 3
+    },
+    {
+      "id": "sf_expansion_pack",
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "definitions": 53
+    },
+    {
+      "id": "modern_metropolis_pack",
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "definitions": 25
+    },
+    {
+      "id": "star_wars_galactic_saga",
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "definitions": 15
+    },
+    {
+      "id": "celestial_dynasty_pack",
+      "sourcePath": "dungeontypes/celestial_dynasty.js",
+      "definitions": 13
+    },
+    {
+      "id": "neo_research_arcology_pack",
+      "sourcePath": "dungeontypes/neo_research_arcology.js",
+      "definitions": 7
+    },
+    {
+      "id": "skyrim_nordic_legends_pack",
+      "sourcePath": "dungeontypes/skyrim_nordic_legends.js",
+      "definitions": 8
+    },
+    {
+      "id": "horror_expansion_pack",
+      "sourcePath": "dungeontypes/horror_expansion.js",
+      "definitions": 9
+    },
+    {
+      "id": "classic_jrpg_legends_pack",
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "definitions": 17
+    },
+    {
+      "id": "traditional_japan_expansion_pack",
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "definitions": 22
+    },
+    {
+      "id": "arabian_legends_pack",
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "definitions": 16
+    },
+    {
+      "id": "nature_expansion_pack",
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "definitions": 17
+    },
+    {
+      "id": "multicolor_plains_pack",
+      "sourcePath": "dungeontypes/plains_variations_pack.js",
+      "definitions": 9
+    },
+    {
+      "id": "western_frontier_pack",
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "definitions": 15
+    },
+    {
+      "id": "paddy_azemichi_pack",
+      "sourcePath": "dungeontypes/paddy_field_paths.js",
+      "definitions": 1
+    },
+    {
+      "id": "natural_roadways_pack",
+      "sourcePath": "dungeontypes/natural_roadways_pack.js",
+      "definitions": 2
+    },
+    {
+      "id": "enchanted_forest_realms_pack",
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "definitions": 11
+    },
+    {
+      "id": "biome_convergence_megapack",
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "definitions": 16
+    },
+    {
+      "id": "retro_overworld_pack",
+      "sourcePath": "dungeontypes/retro_overworld_pack.js",
+      "definitions": 1
+    },
+    {
+      "id": "abstract_spectrum_pack",
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "definitions": 40
+    },
+    {
+      "id": "visceral_crimescene_pack",
+      "sourcePath": "dungeontypes/visceral_crimescene_pack.js",
+      "definitions": 10
+    },
+    {
+      "id": "noise_interference_pack",
+      "sourcePath": "dungeontypes/noise_interference_pack.js",
+      "definitions": 8
+    }
+  ],
+  "candidates": [
+    {
+      "id": "field",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "cave",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "maze",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "rooms",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "single-room",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "circle",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "circle-rooms",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "narrow-maze",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "wide-maze",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "imperfect-maze",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "snake",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "grid",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "open-space",
+      "tickets": 1,
+      "sourcePath": "main.js"
+    },
+    {
+      "id": "lava-caves",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/lava_caves.js",
+      "addonId": "lava_pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "ring-city",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/ring_city.js",
+      "addonId": "ring_city_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "grand-medieval-city",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/grand_medieval_city.js",
+      "addonId": "grand_medieval_city_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "grand-medieval-city-canals",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/grand_medieval_city.js",
+      "addonId": "grand_medieval_city_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "grand-medieval-city-hill",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/grand_medieval_city.js",
+      "addonId": "grand_medieval_city_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "grand-medieval-city-markets",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/grand_medieval_city.js",
+      "addonId": "grand_medieval_city_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "medieval-stronghold",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/medieval_stronghold.js",
+      "addonId": "medieval_stronghold_pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "icy-caverns",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/icy_caverns.js",
+      "addonId": "icy_caverns_pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "serpentine-river",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/serpentine_river.js",
+      "addonId": "serpentine_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "overgrown-ruins",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/overgrown_ruins.js",
+      "addonId": "ruins_pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "ring-linked-rooms",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/geometric_structures.js",
+      "addonId": "geometric_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "hex-lattice-rooms",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/geometric_structures.js",
+      "addonId": "geometric_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "bubble-rooms",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/geometric_structures.js",
+      "addonId": "geometric_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "spiral-room",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/geometric_structures.js",
+      "addonId": "geometric_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "circular-tower",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/geometric_structures.js",
+      "addonId": "geometric_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "square-tower",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/geometric_structures.js",
+      "addonId": "geometric_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "diamond-room",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/geometric_structures.js",
+      "addonId": "geometric_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "triangle-room",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/geometric_structures.js",
+      "addonId": "geometric_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "structure-mosaic",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/geometric_structures.js",
+      "addonId": "geometric_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "geo-fixed-labyrinth",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/geometric_structures.js",
+      "addonId": "geometric_pack",
+      "normalMixed": 0.25
+    },
+    {
+      "id": "crossroads-3wide",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/corridor_patterns.js",
+      "addonId": "corridor_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "horizontal-stripes",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/corridor_patterns.js",
+      "addonId": "corridor_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "vertical-stripes",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/corridor_patterns.js",
+      "addonId": "corridor_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "perforated-grid",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/corridor_patterns.js",
+      "addonId": "corridor_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "ladder-room",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/corridor_patterns.js",
+      "addonId": "corridor_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "branching-corridors-narrow",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/corridor_patterns.js",
+      "addonId": "corridor_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "branching-corridors-thick",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/corridor_patterns.js",
+      "addonId": "corridor_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "subterranean-aqueduct",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/wide_maze_variations_pack.js",
+      "addonId": "wide_maze_variations_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "abandoned-mine",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/wide_maze_variations_pack.js",
+      "addonId": "wide_maze_variations_pack",
+      "normalMixed": 0.42
+    },
+    {
+      "id": "demon-lord-citadel",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/wide_maze_variations_pack.js",
+      "addonId": "wide_maze_variations_pack",
+      "normalMixed": 0.38
+    },
+    {
+      "id": "moss-clad-ruins",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/wide_maze_variations_pack.js",
+      "addonId": "wide_maze_variations_pack",
+      "normalMixed": 0.44
+    },
+    {
+      "id": "deep-mineworks",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/wide_maze_variations_pack.js",
+      "addonId": "wide_maze_variations_pack",
+      "normalMixed": 0.43
+    },
+    {
+      "id": "ember-forge-labyrinth",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/wide_maze_variations_pack.js",
+      "addonId": "wide_maze_variations_pack",
+      "normalMixed": 0.39
+    },
+    {
+      "id": "crystal-echo-maze",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/wide_maze_variations_pack.js",
+      "addonId": "wide_maze_variations_pack",
+      "normalMixed": 0.41
+    },
+    {
+      "id": "sandstone-terraces",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/wide_maze_variations_pack.js",
+      "addonId": "wide_maze_variations_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "obsidian-catacombs",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/wide_maze_variations_pack.js",
+      "addonId": "wide_maze_variations_pack",
+      "normalMixed": 0.36
+    },
+    {
+      "id": "twilight-garden-maze",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/wide_maze_variations_pack.js",
+      "addonId": "wide_maze_variations_pack",
+      "normalMixed": 0.43
+    },
+    {
+      "id": "skyward-bastions",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/skyward_bastions.js",
+      "addonId": "skyward_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "fungal-bloom",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/fungal_bloom.js",
+      "addonId": "fungal_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "clockwork-labyrinth",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/clockwork_labyrinth.js",
+      "addonId": "clockwork_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "tidal-catacombs",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/tidal_catacombs.js",
+      "addonId": "tidal_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "underground-prison",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/underground_prison.js",
+      "addonId": "prison_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "glimmering-meadow",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "moonlit-pumpkin-festival",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "candy-ribbon-caverns",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "crystalline-rose-palace",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "enchanted-library-maze",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "whispering-willow-lanes",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "snowflake-carousel",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "toybox-clocktower",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "rainbow-fairy-circle",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "starlit-carriageway",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "bubble-tea-grotto",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "marshmallow-bastion",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "dreamcatcher-gallery",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "pastel-moss-garden",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "cloudlace-boulevard",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "peppermint-spiral-grove",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "lantern-river-mosaic",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "gingerbread-fortress",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "lullaby-lilypad-lagoon",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "aurora-petal-cathedral",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/fairytale_wonderlands_pack.js",
+      "addonId": "fairytale_wonderlands_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "verdant-forest",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/forest_caverns.js",
+      "addonId": "forest_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "sunlit-shore",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/beach_shore.js",
+      "addonId": "shore_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "scorched-desert",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/desert_field.js",
+      "addonId": "desert_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "toxic-boglands",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/poison_bogs.js",
+      "addonId": "bog_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "minefield-expanse",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/bomb_fields.js",
+      "addonId": "bomb_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "shrapnel-barracks",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/bomb_fields.js",
+      "addonId": "bomb_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "fuse-labyrinth",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/bomb_fields.js",
+      "addonId": "bomb_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "shadowed-caverns",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/dark_caverns.js",
+      "addonId": "shadowed_caverns_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "sandstorm-dunes",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sandstorm_desert.js",
+      "addonId": "sandstorm_dunes_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "sun-kings-processional",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/egyptian_sun_kings.js",
+      "addonId": "sun_kings_necropolis_pack",
+      "normalMixed": 0.25
+    },
+    {
+      "id": "sun-kings-terraced-courts",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/egyptian_sun_kings.js",
+      "addonId": "sun_kings_necropolis_pack",
+      "normalMixed": 0.28
+    },
+    {
+      "id": "sun-kings-sunken-sanctum",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/egyptian_sun_kings.js",
+      "addonId": "sun_kings_necropolis_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "irradiated-plains",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/irradiated_plains.js",
+      "addonId": "irradiated_plains_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "conveyor-foundry",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/conveyor_foundry.js",
+      "addonId": "conveyor_foundry_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "oneway-labyrinth",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/oneway_labyrinth.js",
+      "addonId": "oneway_labyrinth_pack",
+      "normalMixed": 0.25
+    },
+    {
+      "id": "axis-gallery",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/axis_gallery.js",
+      "addonId": "axis_gallery_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "prismatic-cities",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "neon-orbitarium",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.58
+    },
+    {
+      "id": "lucid-reef",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "chrono-forge",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.52
+    },
+    {
+      "id": "dreamway-spirals",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.52
+    },
+    {
+      "id": "astral-symbiosis",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "mirrored-citadel",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "biotech-sanctum",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.58
+    },
+    {
+      "id": "vaporwave-transit",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.54
+    },
+    {
+      "id": "abyssal-aurora",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.48
+    },
+    {
+      "id": "quantum-dunes",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.57
+    },
+    {
+      "id": "chrono-mirage",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.53
+    },
+    {
+      "id": "spectral-archive",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.49
+    },
+    {
+      "id": "dream-mesa",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "starlit-workshop",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "orbital-rainforest",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.59
+    },
+    {
+      "id": "hypercube-agora",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.52
+    },
+    {
+      "id": "chrono-tide-forge",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "stellar-bloom",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "cosmic-labyrinth",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "luminal-cascade",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.56
+    },
+    {
+      "id": "mythic-overpass",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.61
+    },
+    {
+      "id": "ethereal-forge",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.53
+    },
+    {
+      "id": "holo-marsh",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.58
+    },
+    {
+      "id": "dream-parliament",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "warp-gondola",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.62
+    },
+    {
+      "id": "chrono-sanctuary",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.51
+    },
+    {
+      "id": "nebula-ducts",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.58
+    },
+    {
+      "id": "singularity-canopy",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.59
+    },
+    {
+      "id": "chrono-pulse-transit",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.61
+    },
+    {
+      "id": "aurora-manufactorum",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.64
+    },
+    {
+      "id": "dream-turbine-gardens",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.52
+    },
+    {
+      "id": "prism-oracle-vault",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.56
+    },
+    {
+      "id": "nebular-cascade-plaza",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.54
+    },
+    {
+      "id": "astral-chorus-wells",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "mirrored-spire-sanctum",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.57
+    },
+    {
+      "id": "techno-sylvan-helix",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.58
+    },
+    {
+      "id": "chrono-rift-tramway",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "voidglass-estuary",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.53
+    },
+    {
+      "id": "harmonic-dream-artery",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/FantasicalAndSci-fiAndDremerPack.js",
+      "addonId": "fantasical-sci-fi-dream-pack",
+      "normalMixed": 0.62
+    },
+    {
+      "id": "luminescent-glade",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/luminescent_glade.js",
+      "addonId": "luminescent_glade_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "coral-garden",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/coral_garden.js",
+      "addonId": "coral_garden_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "amber-marsh",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/amber_marsh.js",
+      "addonId": "amber_marsh_pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "bamboo-hollows",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/bamboo_hollows.js",
+      "addonId": "bamboo_hollows_pack",
+      "normalMixed": 0.48
+    },
+    {
+      "id": "starlit-canopy",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/starlit_canopy.js",
+      "addonId": "starlit_canopy_pack",
+      "normalMixed": 0.42
+    },
+    {
+      "id": "prismatic-stalactites",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/prismatic_stalactites.js",
+      "addonId": "prismatic_stalactites_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "churning-karst",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/churning_karst.js",
+      "addonId": "churning_karst_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "echo-vaults",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/echo_vaults.js",
+      "addonId": "echo_vaults_pack",
+      "normalMixed": 0.48
+    },
+    {
+      "id": "emberglass-caverns",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/emberglass_caverns.js",
+      "addonId": "emberglass_caverns_pack",
+      "normalMixed": 0.42
+    },
+    {
+      "id": "abyssal-whorl",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/abyssal_whorl.js",
+      "addonId": "abyssal_whorl_pack",
+      "normalMixed": 0.43
+    },
+    {
+      "id": "ruined-labyrinth",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/ruined_labyrinth.js",
+      "addonId": "ruined_labyrinth_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "ancient-enigma-strata",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/ancient_enigma.js",
+      "addonId": "ancient_enigma_pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "ancient-enigma-crypt",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/ancient_enigma.js",
+      "addonId": "ancient_enigma_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "ancient-enigma-aquifer",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/ancient_enigma.js",
+      "addonId": "ancient_enigma_pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "spaceship_core",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "spaceship_hab",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.25
+    },
+    {
+      "id": "spaceship_dock",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "spaceship_ai",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.2
+    },
+    {
+      "id": "spaceship_medbay",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.22
+    },
+    {
+      "id": "spaceship_engineering",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.28
+    },
+    {
+      "id": "cyber_grid",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "cyber_vault",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.25
+    },
+    {
+      "id": "cyber_glitch",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.15
+    },
+    {
+      "id": "cyber_stream",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "cyber_forum",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.28
+    },
+    {
+      "id": "cyber_subroutine",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.32
+    },
+    {
+      "id": "future_plaza",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "future_industrial",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "future_sky",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.25
+    },
+    {
+      "id": "future_core",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.2
+    },
+    {
+      "id": "future_residential",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.32
+    },
+    {
+      "id": "future_underworks",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.26
+    },
+    {
+      "id": "orbital_ring",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "orbital_lab",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.25
+    },
+    {
+      "id": "orbital_armory",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.2
+    },
+    {
+      "id": "orbital_greenhouse",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.22
+    },
+    {
+      "id": "orbital_command",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.18
+    },
+    {
+      "id": "quantum_reactor",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.2
+    },
+    {
+      "id": "quantum_archive",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.15
+    },
+    {
+      "id": "quantum_void",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.1
+    },
+    {
+      "id": "quantum_prism",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.18
+    },
+    {
+      "id": "chrono_station",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.16
+    },
+    {
+      "id": "chrono_loop",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.14
+    },
+    {
+      "id": "xeno_jungle",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.28
+    },
+    {
+      "id": "xeno_crystal",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.22
+    },
+    {
+      "id": "xeno_ruins",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.24
+    },
+    {
+      "id": "xeno_tide",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.2
+    },
+    {
+      "id": "xeno_desert",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.26
+    },
+    {
+      "id": "colony_foundry",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "colony_spire",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.18
+    },
+    {
+      "id": "colony_commons",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.34
+    },
+    {
+      "id": "colony_reactor",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.22
+    },
+    {
+      "id": "spaceship_warp",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.18
+    },
+    {
+      "id": "spaceship_observatory",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.2
+    },
+    {
+      "id": "cyber_arena",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.26
+    },
+    {
+      "id": "cyber_mirror",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.21
+    },
+    {
+      "id": "future_metro",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.33
+    },
+    {
+      "id": "future_cloudport",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.24
+    },
+    {
+      "id": "orbital_scrapyard",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.27
+    },
+    {
+      "id": "orbital_listening",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.19
+    },
+    {
+      "id": "quantum_flux",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.17
+    },
+    {
+      "id": "chrono_archive",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.15
+    },
+    {
+      "id": "chrono_fracture",
+      "tickets": 1,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.13
+    },
+    {
+      "id": "xeno_hive",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.29
+    },
+    {
+      "id": "xeno_reef",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.25
+    },
+    {
+      "id": "colony_vault",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.2
+    },
+    {
+      "id": "colony_arcology",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/sf_expansion.js",
+      "addonId": "sf_expansion_pack",
+      "normalMixed": 0.31
+    },
+    {
+      "id": "urban-crossroads",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "arterial-avenues",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "downtown-highrise",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "financial-plaza",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "civic-center",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.32
+    },
+    {
+      "id": "riverfront-park",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.28
+    },
+    {
+      "id": "harbor-gateway",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.26
+    },
+    {
+      "id": "suburban-blocks",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.34
+    },
+    {
+      "id": "garden-township",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.33
+    },
+    {
+      "id": "city-campus",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.31
+    },
+    {
+      "id": "modern-school",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.29
+    },
+    {
+      "id": "urban-university",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.28
+    },
+    {
+      "id": "central-hospital",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.27
+    },
+    {
+      "id": "medical-research",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.24
+    },
+    {
+      "id": "corporate-offices",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "tech-research-core",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.25
+    },
+    {
+      "id": "security-complex",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.22
+    },
+    {
+      "id": "metro-interchange",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "subway-yards",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "elevated-highway",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.31
+    },
+    {
+      "id": "festival-promenade",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.27
+    },
+    {
+      "id": "amusement-quarter",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.26
+    },
+    {
+      "id": "tourist-promenade",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.29
+    },
+    {
+      "id": "old-town-alleys",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.28
+    },
+    {
+      "id": "library-archives",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/modern_metropolis_pack.js",
+      "addonId": "modern_metropolis_pack",
+      "normalMixed": 0.24
+    },
+    {
+      "id": "tatooine_dune_sea",
+      "tickets": 30,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 3
+    },
+    {
+      "id": "hoth_rebel_outpost",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "dagobah_swamp_hollows",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "endor_forest_bastion",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "mustafar_lava_rivers",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "bespin_cloud_platforms",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "coruscant_underlevels",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "jakku_salvage_fields",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "kamino_clone_atrium",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "geonosis_forge_halls",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "kashyyyk_roots_maze",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "scarif_imperial_vault",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "ahch_to_temple_steps",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "jedha_crystal_cavern",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "exegol_sith_sanctum",
+      "tickets": 20,
+      "sourcePath": "dungeontypes/star_wars_galactic_saga_pack.js",
+      "addonId": "star_wars_galactic_saga_pack",
+      "normalMixed": 2
+    },
+    {
+      "id": "imperial-courtyard",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/celestial_dynasty.js",
+      "addonId": "celestial_dynasty_pack",
+      "normalMixed": 0.42
+    },
+    {
+      "id": "lotus-labyrinth",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/celestial_dynasty.js",
+      "addonId": "celestial_dynasty_pack",
+      "normalMixed": 0.36
+    },
+    {
+      "id": "silk-market",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/celestial_dynasty.js",
+      "addonId": "celestial_dynasty_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "great-wall-terrace",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/celestial_dynasty.js",
+      "addonId": "celestial_dynasty_pack",
+      "normalMixed": 0.28
+    },
+    {
+      "id": "dragon-spine",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/celestial_dynasty.js",
+      "addonId": "celestial_dynasty_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "scholar-archive",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/celestial_dynasty.js",
+      "addonId": "celestial_dynasty_pack",
+      "normalMixed": 0.34
+    },
+    {
+      "id": "moonlit-waterways",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/celestial_dynasty.js",
+      "addonId": "celestial_dynasty_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "celestial-observatory",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "jade-terraces",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "lantern-festival",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "opera-house",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/celestial_dynasty.js",
+      "addonId": "celestial_dynasty_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "crane-sanctuary",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/celestial_dynasty.js",
+      "addonId": "celestial_dynasty_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "tea-pavilion",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/celestial_dynasty.js",
+      "addonId": "celestial_dynasty_pack",
+      "normalMixed": 0.32
+    },
+    {
+      "id": "neo_research_atrium",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/neo_research_arcology.js",
+      "addonId": "neo_research_arcology_pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "neo_circuit_grid",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/neo_research_arcology.js",
+      "addonId": "neo_research_arcology_pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "neo_skyrail_tiered",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/neo_research_arcology.js",
+      "addonId": "neo_research_arcology_pack",
+      "normalMixed": 0.62
+    },
+    {
+      "id": "neo_quantum_helix",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/neo_research_arcology.js",
+      "addonId": "neo_research_arcology_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "neo_biodome_cascade",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/neo_research_arcology.js",
+      "addonId": "neo_research_arcology_pack",
+      "normalMixed": 0.58
+    },
+    {
+      "id": "neo_coolant_vault",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/neo_research_arcology.js",
+      "addonId": "neo_research_arcology_pack",
+      "normalMixed": 0.52
+    },
+    {
+      "id": "neo_holo_district",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/neo_research_arcology.js",
+      "addonId": "neo_research_arcology_pack",
+      "normalMixed": 0.57
+    },
+    {
+      "id": "skyrim-legends",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/skyrim_nordic_legends.js",
+      "addonId": "skyrim_nordic_legends_pack",
+      "normalMixed": 0.62
+    },
+    {
+      "id": "skyrim-legends-gauntlet",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/skyrim_nordic_legends.js",
+      "addonId": "skyrim_nordic_legends_pack",
+      "normalMixed": 0.52
+    },
+    {
+      "id": "skyrim-legends-pilgrimage",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/skyrim_nordic_legends.js",
+      "addonId": "skyrim_nordic_legends_pack",
+      "normalMixed": 0.7
+    },
+    {
+      "id": "skyrim-legends-siege",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/skyrim_nordic_legends.js",
+      "addonId": "skyrim_nordic_legends_pack",
+      "normalMixed": 0.48
+    },
+    {
+      "id": "skyrim-legends-aurora",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/skyrim_nordic_legends.js",
+      "addonId": "skyrim_nordic_legends_pack",
+      "normalMixed": 0.74
+    },
+    {
+      "id": "skyrim-legends-deepdelve",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/skyrim_nordic_legends.js",
+      "addonId": "skyrim_nordic_legends_pack",
+      "normalMixed": 0.46
+    },
+    {
+      "id": "skyrim-legends-barrowmarch",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/skyrim_nordic_legends.js",
+      "addonId": "skyrim_nordic_legends_pack",
+      "normalMixed": 0.62
+    },
+    {
+      "id": "skyrim-legends-blizzardwatch",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/skyrim_nordic_legends.js",
+      "addonId": "skyrim_nordic_legends_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "blood-vein-catacombs",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/horror_expansion.js",
+      "addonId": "horror_expansion_pack",
+      "normalMixed": 0.62
+    },
+    {
+      "id": "shattered-manor",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/horror_expansion.js",
+      "addonId": "horror_expansion_pack",
+      "normalMixed": 0.48
+    },
+    {
+      "id": "midnight-carnival",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/horror_expansion.js",
+      "addonId": "horror_expansion_pack",
+      "normalMixed": 0.51
+    },
+    {
+      "id": "ashen-asylum",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/horror_expansion.js",
+      "addonId": "horror_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "phantom-haunted-house",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/horror_expansion.js",
+      "addonId": "horror_expansion_pack",
+      "normalMixed": 0.49
+    },
+    {
+      "id": "dusk-graveyard",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/horror_expansion.js",
+      "addonId": "horror_expansion_pack",
+      "normalMixed": 0.53
+    },
+    {
+      "id": "wailing-mire",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/horror_expansion.js",
+      "addonId": "horror_expansion_pack",
+      "normalMixed": 0.58
+    },
+    {
+      "id": "bell-foundry",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/horror_expansion.js",
+      "addonId": "horror_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "gallows-spiral",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/horror_expansion.js",
+      "addonId": "horror_expansion_pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "royal-keep",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "mystic-wood",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "crystal-depths",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "sacred-sanctum",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "dragon-forge",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "ancient-aqueduct",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "mirror-catacomb",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "floating-archipelago",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "arcane-library",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "ember-chasm",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "glacial-bastion",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.42
+    },
+    {
+      "id": "radiant-citadel",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "moonlit-cloister",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.52
+    },
+    {
+      "id": "verdant-terraces",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.48
+    },
+    {
+      "id": "tempest-bastion",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "sunken-arcadia",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+      "addonId": "classic_jrpg_legends_pack",
+      "normalMixed": 0.47
+    },
+    {
+      "id": "sakura-ravine",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "zen-garden",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "pagoda-quarter",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "shogun-keep",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "tea-house-lanes",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "torii-ridge",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "koi-garden",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "onsen-terraces",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "rice-terraces",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "momiji-cliffs",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "moonlit-bamboo",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "snow-view-shrine",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "ukiyo-district",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "nebuta-floats",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "wisteria-veil",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "grand-shrine-precincts",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "mountain-temple-terraces",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "sunrise-bamboo-sea",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "solitary-farmstead",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "mountain-pass-trail",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "ancestral-graveyard",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+      "addonId": "traditional_japan_expansion_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "mirage-caravan",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "moonlit-oasis",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "saffron-citadel",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "labyrinthine-souk",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "windspire-minarets",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "sunken-qanat",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "star-sand-garden",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "gilded-tombs",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "storm-djinn-forge",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "celestial-astrolabe",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "aurora-dune-sea",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "sapphire-madrasa",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "prismatic-carpet-gallery",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "hanging-garden-terraces",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "emberglass-sanctum",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "astral-mirage-archive",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/arabian_legends_pack.js",
+      "addonId": "arabian_legends_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "mist-rainforest",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "blossom-valley",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "aurora-taiga",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "mangrove-delta",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "sunken-springs",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "crimson-ravine",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "opaline-reef",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "sunset-savanna",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "glacier-fjord",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "luminous-lotus",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "azure-oasis",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "whispering-bamboo",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "addonId": "enchanted_forest_realms_pack",
+      "normalMixed": 0.65
+    },
+    {
+      "id": "thunderhead-highlands",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "crystal-cascades",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "starfall-grotto",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "spring-blossom-hills",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/nature_expansion.js",
+      "addonId": "nature_expansion_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "emerald-meadow",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/plains_variations_pack.js",
+      "addonId": "multicolor_plains_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "earthen-expanse",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/plains_variations_pack.js",
+      "addonId": "multicolor_plains_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "windswept-badlands",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/plains_variations_pack.js",
+      "addonId": "multicolor_plains_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "asphalt-flatlands",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/plains_variations_pack.js",
+      "addonId": "multicolor_plains_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "voided-plain",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/plains_variations_pack.js",
+      "addonId": "multicolor_plains_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "radiant-plain",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/plains_variations_pack.js",
+      "addonId": "multicolor_plains_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "shallow-shoals",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/plains_variations_pack.js",
+      "addonId": "multicolor_plains_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "checker-plain",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/plains_variations_pack.js",
+      "addonId": "multicolor_plains_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "snowy-expanse",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/plains_variations_pack.js",
+      "addonId": "multicolor_plains_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "frontier-main-street",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "canyon-meanders",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "sunset-badlands",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "ghost-town-hollows",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "railway-warrens",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.6
+    },
+    {
+      "id": "sagebrush-basin",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "thunder-mesa",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "stampede-ridge",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "salt-flat-ruins",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "frontier-citadel",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "hoodoo-needles",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.35
+    },
+    {
+      "id": "wagon-yard-sprawl",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "silver-creek-crossing",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.5
+    },
+    {
+      "id": "painted-switchbacks",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "coyote-den-network",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/western_frontier.js",
+      "addonId": "western_frontier_pack",
+      "normalMixed": 0.3
+    },
+    {
+      "id": "paddy-field-paths",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/paddy_field_paths.js",
+      "addonId": "paddy_azemichi_pack",
+      "normalMixed": 0.4
+    },
+    {
+      "id": "winding-country-road",
+      "tickets": 5,
+      "sourcePath": "dungeontypes/natural_roadways_pack.js",
+      "addonId": "natural_roadways_pack",
+      "normalMixed": 0.55
+    },
+    {
+      "id": "deep-forest-road",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/natural_roadways_pack.js",
+      "addonId": "natural_roadways_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "fairy-glimmerwood",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "addonId": "enchanted_forest_realms_pack",
+      "normalMixed": 0.65
+    },
+    {
+      "id": "mystic-veilwood",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "addonId": "enchanted_forest_realms_pack",
+      "normalMixed": 0.65
+    },
+    {
+      "id": "snowdrift-pines",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "addonId": "enchanted_forest_realms_pack",
+      "normalMixed": 0.65
+    },
+    {
+      "id": "rugged-thornwood",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "addonId": "enchanted_forest_realms_pack",
+      "normalMixed": 0.65
+    },
+    {
+      "id": "demon-hellgrove",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "addonId": "enchanted_forest_realms_pack",
+      "normalMixed": 0.65
+    },
+    {
+      "id": "ancient-giantwood",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "addonId": "enchanted_forest_realms_pack",
+      "normalMixed": 0.65
+    },
+    {
+      "id": "luminous-fungal-wood",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "addonId": "enchanted_forest_realms_pack",
+      "normalMixed": 0.65
+    },
+    {
+      "id": "tempest-boughs",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "addonId": "enchanted_forest_realms_pack",
+      "normalMixed": 0.65
+    },
+    {
+      "id": "autumn-emberwood",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "addonId": "enchanted_forest_realms_pack",
+      "normalMixed": 0.65
+    },
+    {
+      "id": "twilight-shadowgrove",
+      "tickets": 6,
+      "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+      "addonId": "enchanted_forest_realms_pack",
+      "normalMixed": 0.65
+    },
+    {
+      "id": "aurora-jungle-delta",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "ember-tide-fissures",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "shifting-dune-forest",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "cinder-frost-warrens",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "lumina-spore-basin",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "stormroot-plateaus",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "gale-coral-highlands",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "obsidian-bloom-bastion",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "crystal-mire-depths",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "verdant-cinder-barrens",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "deepwood-cavernfall",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "arcanum-glasswastes",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "twilight-lotus-marsh",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "stellar-reef-sanctum",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "ashen-aurora-ridge",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "chaos-biome",
+      "tickets": 7,
+      "sourcePath": "dungeontypes/biome_convergence_megapack.js",
+      "addonId": "biome_convergence_megapack",
+      "normalMixed": 0.75
+    },
+    {
+      "id": "retro-overworld",
+      "tickets": 4,
+      "sourcePath": "dungeontypes/retro_overworld_pack.js",
+      "addonId": "retro_overworld_pack",
+      "normalMixed": 0.45
+    },
+    {
+      "id": "abs_prism_spiral",
+      "tickets": 80,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 8
+    },
+    {
+      "id": "abs_chroma_delta",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_vapor_strata",
+      "tickets": 50,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 5
+    },
+    {
+      "id": "abs_lattice_halo",
+      "tickets": 70,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 7
+    },
+    {
+      "id": "abs_gossamer_drift",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_celadon_fragment",
+      "tickets": 50,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 5
+    },
+    {
+      "id": "abs_neon_river_mesh",
+      "tickets": 80,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 8
+    },
+    {
+      "id": "abs_opaline_reservoir",
+      "tickets": 40,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 4
+    },
+    {
+      "id": "abs_aurora_petals",
+      "tickets": 70,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 7
+    },
+    {
+      "id": "abs_echo_veil",
+      "tickets": 50,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 5
+    },
+    {
+      "id": "abs_fractal_orchard",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_glass_mandala",
+      "tickets": 40,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 4
+    },
+    {
+      "id": "abs_glyphfield_drift",
+      "tickets": 50,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 5
+    },
+    {
+      "id": "abs_origami_horizon",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_crystal_cascade",
+      "tickets": 50,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 5
+    },
+    {
+      "id": "abs_ember_shroud",
+      "tickets": 40,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 4
+    },
+    {
+      "id": "abs_lunar_tessellation",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_saffron_tempest",
+      "tickets": 80,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 8
+    },
+    {
+      "id": "abs_verdigris_tangle",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_iridescent_delta",
+      "tickets": 50,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 5
+    },
+    {
+      "id": "abs_quantum_dunes",
+      "tickets": 70,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 7
+    },
+    {
+      "id": "abs_velvet_abyss",
+      "tickets": 40,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 4
+    },
+    {
+      "id": "abs_radiant_cathedral",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_mirage_loom",
+      "tickets": 70,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 7
+    },
+    {
+      "id": "abs_vapor_prism_towers",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_celestial_foldspace",
+      "tickets": 80,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 8
+    },
+    {
+      "id": "abs_sapphire_ridge",
+      "tickets": 70,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 7
+    },
+    {
+      "id": "abs_emberglass_ribbons",
+      "tickets": 50,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 5
+    },
+    {
+      "id": "abs_pale_greenwave",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_twilight_circuit",
+      "tickets": 70,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 7
+    },
+    {
+      "id": "abs_obsidian_sonar",
+      "tickets": 50,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 5
+    },
+    {
+      "id": "abs_cobalt_mistways",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_crimson_moire",
+      "tickets": 80,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 8
+    },
+    {
+      "id": "abs_spectral_brushwork",
+      "tickets": 50,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 5
+    },
+    {
+      "id": "abs_porcelain_trench",
+      "tickets": 40,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 4
+    },
+    {
+      "id": "abs_azure_pendulum",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_gilded_vortex",
+      "tickets": 80,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 8
+    },
+    {
+      "id": "abs_monochrome_mountain",
+      "tickets": 40,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 4
+    },
+    {
+      "id": "abs_auric_confluence",
+      "tickets": 60,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 6
+    },
+    {
+      "id": "abs_noctilucent_threadsea",
+      "tickets": 50,
+      "sourcePath": "dungeontypes/abstract_spectrum_pack.js",
+      "addonId": "abstract_spectrum_pack",
+      "normalMixed": 5
+    },
+    {
+      "id": "visceral-chambers",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/visceral_crimescene_pack.js",
+      "addonId": "visceral_crimescene_pack",
+      "normalMixed": 0.32
+    },
+    {
+      "id": "arterial-sprawl",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/visceral_crimescene_pack.js",
+      "addonId": "visceral_crimescene_pack",
+      "normalMixed": 0.28
+    },
+    {
+      "id": "necrotic-warrens",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/visceral_crimescene_pack.js",
+      "addonId": "visceral_crimescene_pack",
+      "normalMixed": 0.36
+    },
+    {
+      "id": "clotted-catacombs",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/visceral_crimescene_pack.js",
+      "addonId": "visceral_crimescene_pack",
+      "normalMixed": 0.27
+    },
+    {
+      "id": "cadaverous-labyrinth",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/visceral_crimescene_pack.js",
+      "addonId": "visceral_crimescene_pack",
+      "normalMixed": 0.33
+    },
+    {
+      "id": "surgical-theatre",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/visceral_crimescene_pack.js",
+      "addonId": "visceral_crimescene_pack",
+      "normalMixed": 0.24
+    },
+    {
+      "id": "forensic-gallery",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/visceral_crimescene_pack.js",
+      "addonId": "visceral_crimescene_pack",
+      "normalMixed": 0.29
+    },
+    {
+      "id": "coagulated-pits",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/visceral_crimescene_pack.js",
+      "addonId": "visceral_crimescene_pack",
+      "normalMixed": 0.31
+    },
+    {
+      "id": "morgue-silos",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/visceral_crimescene_pack.js",
+      "addonId": "visceral_crimescene_pack",
+      "normalMixed": 0.25
+    },
+    {
+      "id": "thanatology-sanctum",
+      "tickets": 2,
+      "sourcePath": "dungeontypes/visceral_crimescene_pack.js",
+      "addonId": "visceral_crimescene_pack",
+      "normalMixed": 0.22
+    },
+    {
+      "id": "sealed-radio-den",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/noise_interference_pack.js",
+      "addonId": "noise_interference_pack",
+      "normalMixed": 0.38
+    },
+    {
+      "id": "phantasmagoric-woods",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/noise_interference_pack.js",
+      "addonId": "noise_interference_pack",
+      "normalMixed": 0.38
+    },
+    {
+      "id": "ultra-secure-base",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/noise_interference_pack.js",
+      "addonId": "noise_interference_pack",
+      "normalMixed": 0.38
+    },
+    {
+      "id": "echo-control-sector",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/noise_interference_pack.js",
+      "addonId": "noise_interference_pack",
+      "normalMixed": 0.38
+    },
+    {
+      "id": "phantom-circuit-grove",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/noise_interference_pack.js",
+      "addonId": "noise_interference_pack",
+      "normalMixed": 0.38
+    },
+    {
+      "id": "quantum-barrier-command",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/noise_interference_pack.js",
+      "addonId": "noise_interference_pack",
+      "normalMixed": 0.38
+    },
+    {
+      "id": "starmist-signal-hall",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/noise_interference_pack.js",
+      "addonId": "noise_interference_pack",
+      "normalMixed": 0.38
+    },
+    {
+      "id": "rupture-wave-reservoir",
+      "tickets": 3,
+      "sourcePath": "dungeontypes/noise_interference_pack.js",
+      "addonId": "noise_interference_pack",
+      "normalMixed": 0.38
+    }
+  ],
+  "duplicates": [
+    {
+      "id": "celestial-observatory",
+      "registrations": [
+        {
+          "sourcePath": "dungeontypes/celestial_dynasty.js",
+          "addonId": "celestial_dynasty_pack",
+          "normalMixed": 0.44,
+          "registrationOrder": 233
+        },
+        {
+          "sourcePath": "dungeontypes/classic_jrpg_legends_pack.js",
+          "addonId": "classic_jrpg_legends_pack",
+          "normalMixed": 0.55,
+          "registrationOrder": 268
+        }
+      ]
+    },
+    {
+      "id": "jade-terraces",
+      "registrations": [
+        {
+          "sourcePath": "dungeontypes/celestial_dynasty.js",
+          "addonId": "celestial_dynasty_pack",
+          "normalMixed": 0.38,
+          "registrationOrder": 234
+        },
+        {
+          "sourcePath": "dungeontypes/nature_expansion.js",
+          "addonId": "nature_expansion_pack",
+          "normalMixed": 0.45,
+          "registrationOrder": 320
+        }
+      ]
+    },
+    {
+      "id": "lantern-festival",
+      "registrations": [
+        {
+          "sourcePath": "dungeontypes/celestial_dynasty.js",
+          "addonId": "celestial_dynasty_pack",
+          "normalMixed": 0.46,
+          "registrationOrder": 235
+        },
+        {
+          "sourcePath": "dungeontypes/traditional_japan_expansion.js",
+          "addonId": "traditional_japan_expansion_pack",
+          "normalMixed": 0.5,
+          "registrationOrder": 283
+        }
+      ]
+    },
+    {
+      "id": "whispering-bamboo",
+      "registrations": [
+        {
+          "sourcePath": "dungeontypes/nature_expansion.js",
+          "addonId": "nature_expansion_pack",
+          "normalMixed": 0.45,
+          "registrationOrder": 330
+        },
+        {
+          "sourcePath": "dungeontypes/enchanted_forest_pack.js",
+          "addonId": "enchanted_forest_realms_pack",
+          "normalMixed": 0.65,
+          "registrationOrder": 371
+        }
+      ]
+    }
+  ]
+}
