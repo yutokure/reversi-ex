@@ -57,7 +57,7 @@ if sys.platform == "win32":
         next_process.restype = wintypes.BOOL
 
 
-def child_processes(pid):
+def child_process_entries(pid):
     handle = kernel32.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -67,13 +67,17 @@ def child_processes(pid):
         children = {}
         while found:
             if entry.parent == pid:
-                children[entry.pid] = entry.name
+                children[entry.pid] = (entry.name, entry.threads)
             found = kernel32.Process32NextW(handle, ctypes.byref(entry))
         if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
             raise ctypes.WinError(ctypes.get_last_error())
         return children
     finally:
         kernel32.CloseHandle(handle)
+
+
+def child_processes(pid):
+    return {pid: name for pid, (name, _) in child_process_entries(pid).items()}
 
 
 def visible_windows(pid):
@@ -124,7 +128,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # per-monitor v2, test process only
 
     @contextmanager
-    def launch(self, *args):
+    def launch(self, *args, force_generic=False):
         source = SMOKE_TARGET == "source"
         command = [sys.executable, "-m", "reversi_ex"] if source else [str(Path(SMOKE_TARGET).resolve(strict=True))]
         with tempfile.TemporaryDirectory(prefix="reversi-smoke-") as root:
@@ -136,6 +140,8 @@ class WindowsRuntimeTests(unittest.TestCase):
                     env.pop(key)
             env["LOCALAPPDATA"] = str(directory / "ユーザーデータ")
             env["TEMP"] = env["TMP"] = str(directory)
+            if force_generic:
+                env["REVERSI_EX_FORCE_GENERIC"] = "1"
             if source:
                 env["PYTHONPATH"] = str(REPO / "src")
             else:
@@ -248,22 +254,29 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.assertEqual(len(windows), 1)
         return windows[0]
 
-    def save_match(self, process, directory, window, predicate):
-        path = directory / "ユーザーデータ" / "ReversiEX" / "match.json"
+    def save_and_wait(self, process, window, check, message):
         next_save = 0.0
 
-        def check():
+        def save_and_check():
             nonlocal next_save
             if monotonic() >= next_save:
                 self.click(window, 910, 43)
                 next_save = monotonic() + 0.2
+            return check()
+
+        return self.wait_for(process, save_and_check, message)
+
+    def save_match(self, process, directory, window, predicate):
+        path = directory / "ユーザーデータ" / "ReversiEX" / "match.json"
+
+        def check():
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
             except (FileNotFoundError, PermissionError, json.JSONDecodeError):
                 return None
             return record if predicate(record) else None
 
-        return self.wait_for(process, check, "Match did not save the expected moves or mode")
+        return self.save_and_wait(process, window, check, "Match did not save the expected moves or mode")
 
     def test_close_during_work_then_relaunch_and_complete(self):
         self.exercise("spawn", close_pending=True)
@@ -291,7 +304,7 @@ class WindowsRuntimeTests(unittest.TestCase):
                     self.click(window, 770, 505)  # White profile
                     self.click(window, 760, 296)  # Egaroucid
                     self.click(window, 634, 405)  # Very Hard, official book enabled
-                    self.click(window, 780, 573)  # Use profile
+                    self.click(window, 780, 634)  # Use profile
                 self.click(window, 930, 662)  # Start
                 self.save_match(process, directory, window, lambda item: item["mode"] == "normal")
                 self.key(window, 0x4C, 0x26)  # L, focus first legal move
@@ -306,6 +319,7 @@ class WindowsRuntimeTests(unittest.TestCase):
                 profile = record["initial_settings"]["white"]
                 self.assertEqual(profile["engine_id"], engine)
                 if engine == "egaroucid":
+                    self.assertEqual(profile["difficulty_id"], "very_hard")
                     self.assertTrue(profile["book_enabled"])
                     self.assertTrue(any(name.startswith("egaroucid-bridge-") for name in children.values()), children)
                     if variant := os.environ.get("REVERSI_EX_SMOKE_NATIVE_VARIANT"):
@@ -329,27 +343,86 @@ class WindowsRuntimeTests(unittest.TestCase):
             self.close_app(process, window, (*child_processes(ui_pid), ui_pid))
             print(f"Desktop dungeon generated {record['dungeon_source']}")
 
+    @staticmethod
+    def native_study_children(ui_pid, variant, *, searching):
+        # The bridge starts a search worker and its deadline watcher after preparation.
+        return {pid: name for pid, (name, threads) in child_process_entries(ui_pid).items()
+                if name == f"egaroucid-bridge-{variant}.exe" and (threads >= 3) == searching
+                and process_is_alive(pid)}
+
+    def stop_native_study(self, process, window, phase, children):
+        started = monotonic()
+        self.key(window, 0x1B, 0x01)  # Esc, stop analysis in the study workspace
+        self.wait_for(process, lambda: not any(process_is_alive(pid) for pid in children),
+                      f"Native child did not stop during {phase}: {children}")
+        print(f"Desktop native stop during {phase}: {children} reaped in {monotonic() - started:.3f}s")
+
+    def restart_and_close_native_study(self, process, window, stopped, restarted_children):
+        self.click(window, 1128, 332)  # Analyze the position again
+        resumed = self.wait_for(process, restarted_children, "Native analysis did not restart")
+        self.assertTrue(stopped.keys().isdisjoint(resumed))
+        self.close_app(process, window, resumed)
+        print(f"Desktop native analysis closed during restart: {resumed}")
+
+    def wait_for_saved_native_study(self, process, directory, window, predicate, message):
+        data_dir = directory / "ユーザーデータ" / "ReversiEX"
+
+        def check():
+            for path in data_dir.glob("study-*.analysis.json"):
+                try:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                except (FileNotFoundError, PermissionError, json.JSONDecodeError):
+                    continue
+                for entry in record["evaluations"]:
+                    if entry["profile"]["engine_id"] == "egaroucid" and predicate(entry["result"]):
+                        return entry
+            return None
+
+        return self.save_and_wait(process, window, check, message)
+
     @unittest.skipUnless(os.environ.get("REVERSI_EX_SMOKE_GAME"), "opt-in full desktop game")
     def test_stop_and_close_native_study(self):
-        with self.launch() as (process, _):
+        # Use a definite bridge variant so the transient Generic CPU probe cannot satisfy the wait.
+        variant = os.environ.get("REVERSI_EX_SMOKE_NATIVE_VARIANT", "generic")
+        with self.launch(force_generic=variant == "generic") as (process, _):
             window = self.window(process)
             ui_pid = window_owner(window)
             self.click(window, 300, 320)  # Study from home, auto-analyzes with Egaroucid MASTER
-            variant = os.environ.get("REVERSI_EX_SMOKE_NATIVE_VARIANT")
 
-            def native_running():
-                return {pid: name for pid, name in child_processes(ui_pid).items()
-                        if name.startswith("egaroucid-bridge-") and process_is_alive(pid)
-                        and (variant is None or name == f"egaroucid-bridge-{variant}.exe")}
+            def preparing():
+                return self.native_study_children(ui_pid, variant, searching=False)
 
-            active = self.wait_for(process, native_running, "No native analysis child")
-            self.key(window, 0x1B, 0x01)  # Esc, stop analysis in the study workspace
-            self.wait_for(process, lambda: not any(process_is_alive(pid) for pid in active), "Native child did not stop")
-            self.click(window, 1128, 332)  # Analyze the position again
-            resumed = self.wait_for(process, native_running, "Native analysis did not restart")
-            self.assertTrue(active.keys().isdisjoint(resumed))
-            self.close_app(process, window, (*resumed, ui_pid))
-            print(f"Desktop native stop {active}, close during restarted analysis {resumed}")
+            active = self.wait_for(process, preparing, "No cold native preparation child")
+            self.stop_native_study(process, window, "cold preparation", active)
+            self.restart_and_close_native_study(process, window, active, preparing)
+
+    @unittest.skipUnless(os.environ.get("REVERSI_EX_SMOKE_GAME"), "opt-in full desktop game")
+    def test_stop_and_close_active_native_study(self):
+        variant = os.environ.get("REVERSI_EX_SMOKE_NATIVE_VARIANT", "generic")
+        with self.launch(force_generic=variant == "generic") as (process, directory):
+            window = self.window(process)
+            ui_pid = window_owner(window)
+            self.click(window, 300, 320)  # Let the initial book lookup finish and warm the bridge.
+            self.wait_for_saved_native_study(process, directory, window, lambda result: result["source"] == "book",
+                                             "No saved native opening analysis")
+            self.click(window, 1149, 365)  # Skip book and run the timed MASTER search.
+
+            def searching():
+                return self.native_study_children(ui_pid, variant, searching=True)
+
+            active = self.wait_for(process, searching, "No active native study search")
+            sleep(0.35)  # Let the initial shallow checkpoint reach the app before stopping.
+            self.assertEqual(searching(), active, "Native search ended before the stop input")
+            self.stop_native_study(process, window, "active search", active)
+            checkpoint = self.wait_for_saved_native_study(
+                process, directory, window,
+                lambda result: result["source"] == "search" and result["status"] == "partial"
+                and result["score"] is not None,
+                "Stopped native analysis did not save a scored checkpoint",
+            )
+            print(f"Desktop native stop retained score {checkpoint['result']['score']}"
+                  f" at depth {checkpoint['result']['depth']}")
+            self.restart_and_close_native_study(process, window, active, searching)
 
 
 @unittest.skipUnless(PACKAGE_ROOT, "opt-in Windows distribution integrity")
