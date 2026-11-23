@@ -31,9 +31,19 @@ def profile_label(profile: EngineProfile) -> str:
     return f"{ENGINE_LABELS[profile.engine_id]}  /  {DIFFICULTY_LABELS[profile.difficulty_id]}"
 
 
+def outcome_label(skin: Skin, score: int) -> str:
+    if score > 0:
+        return skin.language("勝ち確定", "Win proven")
+    if score < 0:
+        return skin.language("負け確定", "Loss proven")
+    return skin.language("引分け確定", "Draw proven")
+
+
 def evaluation_label(skin: Skin, result: EngineResult, score: int | None) -> str:
     if score is None:
         return skin.language("未計算", "Not evaluated")
+    if result.value_kind == "win_draw_loss":
+        return outcome_label(skin, score)
     units = {
         "ex_points": ("EX pt", "EX pt"),
         "egaroucid_disc_difference": ("石差・Egaroucid方式", "discs · Egaroucid"),

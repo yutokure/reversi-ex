@@ -9,8 +9,8 @@ from unittest.mock import patch
 import pygame
 
 from reversi_ex.ai.native import NativeCandidate, NativeResult
-from reversi_ex.ai.profiles import master_ms_options
-from reversi_ex.ai.result import ExCandidate
+from reversi_ex.ai.profiles import ex_evaluation_asset, master_ms_options
+from reversi_ex.ai.result import CandidateRange, ExCandidate
 from reversi_ex.ai.runtime import SearchReply, SearchRuntime
 from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
 from reversi_ex.application.game import GameSession, StudySource
@@ -446,11 +446,15 @@ class StudyResearchTest(unittest.TestCase):
                     candidates = (
                         ExCandidate(first.move, 4, value_kind="exact_disc_difference", scoring_id="actual_discs",
                                     depth=4, bound="exact", completeness="exact"),
-                        ExCandidate(second.move, 10, value_kind="ex_points", scoring_id="ex_pt_v2_most",
+                        ExCandidate(second.move, 10, value_kind="ex_points", scoring_id="ex_pt_v3_most",
                                     depth=4, bound="exact", completeness="estimated"),
+                        *(ExCandidate(item.move, item.score, value_kind="ex_points", scoring_id="ex_pt_v3_most",
+                                      depth=4, bound="exact", completeness="estimated")
+                          for item in baseline.candidates[2:]),
                     )
                     result = replace(baseline, candidates=candidates, score=4, scoring_id="actual_discs",
-                                     value_kind="terminal_line_disc_difference", completeness="estimated")
+                                     value_kind="terminal_line_disc_difference", completeness="estimated", depth=4,
+                                     candidate_range=CandidateRange.ALL_CANDIDATES, legal_count=len(candidates))
                 else:
                     runtime.verified_asset = asset
                     candidates = (
@@ -540,7 +544,8 @@ class StudyResearchTest(unittest.TestCase):
             self.assertTrue(all(candidate.pv_sources for candidate in result.candidates))
             actual_assets = result.asset_id
             self.assertRegex(actual_assets, r"^sha256:[0-9a-f]{64}$")
-            self.assertEqual({entry.asset_id for entry in panel.analysis.evaluations}, {"builtin", actual_assets})
+            self.assertEqual({entry.asset_id for entry in panel.analysis.evaluations},
+                             {ex_evaluation_asset(panel.document.analysis_profile), actual_assets})
             panel.save()
             saved_doc = load_study(path / "study.rexstudy.json")
             loaded = ResearchPanel(saved_doc, runtime, save_dir=path)
