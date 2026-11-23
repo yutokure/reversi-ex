@@ -1,6 +1,5 @@
 """Startup screen for the Windows and worker runtime probes."""
 
-import argparse
 import json
 import os
 import sys
@@ -8,7 +7,7 @@ from pathlib import Path
 
 import pygame
 
-from reversi_ex.ai.worker import PROBE_KINDS, ProbeKind, ProbeReply, ProbeWorker
+from reversi_ex.ai.worker import ProbeKind, ProbeReply, ProbeWorker
 from reversi_ex.presentation import palette
 
 TITLE = "リバーシEX"
@@ -130,11 +129,3 @@ def run_startup(kind: ProbeKind, report: Path | None = None) -> int:
         pygame.quit()
         if worker is not None:
             worker.close()
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Reversi EX runtime probes")
-    parser.add_argument("--probe", choices=PROBE_KINDS, default="spawn")
-    parser.add_argument("--probe-report", type=Path, help="Write the current probe state as JSON")
-    args = parser.parse_args()
-    return run_startup(args.probe, args.probe_report)

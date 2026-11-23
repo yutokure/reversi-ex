@@ -6,6 +6,9 @@ $source = Join-Path $repo 'src'
 $work = Join-Path $repo 'build/reversi-ex-win'
 $dist = Join-Path $repo 'dist'
 $generationPack = Join-Path $repo 'vendor/yu_roguelike_generation'
+$nativeTarget = 'native/egaroucid_bridge/build'
+$nativeBuild = Join-Path $repo $nativeTarget
+$nativeBridge = Join-Path $nativeBuild 'egaroucid-bridge-generic.exe'
 
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
     throw "Missing $python. Install requirements-windows.lock in the Windows .venv."
@@ -27,6 +30,14 @@ try {
     $env:PYINSTALLER_CONFIG_DIR = Join-Path $work 'cache'
     if (Test-Path -LiteralPath (Join-Path $source 'reversi_ex/generation/probe.py') -PathType Leaf) {
         $buildArgs += @('--add-data', "$generationPack;vendor/yu_roguelike_generation")
+    }
+    if (Test-Path -LiteralPath $nativeBridge -PathType Leaf) {
+        $nativeAssets = Join-Path $nativeBuild 'resources'
+        if (-not (Test-Path -LiteralPath $nativeAssets -PathType Container)) {
+            throw "The Egaroucid bridge is present without its resources directory."
+        }
+        $buildArgs += @('--add-binary', "$nativeBridge;$nativeTarget")
+        $buildArgs += @('--add-data', "$nativeAssets;$nativeTarget/resources")
     }
     & $python -m PyInstaller @buildArgs (Join-Path $source 'reversi_ex/__main__.py')
     if ($LASTEXITCODE -ne 0) {
