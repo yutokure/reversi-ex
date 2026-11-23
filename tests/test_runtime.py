@@ -2,7 +2,10 @@ import importlib
 import multiprocessing
 import os
 from dataclasses import replace
+from functools import partial
+from hashlib import blake2b
 from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 import unittest
 from time import monotonic, sleep
@@ -12,6 +15,10 @@ from reversi_ex.ai import runtime as search_runtime, worker
 from reversi_ex.ai.profiles import resolve_profile
 from reversi_ex.ai.result import EngineResult, ExCandidate
 from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime
+from reversi_ex.ai.search import search_ex
+from reversi_ex.application.configuration import AiSeatConfig, MatchSettings
+from reversi_ex.application.game import GameSession
+from reversi_ex.application.match import MoveApplied
 from reversi_ex.domain import initial_position, legal_moves
 
 
@@ -73,7 +80,95 @@ def ex_hangs_after_progress(request, _resolution, ready, _stopped, connection):
         sleep(30)
 
 
+def ex_interrupt_final_send(request, resolution, ready, stopped, connection, *, marker, stall):
+    class InterruptedConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            connection.close()
+
+        def send(self, message):
+            completed_at, _ = message
+            if completed_at is not None:
+                connection.send(message)
+            else:
+                marker.write_text(str(os.getpid()), encoding="ascii")
+                if stall:
+                    sleep(30)
+
+    search_runtime._ex_worker(request, resolution, ready, stopped, InterruptedConnection())
+
+
 class RuntimeTests(unittest.TestCase):
+    def test_real_ex_game_checkpoint_is_applied_once_after_watchdog_or_lost_final_reply(self):
+        for scenario, difficulty, budget_ms in (
+            ("watchdog", "easy", 300),
+            ("disconnect", "very_easy", 300),
+            ("no_depth", "very_easy", 0),
+            ("invalidate", "easy", 1000),
+        ):
+            with self.subTest(scenario=scenario), TemporaryDirectory() as directory:
+                marker = Path(directory) / "worker-pid"
+                board = initial_position()
+                profile = replace(resolve_profile("ex", difficulty), budget_ms=budget_ms)
+                game = GameSession.start(
+                    board, settings=MatchSettings(black=AiSeatConfig(profile), white=None),
+                    match_id="ex-watchdog",
+                )
+                target = partial(ex_interrupt_final_send, marker=marker, stall=scenario in ("watchdog", "invalidate"))
+                with (patch.object(search_runtime, "_ex_worker", target),
+                      patch.object(game, "accept_ai_reply", wraps=game.accept_ai_reply) as accept):
+                    runtime = SearchRuntime()
+                    try:
+                        self.assertEqual(game.update(runtime), ())
+                        request = game._game_request
+                        deadline = monotonic() + 4
+                        while not marker.exists() and monotonic() < deadline:
+                            sleep(0.005)
+                        self.assertTrue(marker.exists())
+                        if scenario == "invalidate":
+                            game.pause()
+                        events = ()
+                        while monotonic() < deadline:
+                            events = game.update(runtime)
+                            if accept.called or (scenario == "invalidate" and runtime._active is None):
+                                break
+                            sleep(0.005)
+                        pid = int(marker.read_text(encoding="ascii"))
+                        self.assertNotIn(pid, [child.pid for child in multiprocessing.active_children()])
+                        if scenario == "invalidate":
+                            accept.assert_not_called()
+                            self.assertIsNone(runtime._active)
+                            self.assertIsNone(runtime.poll(request))
+                            self.assertEqual(game.events, ())
+                        elif scenario == "no_depth":
+                            accept.assert_called_once()
+                            self.assertEqual(game.ai_reply.status, "failed")
+                            self.assertEqual(game.events, ())
+                        else:
+                            accept.assert_called_once()
+                            self.assertEqual(len(events), 1, game.ai_reply)
+                            [played] = events
+                            self.assertIsInstance(played, MoveApplied)
+                            result = search_ex(board, profile)
+                            self.assertEqual(result.depth, profile.level)
+                            status = "timeout" if scenario == "watchdog" else "partial"
+                            self.assertEqual(accept.call_args.args[0],
+                                             SearchReply(request, status, replace(result, status=status)))
+                            seed_bytes = f"{game.match_id}:{int(board.side_to_move)}:0".encode()
+                            seed = int.from_bytes(blake2b(seed_bytes, digest_size=8).digest())
+                            pool = result.candidates[:2 if difficulty == "easy" else 3]
+                            expected = Random(seed).choice(pool).move
+                            self.assertNotEqual(expected, result.candidates[0].move)
+                            self.assertEqual(played.move.coordinate, expected)
+                            self.assertIn(expected, {move.coordinate for move in legal_moves(board)})
+                            self.assertEqual(game.update(runtime), ())
+                            self.assertEqual(game.events, (played,))
+                    finally:
+                        runtime.close()
+                        self.assertTrue(runtime.wait_closed(3))
+
     def test_ex_watchdog_reaps_and_returns_latest_eligible_checkpoint(self):
         for seed, scoring_id in ((1, None), (1, "actual_discs"), (0, None), (2, None)):
             with self.subTest(seed=seed, scoring_id=scoring_id), TemporaryDirectory() as directory:

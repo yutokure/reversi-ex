@@ -17,9 +17,11 @@ from unittest.mock import patch
 
 from reversi_ex.ai import native
 from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
+from reversi_ex.ai.result import Candidate, EngineResult
 from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime
 from reversi_ex.analysis.study_analysis import NodeEvaluation
-from reversi_ex.application.configuration import AnalysisConfig
+from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings
+from reversi_ex.application.game import GameSession
 from reversi_ex.domain.board import Cell, Position, Victory
 from reversi_ex.domain.rules import apply_move, legal_moves, resolve_turn
 from reversi_ex.study import StudyDocument
@@ -469,6 +471,97 @@ if stay_open:
                             warm.side_effect = ["launch_failed"]
                             self.assertEqual(wait_for_native(runtime, high), "launch_failed")
                             self.assertEqual(warm.call_count, 4)
+
+    def test_game_reservation_waits_for_an_inflight_compatible_native_warm(self):
+        board = position()
+        move = legal_moves(board)[0].coordinate
+        for game_level, analysis_level, warm_failure in (
+            (DifficultyId.NORMAL, DifficultyId.MASTER, None),
+            (DifficultyId.NORMAL, DifficultyId.MASTER, "book_initialization_failed"),
+            (DifficultyId.MASTER, DifficultyId.NORMAL, None),
+        ):
+            with self.subTest(game=game_level, analysis=analysis_level, failure=warm_failure):
+                settings = MatchSettings(
+                    black=AiSeatConfig.choose("egaroucid", game_level), white=None,
+                    analysis=AnalysisConfig.choose("egaroucid", analysis_level, visible=True),
+                )
+                game = GameSession.start(board, settings=settings)
+                game_profile = settings.black.profile
+                analysis_profile = settings.analysis.profile
+                compatible = not game_profile.book_enabled or analysis_profile.book_enabled
+                fail_first, successor_started, finish_successor = Event(), Event(), Event()
+                successor_ready, analysis_dispatched = Event(), Event()
+                warmed_profiles = []
+                dispatched = []
+
+                def warm(asked, cancelled):
+                    warmed_profiles.append(asked)
+                    if len(warmed_profiles) == 1:
+                        fail_first.wait(3)
+                        return "startup_timeout"
+                    successor_started.set()
+                    if not wait_until(lambda: finish_successor.is_set() or cancelled(), timeout=3) or cancelled():
+                        return "cancelled"
+                    if warm_failure is None:
+                        successor_ready.set()
+                    return warm_failure
+
+                def ready(asked):
+                    return (successor_ready.is_set()
+                            and (not asked.book_enabled or analysis_profile.book_enabled))
+
+                def execute(request, *_):
+                    dispatched.append(request.kind)
+                    if request.kind is SearchKind.ANALYSIS:
+                        analysis_dispatched.set()
+                    result = EngineResult(
+                        (Candidate(move, 0),), "egaroucid_disc_difference", board.side_to_move,
+                        "egaroucid_discs", "search", "complete", 1, score=0,
+                    )
+                    return SearchReply(request, "complete", result)
+
+                with (self.assert_runtime(Path(__file__)) as runtime,
+                      patch.object(runtime._native, "warm", side_effect=warm),
+                      patch.object(runtime._native, "ready_for", side_effect=ready),
+                      patch("reversi_ex.ai.runtime._guarded_search", side_effect=execute)):
+                    game.update(runtime)
+                    high = game.ai_reply.request
+                    self.assertEqual(game.ai_reply.status, "native_preparing")
+                    fail_first.set()
+                    self.assertTrue(successor_started.wait(3))
+                    for _ in range(2):
+                        game.update(runtime)
+                        self.assertEqual(game.ai_reply.request, high)
+                        self.assertEqual(game.ai_reply.status, "native_preparing" if compatible else "startup_timeout")
+                    finish_successor.set()
+
+                    if warm_failure is None:
+                        self.assertTrue(wait_until(lambda: game.request_analysis(runtime) is not None))
+                        if compatible:
+                            self.assertFalse(analysis_dispatched.wait(0.05))
+                            self.assertEqual(dispatched, [])
+                            self.assertTrue(wait_until(lambda: game.update(runtime)))
+                            self.assertEqual(game.latest.last_move.move.coordinate, move)
+                            self.assertEqual(dispatched[0], SearchKind.GAME)
+                        else:
+                            self.assertTrue(wait_until(
+                                lambda: game.update(runtime) or game.analysis_reply is not None,
+                            ))
+                            self.assertEqual(dispatched, [SearchKind.ANALYSIS])
+                    else:
+                        def failures_reported():
+                            game.update(runtime)
+                            return (game.ai_reply.status == "startup_timeout"
+                                    and game.analysis_reply is not None
+                                    and game.analysis_reply.status == warm_failure)
+
+                        self.assertTrue(wait_until(failures_reported))
+                        self.assertEqual(dispatched, [])
+
+                    if not compatible or warm_failure is not None:
+                        self.assertEqual(game.ai_reply.status, "startup_timeout")
+                        self.assertIsNone(game.latest.last_move)
+                    self.assertEqual(warmed_profiles, [game_profile, analysis_profile])
 
     def test_ex_replacement_preempts_stale_current_preparation(self):
         board = position()

@@ -130,20 +130,23 @@ def _execute(
     on_checkpoint: Callable[[float, SearchReply], None] | None,
 ) -> SearchReply:
     if request.profile.engine_id is EngineId.EX:
+        def publish(completed_at: float, result: EngineResult) -> None:
+            assert on_checkpoint is not None
+            on_checkpoint(completed_at, _result_reply(request, resolution, result))
+
+        publish_checkpoint = publish if on_checkpoint is not None else None
         if request.kind == SearchKind.GAME:
             from .search import search_ex
 
-            result = search_ex(resolution.position, request.profile, cancelled=cancelled)
+            result = search_ex(
+                resolution.position, request.profile, cancelled=cancelled, on_checkpoint=publish_checkpoint,
+            )
         else:
             from .worker import search_ex_checkpoint
 
-            def publish(completed_at: float, result: EngineResult) -> None:
-                assert on_checkpoint is not None
-                on_checkpoint(completed_at, _result_reply(request, resolution, result))
-
             result = search_ex_checkpoint(
                 resolution.position, request.profile, cancelled=cancelled, scoring_id=request.scoring_id,
-                on_checkpoint=publish if on_checkpoint is not None else None,
+                on_checkpoint=publish_checkpoint,
             )
     else:
         result = native.search_native(
@@ -279,17 +282,27 @@ class SearchRuntime:
             self._active.discard = True
             self._active.stopped.set()
 
+    def _can_recover_from_warm(self, profile: EngineProfile) -> bool:
+        if profile not in self._warm_failures or self._warming is None or self._warming.stopped.is_set():
+            return False
+        warming_profile = self._warming.request.profile
+        return (profile.engine_version == warming_profile.engine_version
+                and (not profile.book_enabled or warming_profile.book_enabled))
+
     def _native_preparation_status(self, profile: EngineProfile) -> str | None:
         # Called under the condition. A bridge being warmed or reaped cannot prove readiness.
         if self._warming is None and not self._releasing_native and self._native.ready_for(profile):
             self._warm_failures.pop(profile, None)
             return None
+        if self._can_recover_from_warm(profile):
+            return "native_preparing"
         return self._warm_failures.get(profile, "native_preparing")
 
     def _working_preparations(self) -> tuple[SearchRequest, ...]:
         return tuple(
             request for request in self._preparations.values()
-            if request.profile not in self._warm_failures or self._native_preparation_status(request.profile) is None
+            if request.profile not in self._warm_failures
+            or self._native_preparation_status(request.profile) in (None, "native_preparing")
         )
 
     @staticmethod
@@ -307,7 +320,8 @@ class SearchRuntime:
             warming_profile = self._warming.request.profile
             if (next_request is None or not self._requires_bridge(next_request)
                     or next_request.profile.engine_version != warming_profile.engine_version
-                    or (warming_profile.book_enabled and not next_request.profile.book_enabled)):
+                    or (warming_profile.book_enabled and not next_request.profile.book_enabled
+                        and not self._can_recover_from_warm(next_request.profile))):
                 self._warming.stopped.set()
         self._condition.notify()
 
@@ -521,12 +535,13 @@ class SearchRuntime:
         process = context.Process(target=_ex_worker, args=(job.request, resolution, ready, stopped, child))
         checkpoint: tuple[float, EngineResult] | None = None
 
-        def interrupted_reply() -> SearchReply:
+        def interrupted_reply(status: str = "timeout") -> SearchReply:
             cutoff = job.checkpoint_cutoff
             if cutoff is None and job.stopped.is_set():
                 return SearchReply(job.request, "cancelled")
             if checkpoint is not None and (cutoff is None or checkpoint[0] <= cutoff):
-                status = "timeout" if cutoff is None else "partial"
+                if cutoff is not None:
+                    status = "partial"
                 return SearchReply(job.request, status, replace(checkpoint[1], status=status))
             return SearchReply(job.request, "timeout" if cutoff is None else "cancelled")
 
@@ -553,30 +568,33 @@ class SearchRuntime:
                             return SearchReply(job.request, "startup_timeout")
                     if reap_by is not None and now >= reap_by:
                         return interrupted_reply()
-                    if parent.poll(0.005):
-                        try:
-                            message = parent.recv()
-                        except EOFError:
-                            message = None
-                        received_at = monotonic()
-                        if ((reap_by is not None and received_at >= reap_by)
-                                or (cancel_by is not None and received_at >= cancel_by)):
+                    try:
+                        if not parent.poll(0.005):
+                            continue
+                        message = parent.recv()
+                    except (EOFError, OSError):
+                        message = None
+                    received_at = monotonic()
+                    if ((reap_by is not None and received_at >= reap_by)
+                            or (cancel_by is not None and received_at >= cancel_by)):
+                        return interrupted_reply()
+                    if message is None:
+                        if job.checkpoint_cutoff is not None:
                             return interrupted_reply()
-                        if message is None:
-                            if job.checkpoint_cutoff is not None:
-                                return interrupted_reply()
-                            return SearchReply(job.request, "failed", error="EX worker exited without a reply.")
-                        completed_at, reply = message
-                        if reply.request != job.request:
-                            return SearchReply(job.request, "failed", error="EX worker returned the wrong request.")
-                        cutoff = job.checkpoint_cutoff
-                        if completed_at is None:
-                            return interrupted_reply() if cutoff is not None else reply
-                        if (reply.result is not None and reply.has_checkpoint()
-                                and started_at <= completed_at <= received_at
-                                and (cutoff is None or completed_at <= cutoff)
-                                and (checkpoint is None or completed_at > checkpoint[0])):
-                            checkpoint = completed_at, reply.result
+                        if job.request.kind is SearchKind.GAME and checkpoint is not None:
+                            return interrupted_reply("partial")
+                        return SearchReply(job.request, "failed", error="EX worker exited without a reply.")
+                    completed_at, reply = message
+                    if reply.request != job.request:
+                        return SearchReply(job.request, "failed", error="EX worker returned the wrong request.")
+                    cutoff = job.checkpoint_cutoff
+                    if completed_at is None:
+                        return interrupted_reply() if cutoff is not None else reply
+                    if (reply.result is not None and reply.has_checkpoint()
+                            and started_at <= completed_at <= received_at
+                            and (cutoff is None or completed_at <= cutoff)
+                            and (checkpoint is None or completed_at > checkpoint[0])):
+                        checkpoint = completed_at, reply.result
             finally:
                 if process.pid is not None:
                     process.join(0.02)
