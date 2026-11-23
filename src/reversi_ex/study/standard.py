@@ -119,16 +119,18 @@ def _read_game_metadata(record: dict) -> StudyMetadata:
     if any(not isinstance(value, str) for value in text.values()):
         raise ValueError("Egaroucid date, players and memo must be text.")
     raw_date = text["date"]
-    if raw_date:
+    memo = text["memo"]
+    played_on = None
+    match = re.fullmatch(r"([0-9]{4})([-/])([0-9]{1,2})\2([0-9]{1,2})", raw_date.strip())
+    if match is not None:
         try:
-            played_on = date.fromisoformat(raw_date)
-        except ValueError as exc:
-            raise ValueError("Egaroucid date must use YYYY-MM-DD.") from exc
-        if played_on.isoformat() != raw_date:
-            raise ValueError("Egaroucid date must use YYYY-MM-DD.")
-    else:
-        played_on = None
-    return StudyMetadata(played_on, text["black_player"], text["white_player"], memo=text["memo"])
+            played_on = date(int(match[1]), int(match[3]), int(match[4]))
+        except ValueError:
+            pass  # The pinned writer can preserve date text that has no calendar equivalent.
+    if played_on is None and raw_date.strip():
+        source_date = f"Egaroucid date: {raw_date}"
+        memo = f"{memo}\n\n{source_date}" if memo else source_date
+    return StudyMetadata(played_on, text["black_player"], text["white_player"], memo=memo)
 
 
 def _read_egaroucid_node(count: int, node: object) -> _EgaroucidNode:

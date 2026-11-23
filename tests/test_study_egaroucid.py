@@ -71,6 +71,34 @@ class EgaroucidStudyImportTest(unittest.TestCase):
         self.assertIsNone(study.selected_node.result)
         self.assertEqual(study.metadata.memo, "途中からの局面")
 
+    def test_writer_date_text_is_normalized_or_preserved_with_the_memo(self):
+        # The pinned writer copies a supplied date unchanged (game_editor_scene.hpp:39).
+        record = json.loads(fixture("edited-start.json"))
+        expected = parse_egaroucid_game_json(json.dumps(record))
+        memo = expected.metadata.memo
+        cases = (
+            ("2000/01/02", date(2000, 1, 2), memo),
+            (" 2000/1/2 ", date(2000, 1, 2), memo),
+            ("", None, memo),
+            ("2000-02-30", None, memo + "\n\nEgaroucid date: 2000-02-30"),
+            (" 冬の対局 ", None, memo + "\n\nEgaroucid date:  冬の対局 "),
+        )
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "import.rexstudy.json"
+            for raw_date, calendar_date, saved_memo in cases:
+                with self.subTest(date=raw_date):
+                    imported = parse_egaroucid_game_json(json.dumps({**record, "date": raw_date}))
+                    self.assertEqual(imported.mainline, expected.mainline)
+                    self.assertEqual(imported.metadata, StudyMetadata(calendar_date, "黒", "白", memo=saved_memo))
+                    save_study(path, imported)
+                    self.assertEqual(load_study(path).metadata, imported.metadata)
+
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            saved["metadata"]["played_on"] = "2000/01/02"
+            path.write_text(json.dumps(saved), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_study(path)
+
     def test_rejects_tampered_history_and_foreign_json(self):
         source = fixture("forced-pass.json")
         bad_cases = (
@@ -82,7 +110,10 @@ class EgaroucidStudyImportTest(unittest.TestCase):
             ("gap", lambda record: record.pop("5"), "gap in its position history"),
             ("boolean policy", lambda record: record["4"].update(next_policy=True), "invalid next_policy"),
             ("missing metadata", lambda record: record.pop("memo"), "does not match"),
-            ("bad date", lambda record: record.update(date="2026-02-30"), "YYYY-MM-DD"),
+            ("nontext date", lambda record: record.update(date=20000102), "must be text"),
+            ("bad move with free-form date", lambda record: (
+                record.update(date="winter session"), record["4"].update(next_policy=63),
+            ), r"Move 1 \(a1\): illegal"),
             ("wrong final counts", lambda record: record.update(black_discs=18), "terminal board"),
         )
         for label, change, message in bad_cases:
@@ -132,9 +163,11 @@ class EgaroucidStudyImportTest(unittest.TestCase):
             self.assertEqual(original.nodes, original.mainline)
             self.assertEqual(opened, [])
 
-            path.write_text(fixture("gui-v7.8.4-game-files.json"), encoding="utf-8")
+            record = json.loads(fixture("gui-v7.8.4-game-files.json"))
+            path.write_text(json.dumps({**record, "date": "2000/01/02"}), encoding="utf-8")
             click("import-egaroucid")
             click("accept-import")
             self.assertEqual(len(opened), 1)
+            self.assertEqual(opened[0].metadata.played_on, date(2000, 1, 2))
             self.assertEqual(opened[0].metadata.memo, "memo, comma\n日本語と中文")
             self.assertEqual(original.displayed_position, initial_position())

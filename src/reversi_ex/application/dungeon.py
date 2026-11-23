@@ -5,7 +5,7 @@ from threading import Condition, Thread
 from uuid import uuid4
 
 from reversi_ex.domain import Position, Victory
-from reversi_ex.generation import DungeonWorker
+from reversi_ex.generation import DungeonFailureReason, DungeonGenerationError, DungeonProvenance, DungeonWorker
 
 from .game import DungeonSource
 
@@ -25,6 +25,7 @@ class DungeonReply:
     position: Position | None = None
     source: DungeonSource | None = None
     error: str | None = None
+    provenance: DungeonProvenance | None = None
 
 
 class DungeonRuntime:
@@ -93,10 +94,15 @@ class DungeonRuntime:
                         if self._request != request:
                             return DungeonReply(request, error="Generation cancelled.")
                     if (result := worker.poll()) is not None:
-                        return DungeonReply(request, result.position, DungeonSource(
-                            result.seed, result.generator_id, result.generator_version,
-                        ))
+                        source = DungeonSource(result.seed, result.generator_id, result.generator_version)
+                        return DungeonReply(request, result.position, source, provenance=result.provenance)
                     with self._condition:
                         self._condition.wait_for(lambda: self._request != request, timeout=0.04)
+        except DungeonGenerationError as error:
+            return DungeonReply(request, error=str(error), provenance=error.provenance)
         except (OSError, RuntimeError, ValueError) as error:
-            return DungeonReply(request, error=str(error))
+            reason = (DungeonFailureReason.INVALID_REQUEST if isinstance(error, ValueError)
+                      else DungeonFailureReason.WORKER_START_FAILED)
+            return DungeonReply(request, error=str(error), provenance=DungeonProvenance(
+                request.seed, failure_reason=reason,
+            ))

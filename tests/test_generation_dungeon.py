@@ -4,14 +4,16 @@ import os
 import subprocess
 import unittest
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
 from unittest.mock import patch
 
+from reversi_ex.application.dungeon import DungeonRequest, DungeonRuntime
 from reversi_ex.domain import Cell, Victory, legal_moves
-from reversi_ex.generation import DungeonGenerationError, DungeonWorker, generate_dungeon
+from reversi_ex.generation import DungeonFailureReason, DungeonGenerationError, DungeonWorker, generate_dungeon
 from reversi_ex.generation._runtime import generation_runtime
-from reversi_ex.generation.dungeon import _floor_mask, _position
+from reversi_ex.generation.dungeon import _floor_mask, _position, _run_generation
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +42,68 @@ def _slow_generation(*_args):
     sleep(30)
 
 
+def _run_generation_with_script(script, *args):
+    @contextmanager
+    def fixture_runtime():
+        with generation_runtime() as js:
+            js.eval(script, timeout_sec=2)
+            yield js
+
+    with patch("reversi_ex.generation._runtime.generation_runtime", fixture_runtime):
+        _run_generation(*args)
+
+
+def _run_generation_with_fallback(*args):
+    _run_generation_with_script(
+        "DungeonGenRegistry.get('axis-gallery').algorithm = () => { throw Error('fixture failure ' + 'x'.repeat(1000)); }",
+        *args,
+    )
+
+
+def _run_generation_with_retry_error(*args):
+    _run_generation_with_script("""
+        const normalAttempt = generateDungeonAttempt;
+        generateDungeonAttempt = (request) => {
+          if (request.generator_id !== null) throw Error('retry fixture failure');
+          return normalAttempt(request);
+        };
+    """, *args)
+
+
+def _run_generation_with_worker_exit(*args):
+    @contextmanager
+    def fixture_runtime():
+        with generation_runtime() as js:
+            call = js.call
+
+            def exit_during_retry(name, request, **options):
+                if request["generator_id"] is not None:
+                    raise SystemExit(7)
+                return call(name, request, **options)
+
+            with patch.object(js, "call", side_effect=exit_during_retry):
+                yield js
+
+    with patch("reversi_ex.generation._runtime.generation_runtime", fixture_runtime):
+        _run_generation(*args)
+
+
 class DungeonGenerationTests(unittest.TestCase):
+    def _runtime_reply(self, width, height, seed, *, timeout=15):
+        runtime = DungeonRuntime(timeout=timeout)
+        request = DungeonRequest(width, height, seed, Victory.MOST)
+        try:
+            runtime.submit(request)
+            deadline = monotonic() + timeout + 5
+            while (reply := runtime.poll(request)) is None:
+                self.assertLess(monotonic(), deadline)
+                sleep(0.01)
+            self.assertEqual(reply.request, request)
+            return reply
+        finally:
+            runtime.close()
+            runtime.wait_closed()
+
     def test_public_result_uses_domain_dimensions_victory_and_wall_overrides(self):
         result = generate_dungeon(11, 9, seed=843, victory=Victory.LEAST)
         self.assertEqual((result.seed, result.generator_id, result.position.victory), (843, "grid", Victory.LEAST))
@@ -79,6 +142,75 @@ class DungeonGenerationTests(unittest.TestCase):
         self.assertEqual(len(attempts), 8)
         self.assertTrue(all(attempt.generator_id == "geo-fixed-labyrinth" for attempt in attempts))
         self.assertFalse(any(attempt.playable for attempt in attempts))
+
+    def test_runtime_reports_seed_and_all_attempts_on_fixed_map_exhaustion(self):
+        seed = (1 << 66) + 5486
+        reply = self._runtime_reply(40, 40, seed)
+        self.assertIsNone(reply.position)
+        self.assertIsNone(reply.source)
+        self.assertIn("produced no playable opening", reply.error)
+        info = reply.provenance
+        self.assertEqual((info.seed, info.generator_id, info.actual_generator_id),
+                         (seed, "geo-fixed-labyrinth", "geo-fixed-labyrinth"))
+        self.assertEqual(info.generator_version, "465c38e74a9cd9450c31bc2f9a09e75082e7ff6f")
+        self.assertEqual(info.rng_version, "mulberry32-v1")
+        self.assertIs(info.failure_reason, DungeonFailureReason.NO_PLAYABLE_OPENING)
+        self.assertEqual([attempt.seed for attempt in info.attempts], list(range(5486, 5494)))
+        for attempt in info.attempts:
+            self.assertFalse(attempt.playable)
+            self.assertFalse(attempt.used_fallback)
+            self.assertIn("Neither side has a legal opening move.", attempt.diagnostics)
+
+    def test_runtime_reports_real_addon_fallback_with_bounded_diagnostics(self):
+        with patch("reversi_ex.generation.dungeon._run_generation", _run_generation_with_fallback):
+            reply = self._runtime_reply(17, 13, 2897)
+        self.assertIsNone(reply.error)
+        self.assertTrue(legal_moves(reply.position) or legal_moves(reply.position, Cell.WHITE))
+        self.assertEqual(reply.source.generator_id, "axis-gallery")
+        info = reply.provenance
+        self.assertEqual((info.seed, info.generator_id, info.actual_generator_id), (2897, "axis-gallery", "field"))
+        self.assertIsNone(info.failure_reason)
+        attempt, = info.attempts
+        self.assertTrue(attempt.used_fallback)
+        self.assertTrue(attempt.playable)
+        detail, = attempt.diagnostics
+        self.assertIn("fixture failure", detail)
+        self.assertLessEqual(len(detail), 512)
+
+    def test_runtime_reports_completed_attempts_on_a_generation_exception(self):
+        with patch("reversi_ex.generation.dungeon._run_generation", _run_generation_with_retry_error):
+            reply = self._runtime_reply(40, 40, 5486)
+        self.assertIn("retry fixture failure", reply.error)
+        self.assertIsNone(reply.position)
+        self.assertIsNone(reply.source)
+        info = reply.provenance
+        self.assertIs(info.failure_reason, DungeonFailureReason.GENERATION_ERROR)
+        self.assertEqual((info.seed, info.generator_id), (5486, "geo-fixed-labyrinth"))
+        attempt, = info.attempts
+        self.assertEqual(attempt.seed, 5486)
+        self.assertFalse(attempt.playable)
+
+    def test_runtime_reports_a_timeout_without_guessing_which_generator_ran(self):
+        with patch("reversi_ex.generation.dungeon._run_generation", _slow_generation):
+            reply = self._runtime_reply(8, 8, 5602, timeout=0)
+        self.assertIsNone(reply.position)
+        self.assertIs(reply.provenance.failure_reason, DungeonFailureReason.TIMEOUT)
+        self.assertEqual(reply.provenance.seed, 5602)
+        self.assertIsNone(reply.provenance.generator_id)
+        self.assertIsNone(reply.provenance.actual_generator_id)
+        self.assertEqual(reply.provenance.attempts, ())
+
+    def test_runtime_recovers_last_completed_attempt_after_worker_exit(self):
+        with patch("reversi_ex.generation.dungeon._run_generation", _run_generation_with_worker_exit):
+            reply = self._runtime_reply(40, 40, 5486)
+        self.assertIsNone(reply.position)
+        self.assertIn("exited with code 7", reply.error)
+        info = reply.provenance
+        self.assertIs(info.failure_reason, DungeonFailureReason.WORKER_EXIT)
+        self.assertEqual((info.seed, info.generator_id), (5486, "geo-fixed-labyrinth"))
+        attempt, = info.attempts
+        self.assertEqual(attempt.seed, 5486)
+        self.assertFalse(attempt.playable)
 
     def test_async_worker_success_timeout_and_cancel_reap_children(self):
         with DungeonWorker(40, 9, seed=5602) as worker:
