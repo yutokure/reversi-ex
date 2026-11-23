@@ -12,8 +12,8 @@ from uuid import uuid4
 from reversi_ex.domain import Cell, Color, MatchResult, Position, TurnResolution, Victory, resolve_turn
 
 from . import native
-from .profiles import EX_ENGINE_VERSIONS, EngineId, EngineProfile, resolve_profile
-from .result import EngineResult
+from .profiles import EX_ENGINE_VERSIONS, DifficultyId, EngineId, EngineProfile, resolve_profile
+from .result import CandidateRange, EngineResult
 
 RULES_ID = "reversi-ex-v1"
 _STOP_GRACE = 0.15
@@ -48,6 +48,13 @@ class SearchRequest:
     @property
     def side_to_move(self) -> Color:
         return self.position.side_to_move
+
+    @property
+    def candidate_range(self) -> CandidateRange:
+        if (self.kind is SearchKind.GAME and self.profile.engine_id is EngineId.EX
+                and self.profile.difficulty_id not in (DifficultyId.VERY_EASY, DifficultyId.EASY)):
+            return CandidateRange.BEST_MOVE
+        return CandidateRange.ALL_CANDIDATES
 
     def matches(
         self, *, kind: SearchKind, document_id: str, node_id: int | str,
@@ -108,6 +115,7 @@ def _prepare(request: SearchRequest) -> TurnResolution | SearchReply:
         result = EngineResult(
             (), "terminal_disc_difference", position.side_to_move, "actual_discs", "rules",
             "complete", 0, score=score, bound="exact", completeness="exact",
+            candidate_range=request.candidate_range, legal_count=0, pv_complete=True,
         )
         return SearchReply(request, "complete", result, terminal=resolution.result)
     reason = capability_reason(resolution.position, request.profile, request.scoring_id)
@@ -140,6 +148,7 @@ def _execute(
 
             result = search_ex(
                 resolution.position, request.profile, cancelled=cancelled, on_checkpoint=publish_checkpoint,
+                candidate_range=request.candidate_range,
             )
         else:
             from .worker import search_ex_checkpoint

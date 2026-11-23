@@ -7,8 +7,8 @@ from typing import NamedTuple
 
 from ..domain.board import Cell, Color, Coordinate, Position, Victory, opponent
 from ..domain.rules import Move, move_at
-from .profiles import EX_ENGINE_VERSIONS, EngineId, EngineProfile
-from .result import EX_POINT_LIMIT, Candidate, EngineResult, ExCandidate
+from .profiles import EX_ENGINE_VERSIONS, DifficultyId, EngineId, EngineProfile
+from .result import EX_POINT_LIMIT, Candidate, CandidateRange, EngineResult, ExCandidate
 
 _WIN_VALUE = EX_POINT_LIMIT + 1
 _INFINITY = 16384
@@ -252,7 +252,8 @@ def _root_candidate(
 
 def _iteration_result(
     lines: list[_Line], depth: int, solved: bool, position: Position, passed: Color | None,
-    point_scoring: str, requested_scoring: str | None,
+    point_scoring: str, requested_scoring: str | None, candidate_range: CandidateRange,
+    legal_count: int,
 ) -> EngineResult:
     sign = -1 if passed is not None else 1
     lines.sort(key=lambda line: -line.utility)
@@ -270,6 +271,7 @@ def _iteration_result(
     return EngineResult(
         candidates, kind, position.side_to_move, scoring, "search", status, depth,
         score=score, passed=passed, bound=bound, completeness=completeness, asset_id="builtin",
+        candidate_range=candidate_range, legal_count=legal_count,
     )
 
 
@@ -281,6 +283,7 @@ def search_ex(
     retain_completed_on_cancel: bool = False,
     scoring_id: str | None = None,
     on_checkpoint: Callable[[float, EngineResult], None] | None = None,
+    candidate_range: CandidateRange = CandidateRange.ALL_CANDIDATES,
 ) -> EngineResult:
     """Return comparable candidates from the last completed depth.
 
@@ -309,6 +312,7 @@ def search_ex(
     last_checkpoint = None
     solved = False
     status = "complete"
+    legal_count = None
     try:
         search = _Search(position, deadline, cancelled, legacy_evaluation=legacy)
         side, other = perspective, opponent(perspective)
@@ -319,6 +323,7 @@ def search_ex(
                 return EngineResult(
                     (), "terminal_disc_difference", perspective, _DISC_SCORING, "rules", "complete", 0,
                     score=search.disc_difference(side, other), bound="exact", completeness="exact",
+                    candidate_range=candidate_range, legal_count=0, pv_complete=True,
                 )
             passed = side
             side, other = other, side
@@ -326,20 +331,32 @@ def search_ex(
         empties = position.stones.count(Cell.EMPTY) - position.topology.wall_mask.count(1)
         max_depth = empties if profile.level is None else min(profile.level, empties)
         moves = search.moves(side)
+        legal_count = len(moves)
+        if profile.difficulty_id is DifficultyId.VERY_HARD and profile.level == 8 and empties <= 10:
+            max_depth = empties
         first = min(moves, key=search.move_priority)
         for depth in range(1, max_depth + 1):
             iteration = []
+            alpha = -_INFINITY
             for move in moves:
                 search.check_stop()
-                # A full root window gives every candidate a comparable utility.
-                iteration.append(search.play(move, side, other, depth, -_INFINITY, _INFINITY))
+                line = search.play(move, side, other, depth, alpha, _INFINITY)
+                iteration.append(line)
+                if candidate_range is CandidateRange.BEST_MOVE:
+                    alpha = max(alpha, line.utility)
             completed_at = monotonic()
             if completed_at >= deadline:
                 raise _SearchStopped("timeout")
             completed, completed_depth = iteration, depth
             solved = all(line.solved for line in completed)
+            if candidate_range is CandidateRange.BEST_MOVE:
+                best_index = max(range(len(iteration)), key=lambda index: iteration[index].utility)
+                completed = [iteration[best_index]]
+                moves.insert(0, moves.pop(best_index))
             if on_checkpoint is not None:
-                last_checkpoint = _iteration_result(completed, depth, solved, position, passed, point_scoring, scoring_id)
+                last_checkpoint = _iteration_result(
+                    completed, depth, solved, position, passed, point_scoring, scoring_id, candidate_range, legal_count,
+                )
                 on_checkpoint(completed_at, last_checkpoint)
             search.check_cancelled()
             if solved:
@@ -351,15 +368,17 @@ def search_ex(
         return EngineResult(
             (), "uncomputed", perspective, scoring_id or point_scoring, "search", status, None,
             passed=passed, completeness="uncomputed",
+            candidate_range=candidate_range, legal_count=legal_count,
         )
     if completed_depth is None:
         return EngineResult(
             (Candidate(first.coordinate, 0),), "uncomputed", perspective, scoring_id or point_scoring,
             "fallback", status, None, passed=passed, completeness="uncomputed",
+            candidate_range=candidate_range, legal_count=legal_count,
         )
 
     result = last_checkpoint or _iteration_result(
-        completed, completed_depth, solved, position, passed, point_scoring, scoring_id,
+        completed, completed_depth, solved, position, passed, point_scoring, scoring_id, candidate_range, legal_count,
     )
     if status == "cancelled":
         return replace(result, status="partial")
