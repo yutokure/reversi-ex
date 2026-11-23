@@ -284,8 +284,9 @@ class GameSession:
         )
 
     def _invalidate_analysis(self) -> None:
-        if self._analysis_request is not None and self._runtime is not None:
-            self._runtime.cancel(self._analysis_request)
+        request = self._analysis_request or self._preparing_request(self._analysis_reply)
+        if request is not None and self._runtime is not None:
+            self._runtime.cancel(request)
         self._analysis_request = None
         self._analysis_reply = None
         self._analysis_suppressed = False
@@ -295,8 +296,9 @@ class GameSession:
         self._analysis_suppressed = True
 
     def _invalidate_game_search(self) -> None:
-        if self._game_request is not None and self._runtime is not None:
-            self._runtime.cancel(self._game_request)
+        request = self._game_request or self._preparing_request(self._ai_reply)
+        if request is not None and self._runtime is not None:
+            self._runtime.cancel(request)
         self._game_request = None
         self._pending_move = None
         self._ai_reply = None
@@ -520,7 +522,7 @@ class GameSession:
         self._bind_runtime(runtime)
         self._analysis_suppressed = False
         if self._analysis_request is None and self._can_prepare(self._analysis_reply):
-            request = SearchRequest(**self._request_fields(SearchKind.ANALYSIS))
+            request = self._preparing_request(self._analysis_reply) or SearchRequest(**self._request_fields(SearchKind.ANALYSIS))
             self._analysis_reply = self._native_readiness(runtime, request)
             if self._analysis_reply is None and runtime.submit(request):
                 self._analysis_request = request
@@ -531,12 +533,21 @@ class GameSession:
         return reply is None or reply.status == "native_preparing"
 
     @staticmethod
+    def _preparing_request(reply: SearchReply | None) -> SearchRequest | None:
+        return reply.request if reply is not None and reply.status == "native_preparing" else None
+
+    @staticmethod
     def _native_readiness(runtime: SearchRuntime, request: SearchRequest) -> SearchReply | None:
-        if request.profile.engine_id is EngineId.EGAROUCID:
-            status = runtime.prepare_native(request.position, request.profile)
-            if status is not None:
-                return SearchReply(request, status)
-        return None
+        if request.profile.engine_id is not EngineId.EGAROUCID:
+            return None
+        resolution = resolve_turn(request.position)
+        if resolution.result is not None:
+            return None
+        reason = capability_reason(resolution.position, request.profile, request.scoring_id)
+        if reason is not None:
+            return SearchReply(request, "unsupported", error=reason)
+        status = runtime.prepare_native(request)
+        return SearchReply(request, status) if status is not None else None
 
     def _poll_analysis(self, runtime: SearchRuntime) -> None:
         request = self._analysis_request
@@ -557,7 +568,7 @@ class GameSession:
         events = ()
         if self._is_live() and self.settings.seat(self.controller_color) is not None:
             if self._game_request is None and self._can_prepare(self._ai_reply):
-                request = SearchRequest(**self._request_fields(SearchKind.GAME))
+                request = self._preparing_request(self._ai_reply) or SearchRequest(**self._request_fields(SearchKind.GAME))
                 self._ai_reply = self._native_readiness(runtime, request)
                 if self._ai_reply is None and runtime.submit(request):
                     self._game_request = request

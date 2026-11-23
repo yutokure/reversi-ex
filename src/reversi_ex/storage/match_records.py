@@ -356,9 +356,18 @@ def match_record_path(root: Path, match_id: str) -> Path:
     return root / "matches" / f"{identity}.json"
 
 
-def load_match_by_id(root: Path, match_id: str, *, animate: bool = True) -> GameSession:
-    """Restore the newest valid exact-ID record from the archive or continue slot."""
-    paths = (match_record_path(root, match_id), root / "match.json")
+def load_match_by_id(
+    root: Path, match_id: str, *, animate: bool = True, checkpoint: GameSession | None = None,
+    settled_reward: ExpReward | None = None,
+) -> GameSession:
+    """Prefer a validated final record over any earlier checkpoint for the same ID."""
+    archive = match_record_path(root, match_id)
+    paths = (archive, root / "match.json") if checkpoint is None else (archive,)
+    if checkpoint is not None and checkpoint.match_id != match_id:
+        raise ValueError("Checkpoint ID does not match the requested match.")
+    if (checkpoint is not None and checkpoint.phase is MatchPhase.FINISHED
+            and (settled_reward is None or checkpoint.reward == settled_reward)):
+        return checkpoint
     candidates = []
     error = None
     for path in paths:
@@ -368,15 +377,24 @@ def load_match_by_id(root: Path, match_id: str, *, animate: bool = True) -> Game
             continue
         except OSError as exc:
             error = exc
+    newest = checkpoint
     for _, path in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
         try:
             game = load_match(path, animate=animate)
             if game.match_id == match_id:
-                return game
-            if path == paths[0]:
+                if (game.phase is MatchPhase.FINISHED
+                        and (settled_reward is None or game.reward == settled_reward)):
+                    return game
+                if newest is None:
+                    newest = game
+            elif path == archive:
                 raise ValueError("Archived match ID does not match the requested match.")
         except (OSError, ValueError) as exc:
             error = exc
+    if settled_reward is not None:
+        raise ValueError("EXP is already settled for this match, but its final record is unavailable.") from error
+    if newest is not None:
+        return newest
     if error is not None:
         raise error
     raise FileNotFoundError("No saved record for the requested match.")
@@ -460,6 +478,9 @@ class ExpLedger:
 
     def contains(self, reward: ExpReward) -> bool:
         return reward in self._read()
+
+    def reward_for(self, match_id: str) -> ExpReward | None:
+        return next((reward for reward in self._read() if reward.match_id == match_id), None)
 
     def award(self, reward: ExpReward | None) -> bool:
         """Return whether this finalized reward was written on this call."""

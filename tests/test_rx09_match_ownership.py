@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from reversi_ex.ai.result import Candidate, EngineResult
-from reversi_ex.ai.runtime import SearchReply
+from reversi_ex.ai.runtime import SearchReply, _prepare
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings
 from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase, StudySource
 from reversi_ex.domain import Cell, Mode, initial_position, legal_moves
@@ -21,8 +21,8 @@ class ControlledRuntime:
         self.readiness = None
         self.preparation = []
 
-    def prepare_native(self, position, profile):
-        self.preparation.append((position, profile))
+    def prepare_native(self, request):
+        self.preparation.append(request)
         return self.readiness
 
     def submit(self, request):
@@ -104,9 +104,13 @@ class MatchOwnershipTests(unittest.TestCase):
         self.assertEqual(runtime.requests, [])
         self.assertEqual(game.ai_reply.status, "native_preparing")
         self.assertEqual(game.analysis_reply.status, "native_preparing")
+        match_preparation, analysis_preparation = runtime.preparation
+        game.update(runtime)
+        self.assertEqual(runtime.preparation, [match_preparation, analysis_preparation] * 2)
 
         game.change_ai(Cell.WHITE, AiSeatConfig.choose("ex", "hard"))
         game.show_first()
+        self.assertEqual(runtime.cancelled, [match_preparation, analysis_preparation])
         runtime.readiness = "book_initialization_failed"
         game.update(runtime)
         self.assertEqual(runtime.requests, [])
@@ -121,6 +125,27 @@ class MatchOwnershipTests(unittest.TestCase):
         self.assertIs(match.profile, game.settings.white.profile)
         self.assertEqual(analysis.position, game.latest.position)
         self.assertEqual(analysis.settings_revision, game.analysis_revision)
+
+    def test_match_native_analysis_checks_scoring_before_preparation_and_keeps_terminal_resolution(self):
+        settings = MatchSettings(analysis=AnalysisConfig.choose("egaroucid", "easy", scoring_id="actual_discs"))
+        game = GameSession.start(settings=settings)
+        runtime = ControlledRuntime()
+        runtime.readiness = "eval_initialization_failed"
+        self.assertIsNone(game.request_analysis(runtime))
+        self.assertEqual(game.analysis_reply.status, "unsupported")
+        self.assertIn("scoring policy", game.analysis_reply.error)
+        self.assertEqual(runtime.preparation, [])
+        self.assertEqual(runtime.requests, [])
+        self.assertEqual(game.settings, settings)
+
+        game = GameSession.start(parse_legacy_board(".WB#\n####\n####\n####"), settings=settings, animate=False)
+        game.submit_move((0, 0))
+        request = game.request_analysis(runtime)
+        self.assertEqual(runtime.preparation, [])
+        self.assertIs(runtime.requests[-1], request)
+        result = _prepare(request)
+        self.assertIs(result.terminal.winner, Cell.BLACK)
+        self.assertEqual(result.result.scoring_id, "actual_discs")
 
     def test_dungeon_fallback_trace_round_trips_with_unchanged_same_board_rematch(self):
         position = initial_position(Mode.NORMAL, 17, 13)

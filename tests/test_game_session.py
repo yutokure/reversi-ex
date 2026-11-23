@@ -36,7 +36,7 @@ class _FakeRuntime:
         self.cancelled = []
         self.inbox = {}
 
-    def prepare_native(self, position, profile):
+    def prepare_native(self, request):
         return None
 
     def submit(self, request):

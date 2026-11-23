@@ -11,7 +11,7 @@ import pygame
 from reversi_ex.ai.profiles import DifficultyId, EngineId
 from reversi_ex.ai.result import EngineResult, ExCandidate
 from reversi_ex.ai.runtime import SearchReply, SearchRuntime
-from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
+from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings
 from reversi_ex.application.dungeon import DungeonReply, DungeonRuntime
 from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase
 from reversi_ex.application.match import AiConfigurationChanged
@@ -689,6 +689,17 @@ class GameUITests(unittest.TestCase):
         self.assertIsNotNone(reply.result, reply.error)
         self.assertEqual(reply.result.scoring_id, "actual_discs")
 
+    def test_match_analysis_shows_unsupported_scoring_before_native_initialization(self):
+        config = AnalysisConfig.choose("egaroucid", "easy", visible=True, scoring_id="actual_discs")
+        session = GameSession.start(settings=MatchSettings(analysis=config))
+        self.game = GameUI(self.runtime, self.directory, session=session)
+        self.game.skin.language_id = "en"
+        with patch.object(self.runtime, "prepare_native", return_value="eval_initialization_failed") as prepare:
+            self.game.update(self.now)
+        prepare.assert_not_called()
+        self.assertEqual(self.game.analysis_config, config)
+        self.assertIn("does not support this scoring policy", self.game.analysis_status)
+
     def test_repeated_and_chained_research_launches_restore_exact_match_and_cold_saved_source(self):
         settings = MatchSettings(white=None)
         source = GameSession.start(settings=settings, animate=False)
@@ -748,6 +759,177 @@ class GameUITests(unittest.TestCase):
             self.assertEqual(self.game.study.document_id, study.document_id)
             self.assertTrue(self.game.notice)
 
+    def test_stale_continue_and_study_restore_use_the_settled_terminal_checkpoint(self):
+        opening = parse_legacy_board(".WB#\n####\n####\n####")
+        source = GameSession.start(opening, animate=False)
+        self.game = GameUI(self.runtime, self.directory, session=source)
+        self.click("save")
+        slot = self.directory / "match.json"
+        study = StudyDocument.from_match(source)
+        StudyLibrary(self.directory).save(study)
+        source.change_ai(Cell.WHITE, AiSeatConfig.choose("ex", "hard"))
+        self.game.play_square((0, 0))
+        reward = source.reward
+        archive = match_record_path(self.directory, source.match_id)
+        save_match(archive, source)
+        stale = load_match(slot)
+        self.assertIs(stale.phase, MatchPhase.ACTIVE)
+        save_match(slot, stale)
+
+        with self.subTest(via="same process"):
+            self.click("load")
+            self.assertIs(self.game.session, source)
+            self.assertFalse(source.can_move)
+        for via_study in (False, True):
+            with self.subTest(via_study=via_study):
+                self.game = GameUI(self.runtime, self.directory, start_home=True)
+                if via_study:
+                    self.game.open_home_study(study.document_id)
+                    self.click("match-tab")
+                else:
+                    self.click("home-continue")
+                restored = self.game.session
+                self.assertEqual(restored.match_id, source.match_id)
+                self.assertEqual(restored.history, source.history)
+                self.assertEqual(restored.settings, source.settings)
+                self.assertIs(restored.phase, MatchPhase.FINISHED)
+                self.assertFalse(restored.can_move)
+                self.assertEqual(self.game.ledger.total, reward.exp)
+                self.click("rematch")
+                self.assertNotEqual(self.game.session.match_id, source.match_id)
+                self.assertEqual(self.game.ledger.total, reward.exp)
+
+    def test_settled_legacy_slot_without_terminal_record_fails_recoverably(self):
+        source = GameSession.start(parse_legacy_board(".WB#\n####\n####\n####"), animate=False)
+        slot = self.directory / "match.json"
+        save_match(slot, source)
+        study = StudyDocument.from_match(source)
+        StudyLibrary(self.directory).save(study)
+        source.submit_move((0, 0))
+        self.game.ledger.award(source.reward)
+        self.game = GameUI(self.runtime, self.directory, start_home=True)
+        self.game.skin.language_id = "en"
+        self.click("home-continue")
+        self.assertTrue(self.game.in_home)
+        self.assertFalse(self.game.has_match)
+        self.assertIn("final record is unavailable", self.game.notice)
+        self.game.open_home_study(study.document_id)
+        self.click("match-tab")
+        self.assertTrue(self.game.in_study)
+        self.assertIn("source match is unavailable", self.game.notice)
+        save_match(match_record_path(self.directory, source.match_id), source)
+        self.click("match-tab")
+        self.assertEqual(self.game.session.history, source.history)
+        self.assertEqual(self.game.ledger.total, source.reward.exp)
+
+    def test_setup_and_linked_study_editor_release_suspension_only_in_match(self):
+        for explicitly_paused in (False, True):
+            with self.subTest(explicitly_paused=explicitly_paused):
+                source = GameSession.start(settings=MatchSettings(white=None), animate=False)
+                self.game = GameUI(self.runtime, self.directory, session=source)
+                if explicitly_paused:
+                    self.click("pause")
+                self.click("new")
+                self.click("mode-sandbox")
+                self.click("confirm-setup")
+                self.assertTrue(self.game.in_editor)
+                self.assertFalse(source.can_move)
+                self.click("exit")
+                self.assertEqual(source.can_move, not explicitly_paused)
+                self.click("review")
+                self.click("study-new")
+                self.click("research-edit")
+                self.click("exit")
+                self.assertTrue(self.game.in_study)
+                self.assertFalse(source.can_move)
+                self.click("match-tab")
+                self.assertIs(self.game.session, source)
+                if explicitly_paused:
+                    self.assertIs(source.phase, MatchPhase.PAUSED)
+                    self.click("pause")
+                self.game.play_square((3, 2))
+                self.assertEqual(source.latest.last_move.move.coordinate, (3, 2))
+
+    def test_trial_editor_exits_archive_even_without_a_move_and_retry_with_draft_intact(self):
+        for editor_button in ("restore-draft", "edit-position"):
+            with self.subTest(editor_button=editor_button):
+                self.game = GameUI(self.runtime, self.directory)
+                self.click("editor-tab")
+                draft = self.game.editor.draft
+                draft.edit_displayed(parse_legacy_board("....\n.WB.\n.BW.\n...."))
+                draft.set_starting_color(None)
+                draft.set_starting_color(Cell.WHITE)
+                self.assertTrue(draft.undo())
+                snapshot = draft.state, draft.can_undo, draft.can_redo
+                self.click("try")
+                trial = self.game.session
+                if editor_button == "edit-position":
+                    self.game.play_square(legal_moves(trial.latest.position)[0].coordinate)
+                    self.click("history-0")
+                    self.assertFalse(trial.at_latest)
+                else:
+                    self.assertEqual(trial.events, ())
+                shown = trial.displayed
+                archive = match_record_path(self.directory, trial.match_id)
+                with patch("reversi_ex.presentation.game.save_match", side_effect=OSError("disk full")):
+                    self.click(editor_button)
+                self.assertFalse(self.game.in_editor)
+                self.assertIs(self.game.session, trial)
+                self.assertEqual(trial.displayed, shown)
+                self.assertEqual(draft.state, snapshot[0])
+                self.assertTrue(draft.in_trial)
+                self.assertIn("disk full", self.game.notice)
+                self.assertFalse(archive.exists())
+                self.click(editor_button)
+                self.assertTrue(self.game.in_editor)
+                if editor_button == "edit-position":
+                    self.assertTrue(draft.undo())
+                self.assertEqual((draft.state, draft.can_undo, draft.can_redo), snapshot)
+                self.assertEqual(load_match(archive).displayed, shown)
+                self.game = GameUI(self.runtime, self.directory, start_home=True)
+                self.click("home-records")
+                self.assertEqual(sum(path == archive for path, _ in self.game.home_records.matches), 1)
+                self.game.open_saved_record(archive)
+                self.assertEqual(self.game.study.source_match_id, trial.match_id)
+                self.assertEqual(self.game.study.initial_position, shown.position)
+
+    def test_cold_study_derivation_uses_source_seats_or_requires_explicit_confirmation(self):
+        board = parse_legacy_board("....\n.WB.\n.BW.\n....")
+        source = GameSession.start(board, settings=MatchSettings(white=None), animate=False)
+        study = StudyDocument.from_match(source)
+        StudyLibrary(self.directory).save(study)
+        archive = match_record_path(self.directory, source.match_id)
+        save_match(archive, source)
+        other = GameSession.start()
+        save_match(self.directory / "match.json", other)
+        self.game = GameUI(self.runtime, self.directory, start_home=True)
+        self.game.open_home_study(study.document_id)
+        self.click("research-play")
+        child = self.game.session
+        self.assertNotEqual(child.match_id, source.match_id)
+        self.assertEqual(child.settings, source.settings)
+        self.assertEqual(child.study_source.document_id, study.document_id)
+        self.assertEqual(self.game.ledger.total, 0)
+
+        archive.unlink()
+        self.game = GameUI(self.runtime, self.directory, session=other)
+        self.game.open_home_study(study.document_id)
+        self.click("research-play")
+        self.assertIs(self.game.session, other)
+        self.assertTrue(self.game.in_study)
+        self.click("close-setup")
+        self.assertIs(self.game.session, other)
+        self.click("research-play")
+        self.choose_profile("profile-2", EngineId.EGAROUCID, DifficultyId.EASY)
+        self.click("confirm-setup")
+        self.assertIs(self.game.session, other)
+        self.assertIn("8×8", self.game.settings.issues[Cell.WHITE])
+        self.click("human-2")
+        self.click("confirm-setup")
+        self.assertNotEqual(self.game.session.match_id, other.match_id)
+        self.assertIsNone(self.game.session.settings.white)
+        self.assertEqual(self.game.session.study_source.document_id, study.document_id)
+
     def test_trial_archive_and_reward_failures_preserve_exact_trial_until_retry(self):
         opening = parse_legacy_board(".WB#\n####\n####\n####")
         self.game.open_editor()
@@ -786,6 +968,9 @@ class GameUITests(unittest.TestCase):
         with patch.object(self.game.ledger, "award", side_effect=OSError("EXP is unavailable")):
             self.game.play_square((0, 0))
             self.assertEqual(self.game.ledger.total, 0)
+            archive = load_match(match_record_path(self.directory, match.match_id))
+            self.assertEqual(archive.history, match.history)
+            self.assertEqual(archive.reward, match.reward)
             self.click("rematch")
             self.assertIs(self.game.session, match)
         self.click("rematch")
@@ -912,7 +1097,7 @@ class GameUITests(unittest.TestCase):
         self.click("stamp")
         previous_draft = draft.state
         self.click("exit")
-        self.click("pause")
+        self.assertTrue(original.can_move)
         self.click("new")
         self.click("mode-dungeon")
         self.click("confirm-setup")
