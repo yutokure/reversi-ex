@@ -21,7 +21,12 @@ class RecordedRuntime:
     def __init__(self):
         self.submitted = []
         self.cancelled = []
+        self.stopped = []
         self.replies = {}
+        self.verified_asset = None
+        self.native_status = None
+        self.native_preparations = []
+        self.defer_stop = False
 
     def submit(self, request):
         self.submitted.append(request)
@@ -29,6 +34,18 @@ class RecordedRuntime:
 
     def cancel(self, request):
         self.cancelled.append(request)
+
+    def stop_analysis(self, request):
+        self.stopped.append(request)
+        if not self.defer_stop:
+            self.replies.setdefault(request.job_id, SearchReply(request, "cancelled"))
+
+    def native_asset_id(self, profile):
+        return self.verified_asset
+
+    def prepare_native(self, position, profile, *, retry=False):
+        self.native_preparations.append((position, profile))
+        return self.native_status
 
     def poll(self, request):
         return self.replies.pop(request.job_id, None)
@@ -83,7 +100,8 @@ class StudyAnalysisTest(unittest.TestCase):
         self.runtime.complete(active)
         self.analysis.update()
         self.assertEqual({entry.node_id for entry in self.analysis.evaluations}, {0, 2})
-        self.assertEqual(self.analysis.current_reply.request, current)
+        self.assertIsNone(self.analysis.current_reply)
+        self.assertEqual(self.analysis.selected_evaluation().node_id, current.node_id)
         self.analysis.start_full()
         self.assertEqual(self.analysis.progress, (2, 3))
         self.assertEqual(self.runtime.submitted[-1].node_id, 1)
@@ -111,6 +129,52 @@ class StudyAnalysisTest(unittest.TestCase):
         self.assertFalse(self.analysis.evaluations)
         self.assertIsNone(self.analysis.current_reply)
 
+    def test_explicit_stop_keeps_same_job_checkpoint_but_navigation_invalidates_pending_stop(self):
+        for engine in ("ex", "egaroucid"):
+            with self.subTest(engine=engine):
+                self.study.select_node(2)
+                self.study.set_analysis_config(AnalysisConfig.choose(engine, "easy", visible=True))
+                runtime = RecordedRuntime()
+                runtime.defer_stop = True
+                if engine == "egaroucid":
+                    runtime.verified_asset = "active-assets"
+                analysis = StudyAnalysis(self.study, runtime)
+
+                def partial(request):
+                    result = replace(result_for(request.position), status="partial")
+                    if engine == "egaroucid":
+                        result = replace(result, value_kind="egaroucid_disc_difference",
+                                         scoring_id="egaroucid_discs", asset_id=runtime.verified_asset)
+                    runtime.replies[request.job_id] = SearchReply(request, result.status, result)
+
+                analysis.start_current()
+                current = runtime.submitted[-1]
+                analysis.stop_current()
+                self.assertTrue(analysis.current_pending)
+                partial(current)
+                analysis.update()
+                self.assertFalse(analysis.current_pending)
+                self.assertEqual(analysis.current_reply.result.status, "partial")
+
+                analysis.start_full()
+                root = runtime.submitted[-1]
+                analysis.stop_full()
+                partial(root)
+                analysis.update()
+                self.assertFalse(analysis.full_pending)
+                self.assertEqual(analysis.progress, (2, 3))
+                self.assertEqual({entry.node_id for entry in analysis.evaluations}, {0, 2})
+                analysis.start_full()
+                to_discard = runtime.submitted[-1]
+                self.assertEqual(to_discard.node_id, 1)
+                analysis.stop_full()
+                self.study.select_node(0)
+                partial(to_discard)
+                analysis.update()
+                self.assertIn(to_discard, runtime.cancelled)
+                self.assertEqual({entry.node_id for entry in analysis.evaluations}, {0, 2})
+                self.assertEqual(runtime.stopped, [current, root, to_discard])
+
     def test_native_history_requires_the_verified_asset_for_current_and_full_reuse(self):
         config = AnalysisConfig.choose("egaroucid", "easy", visible=True, scoring_id="egaroucid_discs")
         self.study.set_analysis_config(config)
@@ -129,7 +193,8 @@ class StudyAnalysisTest(unittest.TestCase):
         for trusted_id in (None, "active-assets"):
             with self.subTest(trusted_id=trusted_id):
                 runtime = RecordedRuntime()
-                analysis = StudyAnalysis(self.study, runtime, native_asset_id=trusted_id)
+                runtime.verified_asset = trusted_id
+                analysis = StudyAnalysis(self.study, runtime)
                 analysis.restore(entries)
                 self.study.select_node(0)
                 self.assertEqual(analysis.selected_evaluation(), match if trusted_id else None)
@@ -146,6 +211,74 @@ class StudyAnalysisTest(unittest.TestCase):
                 self.assertEqual(analysis.progress, (0, 3))
                 self.assertEqual(runtime.submitted[-1].node_id, 0)
                 self.assertEqual(analysis.evaluations, entries)
+
+    def test_full_resume_waits_for_verified_current_assets_and_rejects_changed_metadata(self):
+        config = AnalysisConfig.choose("egaroucid", "easy", visible=True)
+        self.study.set_analysis_config(config)
+        root = self.study.mainline[0]
+        result = replace(result_for(root.position), value_kind="egaroucid_disc_difference",
+                         scoring_id="egaroucid_discs", asset_id="active-assets")
+        entry = NodeEvaluation(root.node_id, root.position.position_hash, config.profile, None,
+                               RULES_ID, "active-assets", result)
+        old_profile, old_asset = self.study.mainline[1:]
+        retained = (entry, replace(entry, node_id=old_profile.node_id, position_hash=old_profile.position.position_hash,
+                                   profile=replace(config.profile, engine_version="old-version"),
+                                   result=replace(result, perspective=old_profile.position.side_to_move)),
+                    replace(entry, node_id=old_asset.node_id, position_hash=old_asset.position.position_hash,
+                            asset_id="old-assets", result=replace(result, asset_id="old-assets")))
+        for verified_asset, first, finished in (("active-assets", 1, 1), ("changed-assets", 0, 0)):
+            with self.subTest(verified_asset=verified_asset):
+                runtime = RecordedRuntime()
+                runtime.native_status = "native_preparing"
+                analysis = StudyAnalysis(self.study, runtime)
+                analysis.restore(retained)
+                analysis.start_full()
+                self.assertTrue(analysis.full_pending)
+                self.assertEqual(runtime.submitted, [])
+                self.assertEqual(runtime.native_preparations, [(root.position, config.profile)])
+                runtime.verified_asset = verified_asset
+                runtime.native_status = None
+                analysis.update()
+                self.assertEqual(analysis.progress, (finished, 3))
+                self.assertEqual(runtime.submitted[-1].node_id, first)
+
+    def test_native_readiness_gates_current_and_full_and_keeps_exact_failure_status(self):
+        config = AnalysisConfig.choose("egaroucid", "easy", visible=True)
+        self.study.set_analysis_config(config)
+        self.runtime.native_status = "native_preparing"
+        self.analysis.start_current()
+        self.assertTrue(self.analysis.current_preparing)
+        self.assertEqual(self.runtime.submitted, [])
+        self.runtime.native_status = "eval_initialization_failed"
+        self.analysis.update()
+        self.assertFalse(self.analysis.current_pending)
+        self.assertEqual(self.analysis.current_reply.status, "eval_initialization_failed")
+        self.assertEqual(self.study.analysis_config, config)
+        self.assertEqual(self.runtime.submitted, [])
+
+        self.runtime.native_status = "native_preparing"
+        self.analysis.start_full()
+        self.assertTrue(self.analysis.full_pending)
+        self.assertEqual(self.runtime.submitted, [])
+        self.runtime.native_status = None
+        self.analysis.update()
+        first, = self.runtime.submitted
+        self.assertEqual((first.kind, first.profile), (SearchKind.FULL_ANALYSIS, config.profile))
+
+    def test_native_checkpoint_from_replaced_assets_is_ignored_after_explicit_stop(self):
+        self.study.set_analysis_config(AnalysisConfig.choose("egaroucid", "easy", visible=True))
+        self.runtime.verified_asset = "original-assets"
+        self.runtime.defer_stop = True
+        self.analysis.start_current()
+        request, = self.runtime.submitted
+        self.analysis.stop_current()
+        result = replace(result_for(request.position), value_kind="egaroucid_disc_difference",
+                         scoring_id="egaroucid_discs", asset_id="original-assets", status="partial")
+        self.runtime.verified_asset = None
+        self.runtime.replies[request.job_id] = SearchReply(request, result.status, result)
+        self.analysis.update()
+        self.assertEqual(self.analysis.current_reply.status, "failed")
+        self.assertEqual(self.analysis.evaluations, ())
 
     def test_cache_rejects_other_effective_settings_and_explicit_reanalysis_keeps_history(self):
         node = self.study.mainline[0]
@@ -174,7 +307,8 @@ class StudyAnalysisTest(unittest.TestCase):
     def test_native_result_without_asset_id_stays_unverified_even_with_an_expected_id(self):
         config = AnalysisConfig.choose("egaroucid", "easy", visible=True)
         self.study.set_analysis_config(config)
-        analysis = StudyAnalysis(self.study, self.runtime, native_asset_id="active-assets")
+        self.runtime.verified_asset = "active-assets"
+        analysis = StudyAnalysis(self.study, self.runtime)
         analysis.start_current()
         request = self.runtime.submitted[-1]
         result = replace(result_for(request.position), scoring_id="egaroucid_discs",

@@ -8,7 +8,10 @@ from unittest.mock import patch
 
 import pygame
 
-from reversi_ex.ai.runtime import SearchRuntime
+from reversi_ex.ai.native import NativeCandidate, NativeResult
+from reversi_ex.ai.profiles import master_ms_options
+from reversi_ex.ai.result import ExCandidate
+from reversi_ex.ai.runtime import SearchReply, SearchRuntime
 from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
 from reversi_ex.application.game import GameSession, StudySource
 from reversi_ex.domain import Cell, Mode, Victory, assemble_dungeon_position, initial_position, legal_moves
@@ -21,7 +24,7 @@ from reversi_ex.study.openings import OpeningTable
 from reversi_ex.study.standard import (
     format_standard_position, format_standard_transcript, parse_standard_position, parse_standard_transcript,
 )
-from tests.test_analysis_study import RecordedRuntime
+from tests.test_analysis_study import RecordedRuntime, result_for
 from tests.pygame_support import init_dummy_display
 
 
@@ -310,8 +313,8 @@ class StudyResearchTest(unittest.TestCase):
                 self.assertIsNone(doc.preview_position)
                 self.assertTrue(panel.analysis.current_pending)
                 key(pygame.K_ESCAPE)
-                self.assertIn(current, runtime.cancelled)
-                self.assertIn(full, runtime.cancelled)
+                self.assertIn(current, runtime.stopped)
+                self.assertIn(full, runtime.stopped)
                 self.assertFalse(panel.analysis.full_pending)
                 for code in (pygame.K_v, pygame.K_a, pygame.K_m, pygame.K_PAGEUP,
                              pygame.K_RETURN, pygame.K_BACKSPACE, pygame.K_TAB, pygame.K_ESCAPE):
@@ -369,6 +372,148 @@ class StudyResearchTest(unittest.TestCase):
                                  ("ex", "master", expected))
                 self.assertFalse(sent.profile.book_enabled)
 
+    def test_master_search_time_and_book_options_reach_the_selected_engine(self):
+        self.open_display()
+        surface, skin = pygame.Surface(CANVAS_SIZE), Skin(language="en")
+        for engine in ("ex", "egaroucid"):
+            with self.subTest(engine=engine), TemporaryDirectory() as directory:
+                scoring = "actual_discs" if engine == "ex" else "egaroucid_discs"
+                config = AnalysisConfig.choose(engine, "master", scoring_id=scoring, visible=True)
+                doc = StudyDocument(initial_position(), analysis_config=config)
+                runtime = RecordedRuntime()
+                panel = ResearchPanel(doc, runtime, save_dir=Path(directory))
+
+                def click(action):
+                    skin.begin((-1, -1))
+                    panel.draw(surface, skin, pygame.Rect(744, 286, 462, 419))
+                    button = next(button for button in skin.buttons if button.key == f"research-{action}")
+                    self.assertTrue(skin.click(button.rect.center))
+
+                short, standard, long = master_ms_options(config.profile.engine_id)
+                for budget in (long, short, standard):
+                    click("master-budget")
+                    self.assertEqual(runtime.submitted[-1].profile, replace(config.profile, budget_ms=budget))
+                    self.assertEqual(runtime.submitted[-1].scoring_id, scoring)
+                if engine == "egaroucid":
+                    click("book")
+                    request = runtime.submitted[-1]
+                    self.assertEqual(request.profile, replace(config.profile, book_enabled=False, book_accuracy=None))
+                    self.assertEqual(request.scoring_id, scoring)
+
+    def test_source_return_action_uses_exact_id_and_rechecks_availability(self):
+        self.open_display()
+        surface, skin = pygame.Surface(CANVAS_SIZE), Skin(language="en")
+        source = GameSession.start(initial_position(), settings=MatchSettings(), animate=False)
+        linked = StudyDocument.from_match(source)
+        returned = []
+        available = set()
+        with TemporaryDirectory() as directory:
+            def draw(doc):
+                panel = ResearchPanel(doc, RecordedRuntime(), save_dir=Path(directory),
+                                      can_return_to_source=available.__contains__, on_return_to_source=returned.append)
+                skin.begin((-1, -1))
+                panel.draw(surface, skin, pygame.Rect(744, 286, 462, 419))
+                return panel, {button.key: button for button in skin.buttons}
+
+            self.assertNotIn("research-return-source", draw(linked)[1])
+            available.add(source.match_id)
+            self.assertNotIn("research-return-source", draw(StudyDocument(source.initial_position))[1])
+            panel, buttons = draw(linked)
+            source_button = buttons["research-return-source"]
+            available.clear()
+            self.assertTrue(skin.click(source_button.rect.center))
+            self.assertEqual(returned, [])
+            self.assertEqual(panel.notice, "Source match unavailable.")
+            available.add(source.match_id)
+            self.assertTrue(skin.click(source_button.rect.center))
+            self.assertEqual(returned, [source.match_id])
+
+    def test_research_displays_candidate_types_proof_source_and_series_assets(self):
+        self.open_display()
+        surface, skin = pygame.Surface(CANVAS_SIZE), Skin(language="en")
+        bounds = pygame.Rect(744, 286, 462, 419)
+        asset = "sha256:" + "a" * 64
+        for engine in ("ex", "egaroucid"):
+            with self.subTest(engine=engine), TemporaryDirectory() as directory:
+                doc = StudyDocument(initial_position(), analysis_config=AnalysisConfig.choose(engine, "master", visible=True))
+                runtime = RecordedRuntime()
+                panel = ResearchPanel(doc, runtime, save_dir=Path(directory))
+                panel.update()
+                request, = runtime.submitted
+                baseline = result_for(request.position)
+                first, second = baseline.candidates[:2]
+                if engine == "ex":
+                    candidates = (
+                        ExCandidate(first.move, 4, value_kind="exact_disc_difference", scoring_id="actual_discs",
+                                    depth=4, bound="exact", completeness="exact"),
+                        ExCandidate(second.move, 10, value_kind="ex_points", scoring_id="ex_pt_v2_most",
+                                    depth=4, bound="exact", completeness="estimated"),
+                    )
+                    result = replace(baseline, candidates=candidates, score=4, scoring_id="actual_discs",
+                                     value_kind="terminal_line_disc_difference", completeness="estimated")
+                else:
+                    runtime.verified_asset = asset
+                    candidates = (
+                        NativeCandidate(first.move, 4, pv=(first.move,), source="book", depth=None,
+                                        bound="unreported", completeness="estimated", pv_sources=("book",)),
+                        NativeCandidate(second.move, 10, depth=6, bound="lower", completeness="estimated"),
+                    )
+                    result = NativeResult(candidates, "egaroucid_disc_difference", Cell.BLACK, "egaroucid_discs",
+                                          "search", "complete", 6, score=10, asset_id=asset, all_candidates=True)
+                runtime.replies[request.job_id] = SearchReply(request, result.status, result)
+                panel.update()
+
+                def draw():
+                    skin.begin((-1, -1))
+                    with patch.object(skin, "text", wraps=skin.text) as lines:
+                        panel.draw(surface, skin, bounds)
+                    return [call.args[1] for call in lines.call_args_list]
+
+                labels = draw()
+                if engine == "ex":
+                    self.assertTrue(any("1. " in label and "+4 discs" in label for label in labels), labels)
+                    self.assertTrue(any("2. " in label and "+10 pt" in label for label in labels), labels)
+                    self.assertTrue(any("+4 Actual discs in resolved line" in label for label in labels), labels)
+                else:
+                    self.assertTrue(any("+4 discs · Book" in label for label in labels), labels)
+                    self.assertIn("PV (Book)  D3", labels)
+                    self.assertIn(f"Assets {asset}", labels)
+                    search_button = next(button for button in skin.buttons if button.key == f"research-candidate-{second.move}")
+                    self.assertTrue(skin.click(search_button.rect.center))
+                    labels = draw()
+                    self.assertTrue(any("Search · Egaroucid scoring" in label for label in labels), labels)
+                    self.assertIn("Depth 6 · Lower bound · Estimate", labels)
+                timeline = next(button for button in skin.buttons if button.key == "research-timeline")
+                self.assertTrue(skin.click(timeline.rect.center))
+                labels = draw()
+                if engine == "egaroucid":
+                    self.assertTrue(any(asset in label for label in labels), labels)
+                else:
+                    self.assertIn("No points yet", labels)
+
+    def test_terminal_research_shows_native_margin_and_actual_margin_without_bridge(self):
+        self.open_display()
+        surface, skin = pygame.Surface(CANVAS_SIZE), Skin(language="en")
+        board = ("..BBBBBB", "..BBBBBB", "BBBBWWWW", "BBBBBWWW", "BBWBBBWW", "BBWWBBBW", "BBWWWBBB", "BBWWWWBB")
+        with TemporaryDirectory() as directory:
+            runtime = SearchRuntime(bridge_path=Path(directory) / "missing.exe")
+            self.addCleanup(runtime.wait_closed, 4)
+            self.addCleanup(runtime.close)
+            doc = StudyDocument(parse_legacy_board("\n".join(board), side_to_move=Cell.WHITE))
+            panel = ResearchPanel(doc, runtime, save_dir=Path(directory))
+            wait_for(panel, lambda: panel.analysis.current_reply is not None)
+            self.assertEqual(panel.analysis.current_reply.result.score, -24)
+            self.assertEqual(panel.analysis.selected_evaluation().result.scoring_id, "egaroucid_discs")
+            for sign in ("+", "-"):
+                skin.begin((-1, -1))
+                with patch.object(skin, "text", wraps=skin.text) as lines:
+                    panel.draw(surface, skin, pygame.Rect(744, 286, 462, 419))
+                labels = [call.args[1] for call in lines.call_args_list]
+                self.assertTrue(any(f"{sign}24 discs · Egaroucid" in label and "Black wins" in label
+                                    for label in labels), labels)
+                self.assertIn(f"Actual discs B 40 / W 20 · margin {sign}20", labels)
+                panel._flip_view()
+
     @unittest.skipUnless(os.environ.get("REVERSI_EX_NATIVE_BRIDGE_TEST") == "1", "needs the pinned Generic build")
     def test_native_candidates_and_provenance_survive_research_save(self):
         bridge = Path("native/egaroucid_bridge/build/egaroucid-bridge-generic.exe").resolve()
@@ -400,13 +545,40 @@ class StudyResearchTest(unittest.TestCase):
             saved_doc = load_study(path / "study.rexstudy.json")
             loaded = ResearchPanel(saved_doc, runtime, save_dir=path)
             self.assertEqual(loaded.analysis.evaluations, panel.analysis.evaluations)
-            self.assertIsNone(loaded.analysis.selected_evaluation())
-            with_verified_assets = ResearchPanel(saved_doc, runtime, save_dir=path, native_asset_id=actual_assets)
-            with_verified_assets.update()
-            self.assertFalse(with_verified_assets.analysis.current_pending)
-            self.assertIsNone(with_verified_assets.analysis.current_reply)
-            self.assertEqual(with_verified_assets.analysis.selected_evaluation().result, result)
+            loaded.update()
+            self.assertFalse(loaded.analysis.current_pending)
+            self.assertIsNone(loaded.analysis.current_reply)
+            self.assertEqual(loaded.analysis.selected_evaluation().result, result)
+            loaded.analysis.start_full()
+            self.assertEqual(loaded.analysis.progress, (1, 3))
+            wait_for(loaded, lambda: not loaded.analysis.full_pending)
+            self.assertEqual(loaded.analysis.progress, (3, 3))
+            self.assertEqual(loaded.analysis.issues, ())
+            self.assertEqual({entry.asset_id for entry in loaded.analysis.evaluations
+                              if entry.profile == saved_doc.analysis_profile}, {actual_assets})
 
-            wait_for(loaded, lambda: loaded.analysis.current_reply is not None)
-            fresh = loaded.analysis.current_reply
-            self.assertEqual(fresh.result.asset_id if fresh.result else None, actual_assets, fresh)
+            runtime.close()
+            self.assertTrue(runtime.wait_closed(4))
+            cold_runtime = SearchRuntime(bridge_path=bridge)
+            self.addCleanup(cold_runtime.wait_closed, 4)
+            self.addCleanup(cold_runtime.close)
+            saved_doc.set_analysis_config(replace(saved_doc.analysis_config, visible=False))
+            cold = ResearchPanel(saved_doc, cold_runtime, save_dir=path)
+            self.assertIsNone(cold.analysis.selected_evaluation())
+            retained = next(entry.result for entry in cold.analysis.evaluations if entry.asset_id == actual_assets)
+            cold.analysis.start_full()
+            self.assertEqual(cold.analysis.progress, (0, 3))
+            wait_for(cold, lambda: not cold.analysis.full_pending)
+            self.assertEqual(cold.analysis.progress, (3, 3))
+            self.assertEqual(cold.analysis.issues, ())
+            self.assertIs(cold.analysis.selected_evaluation().result, retained)
+
+            master = AnalysisConfig.choose("egaroucid", "master", visible=True, scoring_id="egaroucid_discs")
+            bookless = replace(master, profile=replace(master.profile, budget_ms=1000,
+                                                      book_enabled=False, book_accuracy=None))
+            saved_doc.set_analysis_config(bookless)
+            wait_for(cold, lambda: cold.analysis.current_reply is not None)
+            fresh = cold.analysis.current_reply
+            self.assertEqual(fresh.request.profile, bookless.profile)
+            self.assertIsNotNone(fresh.result.score if fresh.result is not None else None, fresh)
+            self.assertEqual((fresh.result.asset_id, fresh.result.source), (actual_assets, "search"))

@@ -9,11 +9,14 @@ from typing import Literal
 
 import pygame
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
+from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile
+from reversi_ex.ai.result import EngineResult
 from reversi_ex.ai.runtime import SearchRuntime
 from reversi_ex.analysis import StudyAnalysis
 from reversi_ex.analysis.export import export_analysis_csv
-from reversi_ex.analysis.series import evaluation_series, improvements, legal_candidates, score_for
+from reversi_ex.analysis.series import (
+    CandidateEvaluation, candidate_evaluation, evaluation_series, improvements, legal_candidates, score_for,
+)
 from reversi_ex.domain import Cell, Coordinate, count_discs, resolve_turn
 from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.storage.study_records import StudyLibrary, load_study, load_study_analysis, save_study_analysis
@@ -53,8 +56,11 @@ _TERMS = {
     "ex_pt_v2_most": ("EX v2 多数勝利", "EX v2 most-discs"),
     "ex_pt_v2_least": ("EX v2 少数勝利", "EX v2 fewest-discs"),
     "rules": ("ルール", "Rules"), "book": ("定石帳", "Book"), "search": ("探索", "Search"),
+    "tt": ("置換表", "Transposition table"),
+    "partial": ("完了済みの途中結果", "Completed checkpoint"),
     "fallback": ("暫定手", "Fallback"), "none": ("評価なし", "No evaluation"),
     "discs": ("石", "discs"),
+    "terminal_line_disc_difference": ("読み切った手順の実石差", "Actual discs in resolved line"),
     "timeout": ("時間切れ", "Time limit reached"), "cancelled": ("停止済み", "Stopped"),
     "preempted": ("別の探索を優先", "Paused for another search"),
     "unsupported": ("解析条件が非対応", "Unsupported analysis settings"),
@@ -107,6 +113,26 @@ def _difficulty(skin: Skin, difficulty: DifficultyId) -> str:
     return skin.language(_DIFFICULTIES_JA[difficulty], DIFFICULTY_LABELS[difficulty])
 
 
+def _asset_label(skin: Skin, asset_id: str | None) -> str:
+    if asset_id is None or asset_id.startswith("unverified"):
+        value = skin.language("未検証", "unverified")
+    elif asset_id == "builtin":
+        value = skin.language("内蔵", "built-in")
+    else:
+        value = asset_id
+    return skin.language(f"資産 {value}", f"Assets {value}")
+
+
+def _search_detail(skin: Skin, evaluation: EngineResult | CandidateEvaluation) -> str:
+    depth = evaluation.depth if evaluation.depth is not None else "–"
+    detail = skin.language(f"深さ {depth}", f"Depth {depth}")
+    detail += f" · {_term(skin, evaluation.bound)} · {_term(skin, evaluation.completeness)}"
+    selectivity = getattr(evaluation, "mpc_percent", None)
+    if selectivity is not None:
+        detail += f" · MPC {selectivity}%"
+    return detail
+
+
 @dataclass(slots=True)
 class _TextEntry:
     key: str
@@ -121,13 +147,16 @@ class ResearchPanel:
         on_edit: Callable[[StudyOrigin], None] | None = None,
         on_play: Callable[[StudyOrigin], None] | None = None,
         on_open: Callable[[StudyDocument], None] | None = None,
+        can_return_to_source: Callable[[str], bool] | None = None,
+        on_return_to_source: Callable[[str], None] | None = None,
         openings: OpeningTable | None = None,
-        native_asset_id: str | None = None,
     ) -> None:
         self.document = document
-        self.analysis = StudyAnalysis(document, runtime, native_asset_id=native_asset_id)
+        self.analysis = StudyAnalysis(document, runtime)
         self._save_dir = Path(save_dir)
         self._on_edit, self._on_play, self._on_open = on_edit, on_play, on_open
+        self._can_return_to_source = can_return_to_source
+        self._on_return_to_source = on_return_to_source
         self._openings = openings
         self._basic_openings: dict[bool, OpeningTable] = {}
         self._auto_for = None
@@ -250,6 +279,13 @@ class ResearchPanel:
         difficulty = options[(options.index(profile.difficulty_id) + 1) % len(options)]
         self._set_profile(resolve_profile(profile.engine_id, difficulty))
 
+    def _cycle_master_budget(self) -> None:
+        profile = self.document.analysis_profile
+        if profile.difficulty_id is DifficultyId.MASTER:
+            options = master_ms_options(profile.engine_id)
+            budget = next((value for value in options if value > profile.budget_ms), options[0])
+            self._set_profile(replace(profile, budget_ms=budget))
+
     def _set_profile(self, profile: EngineProfile) -> None:
         config = self.document.analysis_config
         scoring_id = config.scoring_id
@@ -273,7 +309,7 @@ class ResearchPanel:
             self.analysis.stop_current()
         else:
             self._show_evaluation()
-            self.analysis.start_current()
+            self.analysis.start_current(retry_native=True)
         self._auto_for = self._selection
 
     def _toggle_full(self) -> None:
@@ -301,6 +337,13 @@ class ResearchPanel:
         callback = self._on_play if for_match else self._on_edit
         if callback is not None:
             self._run(lambda: callback(self.document.origin(for_match=for_match)))
+
+    def _return_to_source(self, source_id: str) -> None:
+        if self._can_return_to_source is not None and self._on_return_to_source is not None:
+            if self._can_return_to_source(source_id):
+                self._run(lambda: self._on_return_to_source(source_id))
+            else:
+                self.notice = self._skin.language("元の対局を取得できません。", "Source match unavailable.")
 
     def _run(self, action: Callable[[], None]) -> None:
         try:
@@ -437,7 +480,8 @@ class ResearchPanel:
             self.clear_preview()
         elif self.analysis.current_pending or self.analysis.full_pending:
             self._auto_for = self._selection
-            self.analysis.stop()
+            self.analysis.stop_full()
+            self.analysis.stop_current()
         else:
             return False
         return True
@@ -554,10 +598,14 @@ class ResearchPanel:
         visible = self.document.analysis_config.visible
         result = None
         if visible:
-            result = reply.result if reply is not None else cached.result if cached is not None else None
+            result = reply.result if reply is not None and reply.result is not None else None
+            if result is None and cached is not None:
+                result = cached.result
         finished, total = self.analysis.progress
         engine = ENGINE_LABELS[profile.engine_id]
-        if profile.engine_id is EngineId.EGAROUCID and reply is not None and reply.status.startswith("unsupported"):
+        if (profile.engine_id is EngineId.EGAROUCID and reply is not None
+                and reply.status not in ("complete", "partial", "cancelled", "preempted")
+                and (reply.result is None or reply.result.score is None)):
             engine += " → EX"
         self._buttons(surface, skin, area, 33, (
             ("engine", engine, self._change_engine),
@@ -577,6 +625,10 @@ class ResearchPanel:
         ))
         if not visible:
             status = t("評価は非表示です", "Evaluation hidden")
+        elif self.analysis.stopping:
+            status = t("解析を停止中", "Stopping analysis")
+        elif self.analysis.current_preparing:
+            status = t("ネイティブ解析を準備中", "Preparing native analysis")
         elif self.analysis.current_pending:
             status = t("現局面を解析中", "Analyzing position")
         elif reply is not None:
@@ -589,7 +641,14 @@ class ResearchPanel:
             if issues:
                 issue = issues[-1]
                 status += f"  |  {len(issues)} · {_reply_label(skin, issue.status, issue.error)}"
-        skin.text(surface, status, (area.x, area.y + 99), size=15, width=area.width)
+        budget_width = 145
+        skin.text(surface, status, (area.x, area.y + 99), size=15, width=area.width - budget_width - 5)
+        budget = t(f"探索時間 {profile.budget_ms} ms", f"Search time {profile.budget_ms} ms")
+        if profile.difficulty_id is DifficultyId.MASTER:
+            skin.button(surface, "research-master-budget", budget + " ↻",
+                        (area.right - budget_width, area.y + 96, budget_width, 22), self._cycle_master_budget)
+        else:
+            skin.text(surface, budget, (area.right, area.y + 99), size=14, align="topright", width=budget_width)
 
         node = self.document.selected_node
         if result is not self._candidate_result or node.node_id != self._candidate_node:
@@ -601,7 +660,10 @@ class ResearchPanel:
             counts = count_discs(node.position)
             score = score_for(result.score, result.perspective, self._view)
             color = color_label(skin, self._view)
-            label = f"{t(f'{color}視点', f'{color} view')} · {evaluation_label(skin, result, score)}"
+            score_text = evaluation_label(skin, result, score)
+            if result.value_kind == "terminal_line_disc_difference":
+                score_text = f"{score:+d} {_term(skin, result.value_kind)}"
+            label = f"{t(f'{color}視点', f'{color} view')} · {score_text}"
             if result.source == "rules":
                 terminal = resolve_turn(node.position).result
                 if terminal and terminal.winner is not None:
@@ -610,17 +672,13 @@ class ResearchPanel:
                 else:
                     outcome = t("引き分け", "Draw")
                 label = f"{outcome} · {label}"
-                skin.text(surface, t(f"実石数 黒 {counts.black} / 白 {counts.white}",
-                                     f"Actual discs B {counts.black} / W {counts.white}"),
-                          (area.x, area.y + 164), size=14, width=area.width, color=palette.TEXT_MUTED)
+                actual = score_for(counts.black - counts.white, Cell.BLACK, self._view)
+                skin.text(surface, t(f"実石数 黒 {counts.black} / 白 {counts.white} · 実石差 {actual:+d}",
+                                     f"Actual discs B {counts.black} / W {counts.white} · margin {actual:+d}"),
+                          (area.x, area.y + 177), size=14, width=area.width, color=palette.TEXT_MUTED)
             skin.text(surface, label, (area.x, area.y + 120), size=15, width=area.width)
-            detail = (_term(skin, result.scoring_id), _term(skin, result.source), _term(skin, result.completeness))
-            meta = " · ".join(dict.fromkeys(detail))
-            depth = result.depth if result.depth is not None else "–"
-            bounds = t(f"深さ {depth}", f"Depth {depth}") + f" · {_term(skin, result.bound)}"
-            selectivity = getattr(result, "mpc_percent", None)
-            if selectivity is not None:
-                bounds += f" · MPC {selectivity}%"
+            meta = f"{_term(skin, result.scoring_id)} · {_term(skin, result.source)}"
+            bounds = _search_detail(skin, result)
             if result.passed is not None:
                 color = color_label(skin, result.passed)
                 bounds += t(f" · {color}はパス", f" · {color} passed")
@@ -630,34 +688,52 @@ class ResearchPanel:
         page_count = max(1, (len(candidates) + page_size - 1) // page_size)
         page = self._candidate_page % page_count if self._full_candidates else 0
         shown = candidates[page * page_size:(page + 1) * page_size]
-        replay_options = ()
+        partial = self._full_candidates and not getattr(result, "all_candidates", True)
+        candidate_asset = None
         if shown:
-            self._buttons(surface, skin, area, 179, tuple(
-                (f"candidate-{candidate.move}", f"{page * page_size + rank}. {square_name(candidate.move)} "
-                 f"{score_for(candidate.score, result.perspective, self._view):+d}",
-                 lambda move=candidate.move: self.preview_move(move))
-                for rank, candidate in enumerate(shown, 1)
-            ), selected=f"candidate-{self._active_candidate}")
-            selected = next((item for item in candidates if item.move == self._active_candidate), candidates[0])
+            selected = next((item for item in shown if item.move == self._active_candidate), shown[0])
+            choices = []
+            for rank, candidate in enumerate(shown, page * page_size + 1):
+                candidate_value = candidate_evaluation(result, candidate)
+                score = score_for(candidate_value.score, candidate_value.perspective, self._view)
+                label = f"{rank}. {square_name(candidate.move)} {score:+d} {_term(skin, candidate_value.unit)}"
+                if candidate_value.source == "book":
+                    label += f" · {_term(skin, 'book')}"
+                choices.append((f"candidate-{candidate.move}", label, lambda move=candidate.move: self.preview_move(move)))
+            self._buttons(surface, skin, area, 179, choices, selected=f"candidate-{selected.move}")
+            value = candidate_evaluation(result, selected)
+            candidate_asset = value.asset_id
+            detail = f"{square_name(selected.move)} · {_term(skin, value.source)} · {_term(skin, value.scoring_id)}"
+            detail += f" · {_term(skin, value.status)}"
+            skin.text(surface, detail, (area.x, area.y + 209), size=13, width=area.width - 106 if partial else area.width)
+            search_detail = _search_detail(skin, value)
+            if value.value_kind == "terminal_line_disc_difference":
+                search_detail = f"{_term(skin, value.value_kind)} · {search_detail}"
+            skin.text(surface, search_detail, (area.x, area.y + 226), size=13, width=area.width)
             if selected.pv:
-                sources = getattr(selected, "pv_sources", ()) or (result.source,)
+                sources = value.pv_sources or (value.source,)
                 source = "/".join(_term(skin, key) for key in dict.fromkeys(sources))
                 line = " ".join(map(square_name, selected.pv))
                 skin.text(surface, t(f"読み筋 ({source})  {line}", f"PV ({source})  {line}"),
-                          (area.x, area.y + 211), size=14, width=area.width)
+                          (area.x, area.y + 244), size=13, width=area.width if len(selected.pv) == 1 else area.width - 100)
                 if len(selected.pv) > 1:
                     label = t("PVを停止", "Stop PV") if self._pv_due is not None else t("PVを再生", "Play PV")
-                    replay_options = (("pv", label, lambda: self._run(lambda: self._toggle_pv(selected.pv))),)
+                    skin.button(surface, "research-pv", label, (area.right - 96, area.y + 239, 96, 22),
+                                lambda: self._run(lambda: self._toggle_pv(selected.pv)))
         if self._full_candidates and page_count > 1:
-            replay_options += (
-                ("candidate-page", t(f"次の候補 {page + 1}/{page_count}", f"Next candidates {page + 1}/{page_count}"),
-                 lambda: setattr(self, "_candidate_page", page + 1)),
-            )
-        if replay_options:
-            self._buttons(surface, skin, area, 230, replay_options)
-        if self._full_candidates and not getattr(result, "all_candidates", True):
+            label = t(f"次の候補 {page + 1}/{page_count}", f"Next candidates {page + 1}/{page_count}")
+            skin.button(surface, "research-candidate-page", label, (area.right - 122, area.y + 261, 122, 22),
+                        lambda: setattr(self, "_candidate_page", page + 1))
+        if partial:
             skin.text(surface, t("候補は一部のみ", "Partial candidates"),
-                      (area.right, area.y + 264), size=13, color=palette.TEXT_MUTED, align="topright")
+                      (area.right, area.y + 210), size=12, color=palette.TEXT_MUTED, align="topright")
+        if result is not None and result.source not in ("none", "fallback", "rules"):
+            asset_id = candidate_asset or result.asset_id
+            if asset_id is None and profile.engine_id is EngineId.EX:
+                asset_id = "builtin"
+            asset_width = area.width - 127 if self._full_candidates and page_count > 1 else area.width
+            skin.text(surface, _asset_label(skin, asset_id), (area.x, area.y + 267),
+                      size=11, color=palette.TEXT_MUTED, width=asset_width)
         self._draw_branch_actions(surface, skin, area, 283)
         self._draw_openings(surface, skin, area, 349)
 
@@ -669,12 +745,18 @@ class ResearchPanel:
             ("clear-preview", t("プレビュー解除", "Clear preview"), self.clear_preview, preview),
             ("mainline", t("本譜へ戻る", "Return to main line"), self._return_to_mainline),
         ), primary="branch")
-        self._buttons(surface, skin, area, offset + 32, (
+        choices = (
             ("edit", t("表示局面を編集", "Edit shown board"), lambda: self._derive(for_match=False),
              self._on_edit is not None),
             ("play", t("表示局面から対局", "Play shown board"), lambda: self._derive(for_match=True),
              self._on_play is not None and self.document.origin().can_start_match),
-        ))
+        )
+        source_id = self.document.source_match_id
+        if (source_id is not None and self._can_return_to_source is not None and self._on_return_to_source is not None
+                and self._can_return_to_source(source_id)):
+            choices += (("return-source", t("元の対局へ戻る", "Return to source match"),
+                         lambda: self._return_to_source(source_id)),)
+        self._buttons(surface, skin, area, offset + 32, choices)
 
     def _draw_openings(self, surface, skin, area, offset):
         t = skin.language
@@ -717,15 +799,20 @@ class ResearchPanel:
              visible and len(self._series) > 1),
         ))
         for index, item in enumerate(group):
-            fingerprint, _, _, _, _, scoring, source, _ = item.key
+            fingerprint, _, _, asset_id, _, scoring, source, _ = item.key
             profile = self._series_profiles[fingerprint]
             label = (f"{ENGINE_LABELS[profile.engine_id]} {_difficulty(skin, profile.difficulty_id)} · "
-                     f"{_term(skin, scoring)} · {_term(skin, source)} · {profile.budget_ms} ms · {profile.engine_version}")
-            skin.text(surface, f"{label} ({_term(skin, item.unit)})", (area.x, area.y + 65 + index * 18),
-                      size=13, width=area.width, color=palette.ACCENT if index == 0 else "#e4ad68")
+                     f"{_term(skin, scoring)} · {_term(skin, source)} · {_term(skin, item.unit)} · {profile.budget_ms} ms")
+            color = palette.ACCENT if index == 0 else "#e4ad68"
+            y = area.y + 64 + index * 33
+            skin.text(surface, label, (area.x, y), size=13, width=area.width, color=color)
+            version = profile.engine_version[:12]
+            skin.text(surface, f"{_asset_label(skin, asset_id)} · {version}",
+                      (area.x, y + 15), size=11, width=area.width, color=color)
         node_id = self.document.selected_node.node_id
         draw_graph(
-            surface, skin, pygame.Rect(area.x, area.y + 105, area.width, 116), group,
+            surface, skin, pygame.Rect(area.x, area.y + (130 if len(group) == 2 else 105), area.width,
+                                       91 if len(group) == 2 else 116), group,
             len(self.document.mainline), node_id, self.select_node, visible=visible,
         )
         if self._improvements and visible:
