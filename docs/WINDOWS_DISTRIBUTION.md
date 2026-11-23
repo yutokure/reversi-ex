@@ -2,6 +2,8 @@
 
 ZIP全体を展開し、`ReversiEX/ReversiEX.exe` を開いてください。Windows 10／11 x64向けのフォルダー型配布です。`_internal` はexeと同じフォルダーに置きます。利用者によるPython、Node.js、C++開発環境のインストールとネット接続は不要です。保存先は `%LOCALAPPDATA%\ReversiEX` です。
 
+実機確認用のRX09候補は `dist/RX09-10f4f09/ReversiEX-windows-x64.zip` です。アプリコミットは `10f4f0943e4fc1f4c865910fe2c4636760b0de37`、ZIPのSHA-256は `8001445cd2d6303d9074ab77f953f4174c6d73df98fc8ba85d81470b9bd3d894` です。ZIPと同梱物の照合には、同じフォルダーの `SHA256SUMS.txt` と `ReversiEX/package-manifest.json` を使用できます。
+
 GenericのEgaroucidブリッジは常に入ります。AVX2を含む配布では、対応するCPUとOSでアプリがAVX2版を選択します。Genericで確認する場合は起動するPowerShellプロセスの `REVERSI_EX_FORCE_GENERIC` を `1` に設定できます。
 
 ## 依存ライブラリと資産
