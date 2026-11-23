@@ -6,14 +6,16 @@ import unittest
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
+from time import monotonic, sleep
 
-from py_mini_racer import JSEvalException, MiniRacer
+from py_mini_racer import JSEvalException
 
+from reversi_ex.ai.worker import ProbeWorker
+from reversi_ex.generation._runtime import generation_runtime
 from reversi_ex.generation.probe import run_probe
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACK = ROOT / "vendor" / "yu_roguelike_generation"
 REFERENCE = "465c38e74a9cd9450c31bc2f9a09e75082e7ff6f"
 # SHA-256 of LF-joined pre-opening terrain, plus (x, y, walls replaced) and RNG count.
 # Recorded with --oracle using the original mixed dispatch and stage generation.
@@ -33,10 +35,43 @@ EXPECTED = {
 }
 
 
+def _floor_conversion():
+    with generation_runtime(probe=True) as js:
+        row, all_floors = js.execute("""
+            (() => {
+                function normalize(tiles) {
+                    let terrain;
+                    const dungeon = { generateStage: () => ({ tiles }) };
+                    setupDungeon({ settings: { width: 8, height: 8 }, opts: { dungeon } },
+                        (board) => { terrain = board.map((row) => row.slice()); });
+                    return terrain;
+                }
+                return [normalize([[0, ' Room ', '00', { walkable: false, passable: true },
+                    { solid: false }, { type: { id: 'hallway' } }, true, null]])[0], normalize([[1]])];
+            })()
+        """, timeout_sec=2)
+        try:
+            js.call("runSeededCase", {"generator_id": "cave", "width": 8, "height": 8, "seed": 1739}, timeout_sec=2)
+        except JSEvalException as error:
+            return row, all_floors, str(error)
+        return row, all_floors, ""
+
+
 class GenerationProbeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.report = run_probe()
+        worker = ProbeWorker("generation")
+        try:
+            deadline = monotonic() + 15
+            while (reply := worker.poll()) is None:
+                if monotonic() >= deadline:
+                    raise AssertionError("No terminal generation probe reply")
+                sleep(0.01)
+            if reply["error"]:
+                raise AssertionError(reply["error"])
+            cls.report = reply["result"]
+        finally:
+            worker.close()
         cls.cases = {case["generator_id"]: case for case in cls.report["cases"]}
 
     def test_reference_terrain_and_opening(self):
@@ -75,26 +110,11 @@ class GenerationProbeTests(unittest.TestCase):
         ])
 
     def test_floor_conversion_and_unsupported_ticket(self):
-        with MiniRacer() as js:
-            for name in ("upstream.js", "probe.js"):
-                js.eval((PACK / name).read_text(encoding="utf-8"))
-            row, all_floors = js.execute("""
-                (() => {
-                    function normalize(tiles) {
-                        let terrain;
-                        const dungeon = { generateStage: () => ({ tiles }) };
-                        setupDungeon({ settings: { width: 8, height: 8 }, opts: { dungeon } },
-                            (board) => { terrain = board.map((row) => row.slice()); });
-                        return terrain;
-                    }
-                    return [normalize([[0, ' Room ', '00', { walkable: false, passable: true },
-                        { solid: false }, { type: { id: 'hallway' } }, true, null]])[0], normalize([[1]])];
-                })()
-            """)
-            self.assertEqual(row, [0, 0, 0, 2, 0, 0, 2, 2])
-            self.assertEqual(all_floors, [[0] * 8 for _ in range(8)])
-            with self.assertRaisesRegex(JSEvalException, "Unsupported normalMixed ticket 1"):
-                js.call("runSeededCase", {"generator_id": "cave", "width": 8, "height": 8, "seed": 1739})
+        with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
+            row, all_floors, error = pool.submit(_floor_conversion).result(timeout=15)
+        self.assertEqual(row, [0, 0, 0, 2, 0, 0, 2, 2])
+        self.assertEqual(all_floors, [[0] * 8 for _ in range(8)])
+        self.assertIn("Unsupported normalMixed ticket 1", error)
 
     def test_spawn_runs_the_same_probe(self):
         with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:

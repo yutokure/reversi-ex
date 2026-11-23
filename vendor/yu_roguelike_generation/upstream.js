@@ -337,7 +337,7 @@ function makeFixedMapApi(generatorId, ctx) {
     };
 }
 
-// main.js:14080-14108
+// main.js:14080-15168
 function generateFieldType() {
     // Open field with scattered obstacles - scale density with map size
     const baseDensity = 0.15; // Base wall density
@@ -367,7 +367,230 @@ function generateGridType() {
     ensureConnectivity();
 }
 
-// main.js:14333-14483
+// Open-space type - everything inside border is floor
+function generateOpenSpaceType() {
+    for (let y = 1; y < mapState.height - 1; y++) {
+        for (let x = 1; x < mapState.width - 1; x++) {
+            map[y][x] = 0;
+        }
+    }
+    // Connectivity is trivially satisfied
+}
+
+function generateCaveType() {
+    // Constrained Drunkard's Walk + light CA smoothing for varied cave systems
+    // 1) Start with all walls (keep border walls outside)
+    for (let y = 1; y < mapState.height - 1; y++) {
+        for (let x = 1; x < mapState.width - 1; x++) map[y][x] = 1;
+    }
+
+    const area = (mapState.width - 2) * (mapState.height - 2);
+    const targetFill = Math.floor(area * 0.42); // target floor tiles
+    const maxSteps = area * 4; // safety
+    const turnRate = 0.28;     // chance to pick a new dir per step
+    const branchRate = 0.03;   // chance to spawn a new walker
+    const maxWalkers = 6;
+    const DIRS = [ [1,0], [-1,0], [0,1], [0,-1] ];
+
+    function randDir(prev) {
+        if (!prev || Math.random() < 0.5) return DIRS[Math.floor(Math.random() * 4)];
+        // Avoid immediate reversal with bias
+        const candidates = DIRS.filter(d => !(d[0] === -prev[0] && d[1] === -prev[1]));
+        return candidates[Math.floor(Math.random() * candidates.length)];
+    }
+
+    function clampInside(x, y) {
+        return {
+            x: Math.max(1, Math.min(mapState.width - 2, x)),
+            y: Math.max(1, Math.min(mapState.height - 2, y))
+        };
+    }
+
+    const walkers = [];
+    const wcount = Math.max(2, Math.min(maxWalkers, Math.floor(Math.min(mapState.width, mapState.height) / 10)));
+    for (let i = 0; i < wcount; i++) {
+        walkers.push({
+            x: 1 + Math.floor(Math.random() * (mapState.width - 2)),
+            y: 1 + Math.floor(Math.random() * (mapState.height - 2)),
+            dir: randDir(null)
+        });
+    }
+
+    let carved = 0;
+    let steps = 0;
+    while (carved < targetFill && steps < maxSteps && walkers.length > 0) {
+        steps++;
+        for (let w = walkers.length - 1; w >= 0; w--) {
+            const walker = walkers[w];
+            // Carve at current position (plus occasional side cells for irregularity)
+            if (map[walker.y][walker.x] === 1) { map[walker.y][walker.x] = 0; carved++; }
+            if (Math.random() < 0.15) {
+                const side = Math.random() < 0.5 ? [walker.dir[1], walker.dir[0]] : [-walker.dir[1], -walker.dir[0]];
+                const sx = walker.x + side[0], sy = walker.y + side[1];
+                if (inBounds(sx, sy) && map[sy][sx] === 1) { map[sy][sx] = 0; carved++; }
+            }
+
+            // Randomly turn
+            if (Math.random() < turnRate) walker.dir = randDir(walker.dir);
+
+            // Branch occasionally
+            if (walkers.length < maxWalkers && Math.random() < branchRate) {
+                const nx = walker.x + walker.dir[0];
+                const ny = walker.y + walker.dir[1];
+                const nd = randDir(walker.dir);
+                const p = clampInside(nx, ny);
+                walkers.push({ x: p.x, y: p.y, dir: nd });
+            }
+
+            // Step forward; bounce at borders
+            let nx = walker.x + walker.dir[0];
+            let ny = walker.y + walker.dir[1];
+            if (!inBounds(nx, ny)) {
+                walker.dir = randDir(walker.dir);
+                const p = clampInside(walker.x, walker.y);
+                walker.x = p.x; walker.y = p.y;
+            } else {
+                walker.x = nx; walker.y = ny;
+            }
+        }
+    }
+
+    // 2) Optional larger chambers to diversify
+    if (Math.random() < 0.8) createCaveChambers();
+
+    // 3) Light cellular automata smoothing for natural look
+    const smooths = 2;
+    for (let i = 0; i < smooths; i++) smoothMapWithThreshold(5);
+
+    // 4) Ensure global connectivity using A*
+    ensureConnectivity();
+
+    // 5) Cleanup ragged edges
+    cleanupCaveEdges();
+}
+
+function generateMazeType() {
+    // Create guaranteed path first
+    for (let y = 1; y < mapState.height - 1; y++) {
+        for (let x = 1; x < mapState.width - 1; x++) {
+            map[y][x] = 0; // Start with all floors
+        }
+    }
+
+    // Scale maze density with map size
+    const sizeFactor = Math.min(mapState.width, mapState.height) / 20;
+    const stepSize = Math.max(2, Math.floor(2 * sizeFactor)); // Scale step size
+    const wallProbability = Math.max(0.4, 0.6 - (sizeFactor - 1) * 0.1); // Reduce wall probability for larger mazes
+
+    // Add maze walls while maintaining connectivity
+    for (let y = stepSize; y < mapState.height - stepSize; y += stepSize) {
+        for (let x = stepSize; x < mapState.width - stepSize; x += stepSize) {
+            if (Math.random() < wallProbability) {
+                map[y][x] = 1;
+                // Add connecting wall in random direction
+                const directions = [[0,1], [1,0], [0,-1], [-1,0]];
+                const dir = directions[Math.floor(Math.random() * directions.length)];
+                const newX = x + dir[0];
+                const newY = y + dir[1];
+                if (newX > 0 && newX < mapState.width-1 && newY > 0 && newY < mapState.height-1) {
+                    map[newY][newX] = 1;
+                }
+            }
+        }
+    }
+
+    // Add some random walls for complexity
+    const additionalWalls = Math.floor((mapState.width * mapState.height) * 0.05);
+    for (let i = 0; i < additionalWalls; i++) {
+        const x = 1 + Math.floor(Math.random() * (mapState.width - 2));
+        const y = 1 + Math.floor(Math.random() * (mapState.height - 2));
+        if (Math.random() < 0.3) {
+            map[y][x] = 1;
+        }
+    }
+
+    ensureConnectivity();
+}
+
+// Imperfect maze type - uses the Mini Game NORMAL maze algorithm (DFS backtracker with extra loops)
+function generateImperfectMazeType() {
+    const width = mapState.width;
+    const height = mapState.height;
+    const start = { x: 1, y: 1 };
+    const goal = { x: width - 2, y: height - 2 };
+    const loopFactor = 0.18; // Same loop density as mini-game NORMAL
+
+    // Initialize grid with walls
+    const grid = Array.from({ length: height }, () => Array(width).fill(1));
+    const stack = [];
+    if (grid[start.y]) {
+        grid[start.y][start.x] = 0;
+    }
+    stack.push({ x: start.x, y: start.y });
+
+    const carveDirs = [
+        { dx: 2, dy: 0 },
+        { dx: -2, dy: 0 },
+        { dx: 0, dy: 2 },
+        { dx: 0, dy: -2 }
+    ];
+
+    // Depth-first backtracking carve
+    while (stack.length) {
+        const current = stack[stack.length - 1];
+        const candidates = carveDirs
+            .map(d => ({
+                x: current.x + d.dx,
+                y: current.y + d.dy,
+                between: { x: current.x + d.dx / 2, y: current.y + d.dy / 2 }
+            }))
+            .filter(n => n.x > 0 && n.x < width - 1 && n.y > 0 && n.y < height - 1 && grid[n.y][n.x] === 1);
+
+        if (candidates.length === 0) {
+            stack.pop();
+            continue;
+        }
+
+        const next = candidates[Math.floor(Math.random() * candidates.length)];
+        grid[next.between.y][next.between.x] = 0;
+        grid[next.y][next.x] = 0;
+        stack.push({ x: next.x, y: next.y });
+    }
+
+    // Add imperfect connectors to create loops
+    const connectors = [];
+    for (let y = 1; y < height - 1; y++) {
+        for (let x = 1; x < width - 1; x++) {
+            if (grid[y][x] !== 1) continue;
+            const horizontal = grid[y][x - 1] === 0 && grid[y][x + 1] === 0;
+            const vertical = grid[y - 1][x] === 0 && grid[y + 1][x] === 0;
+            if (horizontal || vertical) connectors.push({ x, y });
+        }
+    }
+    const extraOpens = Math.floor(connectors.length * loopFactor);
+    for (let i = 0; i < extraOpens; i++) {
+        if (!connectors.length) break;
+        const idx = Math.floor(Math.random() * connectors.length);
+        const cell = connectors.splice(idx, 1)[0];
+        grid[cell.y][cell.x] = 0;
+    }
+
+    // Ensure start/goal are clear
+    grid[start.y][start.x] = 0;
+    if (grid[goal.y]) {
+        grid[goal.y][goal.x] = 0;
+    }
+
+    // Write back to global map
+    for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+            map[y][x] = grid[y][x];
+        }
+    }
+
+    ensureConnectivity();
+}
+
 function generateRoomsType() {
     // Rooms via Poisson Disk placement + MST corridors (with A* digging)
     const sizeFactor = Math.min(mapState.width, mapState.height) / 20;
@@ -521,7 +744,79 @@ function generateRoomsType() {
     ensureConnectivity();
 }
 
-// main.js:14559-14766
+function smoothMap() {
+    smoothMapWithThreshold(5);
+}
+
+function smoothMapWithThreshold(threshold) {
+    const newMap = map.map(row => [...row]);
+    for (let y = 1; y < mapState.height - 1; y++) {
+        for (let x = 1; x < mapState.width - 1; x++) {
+            let wallCount = 0;
+            // Count walls in 3x3 neighborhood
+            for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                    if (map[y + dy][x + dx] === 1) wallCount++;
+                }
+            }
+            // Apply cellular automata rule with specified threshold
+            newMap[y][x] = wallCount >= threshold ? 1 : 0;
+        }
+    }
+    map = mapState.setMap(newMap);
+}
+
+function createCaveChambers() {
+    // Create larger open areas that resemble cave chambers
+    const sizeFactor = Math.min(mapState.width, mapState.height) / 20;
+    const numChambers = Math.max(2, Math.floor(sizeFactor * 0.8));
+
+    for (let i = 0; i < numChambers; i++) {
+        const chamberRadius = Math.max(3, Math.floor(3 + Math.random() * sizeFactor));
+        const centerX = chamberRadius + 2 + Math.floor(Math.random() * (mapState.width - 2 * chamberRadius - 4));
+        const centerY = chamberRadius + 2 + Math.floor(Math.random() * (mapState.height - 2 * chamberRadius - 4));
+
+        // Create irregular chamber shape
+        for (let y = centerY - chamberRadius; y <= centerY + chamberRadius; y++) {
+            for (let x = centerX - chamberRadius; x <= centerX + chamberRadius; x++) {
+                if (x > 0 && x < mapState.width - 1 && y > 0 && y < mapState.height - 1) {
+                    const distance = Math.sqrt((x - centerX) ** 2 + (y - centerY) ** 2);
+                    // Create irregular chamber with some randomness
+                    const threshold = chamberRadius * (0.7 + Math.random() * 0.3);
+                    if (distance <= threshold) {
+                        map[y][x] = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+function cleanupCaveEdges() {
+    const newMap = map.map(row => [...row]);
+
+    for (let y = 1; y < mapState.height - 1; y++) {
+        for (let x = 1; x < mapState.width - 1; x++) {
+            if (map[y][x] === 1) {
+                // Count adjacent floor tiles
+                let floorCount = 0;
+                const directions = [[0,1], [1,0], [0,-1], [-1,0]];
+                for (const [dx, dy] of directions) {
+                    if (map[y + dy][x + dx] === 0) floorCount++;
+                }
+
+                // Remove isolated walls surrounded by too many floors
+                if (floorCount >= 3) {
+                    newMap[y][x] = 0;
+                }
+            }
+        }
+    }
+
+    map = mapState.setMap(newMap);
+}
+
+// ---------- Pathfinding & corridor carving (A* based) ----------
 function inBounds(x, y) {
     return x >= 1 && x < mapState.width - 1 && y >= 1 && y < mapState.height - 1;
 }
@@ -728,6 +1023,478 @@ function ensureConnectivity() {
         // Recompute components after carving
         comps = getComponents();
     }
+}
+
+// Single room type - one medium-sized rectangular room
+function generateSingleRoomType() {
+    const sizeFactor = Math.min(mapState.width, mapState.height) / 20;
+    const roomW = Math.max(8, Math.floor(8 + sizeFactor * 2));
+    const roomH = Math.max(8, Math.floor(8 + sizeFactor * 2));
+    const startX = Math.floor((mapState.width - roomW) / 2);
+    const startY = Math.floor((mapState.height - roomH) / 2);
+
+    // Create room
+    for (let y = startY; y < startY + roomH; y++) {
+        for (let x = startX; x < startX + roomW; x++) {
+            map[y][x] = 0;
+        }
+    }
+}
+
+// Circle type - medium-sized circular room
+function generateCircleType() {
+    const sizeFactor = Math.min(mapState.width, mapState.height) / 20;
+    const radius = Math.max(6, Math.floor(6 + sizeFactor * 1.5));
+    const centerX = Math.floor(mapState.width / 2);
+    const centerY = Math.floor(mapState.height / 2);
+
+    // Create circular room
+    for (let y = 1; y < mapState.height - 1; y++) {
+        for (let x = 1; x < mapState.width - 1; x++) {
+            const distance = Math.sqrt((x - centerX) ** 2 + (y - centerY) ** 2);
+            if (distance <= radius) {
+                map[y][x] = 0;
+            }
+        }
+    }
+}
+
+// Narrow maze type - fine detailed maze with narrow passages using recursive backtracking
+function generateNarrowMazeType() {
+    // Start with all walls
+    for (let y = 0; y < mapState.height; y++) {
+        for (let x = 0; x < mapState.width; x++) {
+            map[y][x] = 1;
+        }
+    }
+
+    // Create maze using recursive backtracking for authentic maze structure
+    const visited = new Set();
+    const stack = [];
+
+    // Start position (odd coordinates for proper maze generation)
+    const startX = 1;
+    const startY = 1;
+    map[startY][startX] = 0;
+    visited.add(`${startX},${startY}`);
+    stack.push({ x: startX, y: startY });
+
+    const directions = [
+        { dx: 0, dy: -2 }, // Up
+        { dx: 2, dy: 0 },  // Right
+        { dx: 0, dy: 2 },  // Down
+        { dx: -2, dy: 0 }  // Left
+    ];
+
+    while (stack.length > 0) {
+        const current = stack[stack.length - 1];
+        const neighbors = [];
+
+        // Find unvisited neighbors (2 cells away)
+        for (const dir of directions) {
+            const newX = current.x + dir.dx;
+            const newY = current.y + dir.dy;
+
+            if (newX > 0 && newX < mapState.width - 1 &&
+                newY > 0 && newY < mapState.height - 1 &&
+                !visited.has(`${newX},${newY}`)) {
+                neighbors.push({ x: newX, y: newY, wallX: current.x + dir.dx / 2, wallY: current.y + dir.dy / 2 });
+            }
+        }
+
+        if (neighbors.length > 0) {
+            // Choose random neighbor
+            const next = neighbors[Math.floor(Math.random() * neighbors.length)];
+
+            // Carve path to neighbor
+            map[next.y][next.x] = 0;
+            map[next.wallY][next.wallX] = 0;
+
+            visited.add(`${next.x},${next.y}`);
+            stack.push({ x: next.x, y: next.y });
+        } else {
+            // Backtrack
+            stack.pop();
+        }
+    }
+
+    // Add some additional random connections for complexity (but maintain narrow feel)
+    const sizeFactor = Math.min(mapState.width, mapState.height) / 20;
+    const extraConnections = Math.floor(sizeFactor * 2);
+
+    for (let i = 0; i < extraConnections; i++) {
+        const x = 2 + Math.floor(Math.random() * (mapState.width - 4));
+        const y = 2 + Math.floor(Math.random() * (mapState.height - 4));
+
+        if (map[y][x] === 1) {
+            // Check if this creates a useful connection
+            let floorNeighbors = 0;
+            const dirs = [[0,1], [1,0], [0,-1], [-1,0]];
+            for (const [dx, dy] of dirs) {
+                if (map[y + dy][x + dx] === 0) floorNeighbors++;
+            }
+
+            // Only add if it connects different areas (exactly 2 floor neighbors)
+            if (floorNeighbors === 2) {
+                map[y][x] = 0;
+            }
+        }
+    }
+
+    ensureConnectivity();
+}
+
+// Wide maze type - same algorithm as narrow maze but with thickness 3
+function generateWideMazeType() {
+    // Start with all walls
+    for (let y = 0; y < mapState.height; y++) {
+        for (let x = 0; x < mapState.width; x++) {
+            map[y][x] = 1;
+        }
+    }
+
+    // Create maze using recursive backtracking (same as narrow maze) but with 3x scale
+    const visited = new Set();
+    const stack = [];
+    const scale = 3; // Thickness factor for wide maze
+
+    // Start position (scaled coordinates for thick maze generation)
+    const startX = scale;
+    const startY = scale;
+
+    // Create initial thick corridor (3x3 block)
+    for (let dy = 0; dy < scale; dy++) {
+        for (let dx = 0; dx < scale; dx++) {
+            if (startX + dx < mapState.width && startY + dy < mapState.height) {
+                map[startY + dy][startX + dx] = 0;
+            }
+        }
+    }
+
+    visited.add(`${startX},${startY}`);
+    stack.push({ x: startX, y: startY });
+
+    const directions = [
+        { dx: 0, dy: -scale * 2 }, // Up (skip 6 to maintain thick walls)
+        { dx: scale * 2, dy: 0 },  // Right
+        { dx: 0, dy: scale * 2 },  // Down
+        { dx: -scale * 2, dy: 0 }  // Left
+    ];
+
+    while (stack.length > 0) {
+        const current = stack[stack.length - 1];
+        const neighbors = [];
+
+        // Find unvisited neighbors (scale*2 cells away)
+        for (const dir of directions) {
+            const newX = current.x + dir.dx;
+            const newY = current.y + dir.dy;
+
+            if (newX >= scale && newX < mapState.width - scale &&
+                newY >= scale && newY < mapState.height - scale &&
+                !visited.has(`${newX},${newY}`)) {
+                neighbors.push({ x: newX, y: newY, wallX: current.x + dir.dx / 2, wallY: current.y + dir.dy / 2 });
+            }
+        }
+
+        if (neighbors.length > 0) {
+            // Choose random neighbor
+            const next = neighbors[Math.floor(Math.random() * neighbors.length)];
+
+            // Create thick corridor at destination (3x3 block)
+            for (let dy = 0; dy < scale; dy++) {
+                for (let dx = 0; dx < scale; dx++) {
+                    if (next.x + dx < mapState.width && next.y + dy < mapState.height) {
+                        map[next.y + dy][next.x + dx] = 0;
+                    }
+                }
+            }
+
+            // Create thick connecting corridor (3x3 block)
+            for (let dy = 0; dy < scale; dy++) {
+                for (let dx = 0; dx < scale; dx++) {
+                    if (next.wallX + dx < mapState.width && next.wallY + dy < mapState.height) {
+                        map[next.wallY + dy][next.wallX + dx] = 0;
+                    }
+                }
+            }
+
+            visited.add(`${next.x},${next.y}`);
+            stack.push({ x: next.x, y: next.y });
+        } else {
+            // Backtrack
+            stack.pop();
+        }
+    }
+
+    // Add some additional random connections for complexity (but maintain thick style)
+    const sizeFactor = Math.min(mapState.width, mapState.height) / 20;
+    const extraConnections = Math.floor(sizeFactor * 2);
+
+    for (let i = 0; i < extraConnections; i++) {
+        const x = scale + Math.floor(Math.random() * (mapState.width - scale * 2));
+        const y = scale + Math.floor(Math.random() * (mapState.height - scale * 2));
+
+        if (map[y][x] === 1) {
+            // Check if this creates a useful connection
+            let floorNeighbors = 0;
+            const dirs = [[0,scale], [scale,0], [0,-scale], [-scale,0]];
+            for (const [dx, dy] of dirs) {
+                if (y + dy >= 0 && y + dy < mapState.height && x + dx >= 0 && x + dx < mapState.width) {
+                    if (map[y + dy][x + dx] === 0) floorNeighbors++;
+                }
+            }
+
+            // Only add if it connects different areas (exactly 2 thick floor neighbors)
+            if (floorNeighbors === 2) {
+                // Create thick connection (3x3 block)
+                for (let dy = 0; dy < scale; dy++) {
+                    for (let dx = 0; dx < scale; dx++) {
+                        if (x + dx < mapState.width && y + dy < mapState.height) {
+                            map[y + dy][x + dx] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ensureConnectivity();
+}
+
+// Snake type - winding passage with no branches (single path, no blocks)
+function generateSnakeType() {
+    const sizeFactor = Math.min(mapState.width, mapState.height) / 20;
+    // Path width should be 1 for single path, optionally 2 for slightly wider corridors
+    const pathWidth = Math.min(1, Math.floor(sizeFactor * 0.3)); // Keep it narrow, avoid blocks
+
+    // Start from top-left corner (2,2), target bottom-right corner as specified
+    let currentX = 2;
+    let currentY = 2;
+    const targetX = mapState.width - 3;
+    const targetY = mapState.height - 3;
+
+    let currentDirection = 0; // 0=right, 1=down, 2=left, 3=up
+    const directions = [[1,0], [0,1], [-1,0], [0,-1]]; // right, down, left, up
+
+    // Create initial single path cell (not a block)
+    map[currentY][currentX] = 0;
+    const pathCells = new Set();
+    pathCells.add(`${currentX},${currentY}`);
+
+    // Multiple termination conditions as specified
+    const maxIterations = 2000; // Maximum iteration limit
+    let iterations = 0;
+    let consecutiveDirectionChanges = 0;
+    let consecutiveFailures = 0;
+    const maxConsecutiveDirectionChanges = 10;
+    const maxConsecutiveFailures = 20;
+    let lastDirection = currentDirection;
+
+    // Continue until we reach near the target or hit termination conditions
+    while (iterations < maxIterations &&
+           consecutiveDirectionChanges < maxConsecutiveDirectionChanges &&
+           consecutiveFailures < maxConsecutiveFailures) {
+
+        // Calculate distance to target for termination check
+        const distanceToTarget = Math.abs(currentX - targetX) + Math.abs(currentY - targetY);
+
+        // If we're close enough to target, we're done
+        if (distanceToTarget <= 2) {
+            break;
+        }
+
+        // Step-by-step movement with look-ahead collision detection
+        // Determine preferred directions towards target (70% bias as specified)
+        let preferredDirections = [];
+        if (currentX < targetX) preferredDirections.push(0); // right
+        if (currentY < targetY) preferredDirections.push(1); // down
+        if (currentX > targetX) preferredDirections.push(2); // left
+        if (currentY > targetY) preferredDirections.push(3); // up
+
+        // Find valid directions with 2-step look-ahead collision detection
+        const validDirections = [];
+        for (let dir = 0; dir < 4; dir++) {
+            const moveDir = directions[dir];
+            const nextX = currentX + moveDir[0];
+            const nextY = currentY + moveDir[1];
+            const aheadX = currentX + moveDir[0] * 2; // Check 2 steps ahead
+            const aheadY = currentY + moveDir[1] * 2;
+
+            // Boundary checking
+            if (nextX <= 1 || nextX >= mapState.width - 2 ||
+                nextY <= 1 || nextY >= mapState.height - 2) {
+                continue;
+            }
+
+            // Check if next position would hit existing path
+            if (pathCells.has(`${nextX},${nextY}`)) {
+                continue;
+            }
+
+            // Look-ahead collision detection - check if 2 steps ahead would hit existing path
+            if (aheadX > 1 && aheadX < mapState.width - 2 &&
+                aheadY > 1 && aheadY < mapState.height - 2) {
+                if (pathCells.has(`${aheadX},${aheadY}`)) {
+                    continue;
+                }
+            }
+
+            validDirections.push(dir);
+        }
+
+        // Choose direction with target-oriented movement
+        let chosenDirection = currentDirection; // default to current
+        let foundValidMove = false;
+
+        if (validDirections.length === 0) {
+            // No valid moves - increment consecutive failures
+            consecutiveFailures++;
+        } else {
+            foundValidMove = true;
+            consecutiveFailures = 0; // Reset failure counter
+
+            // Target-oriented movement: 70% bias toward target directions
+            const validPreferred = validDirections.filter(dir => preferredDirections.includes(dir));
+
+            if (validPreferred.length > 0 && Math.random() < 0.7) {
+                // 70% chance to go towards target
+                chosenDirection = validPreferred[Math.floor(Math.random() * validPreferred.length)];
+            } else {
+                // 30% random turns for natural curves
+                chosenDirection = validDirections[Math.floor(Math.random() * validDirections.length)];
+            }
+        }
+
+        // Track direction changes for termination condition
+        if (chosenDirection !== lastDirection) {
+            consecutiveDirectionChanges++;
+        } else {
+            consecutiveDirectionChanges = 0; // Reset if same direction
+        }
+        lastDirection = chosenDirection;
+
+        if (foundValidMove) {
+            currentDirection = chosenDirection;
+
+            // Step-by-step movement: move one cell at a time
+            const moveDir = directions[currentDirection];
+            currentX += moveDir[0];
+            currentY += moveDir[1];
+
+            // Create single path cell (no blocks)
+            map[currentY][currentX] = 0;
+            pathCells.add(`${currentX},${currentY}`);
+
+            // Optionally create slightly wider path for better navigation (but not blocks)
+            if (pathWidth > 0) {
+                // Only add adjacent cells if they don't create unwanted intersections
+                const adjacentOffsets = [[0,1], [1,0], [0,-1], [-1,0]];
+                for (const [dx, dy] of adjacentOffsets) {
+                    const adjX = currentX + dx;
+                    const adjY = currentY + dy;
+
+                    if (adjX > 1 && adjX < mapState.width - 2 &&
+                        adjY > 1 && adjY < mapState.height - 2 &&
+                        !pathCells.has(`${adjX},${adjY}`)) {
+
+                        // Only add if it doesn't create unwanted connections
+                        let wouldCreateIntersection = false;
+                        for (const [ddx, ddy] of adjacentOffsets) {
+                            const checkX = adjX + ddx;
+                            const checkY = adjY + ddy;
+                            if (checkX !== currentX || checkY !== currentY) {
+                                if (pathCells.has(`${checkX},${checkY}`)) {
+                                    wouldCreateIntersection = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (!wouldCreateIntersection) {
+                            map[adjY][adjX] = 0;
+                            pathCells.add(`${adjX},${adjY}`);
+                        }
+                    }
+                }
+            }
+        }
+
+        iterations++;
+    }
+
+    ensureConnectivity();
+}
+
+// Mixed type - randomly selects generation type per floor
+
+// main.js:15253-15318
+function generateCircleRoomsType() {
+    const rooms = [];
+    const sizeFactor = Math.min(mapState.width, mapState.height) / 20;
+    const baseRooms = Math.max(3, Math.floor(3 + sizeFactor * 1.5));
+    const numRooms = baseRooms + Math.floor(Math.random() * Math.max(2, Math.floor(sizeFactor)));
+
+    const minRadius = Math.max(2, Math.floor(2 + sizeFactor * 0.3));
+    const maxRadius = Math.max(4, Math.floor(4 + sizeFactor * 0.5));
+
+    // Generate circular rooms
+    for (let i = 0; i < numRooms; i++) {
+        const radius = minRadius + Math.floor(Math.random() * (maxRadius - minRadius + 1));
+        let centerX, centerY;
+        let attempts = 0;
+
+        // Try to place room without overlap
+        do {
+            centerX = radius + 2 + Math.floor(Math.random() * (mapState.width - 2 * radius - 4));
+            centerY = radius + 2 + Math.floor(Math.random() * (mapState.height - 2 * radius - 4));
+            attempts++;
+        } while (attempts < 100 && rooms.some(r => {
+            const distance = Math.sqrt((centerX - r.x) ** 2 + (centerY - r.y) ** 2);
+            return distance < r.radius + radius + 3;
+        }));
+
+        if (attempts < 100) {
+            // Create circular room
+            for (let y = 1; y < mapState.height - 1; y++) {
+                for (let x = 1; x < mapState.width - 1; x++) {
+                    const distance = Math.sqrt((x - centerX) ** 2 + (y - centerY) ** 2);
+                    if (distance <= radius) {
+                        map[y][x] = 0;
+                    }
+                }
+            }
+            rooms.push({ x: centerX, y: centerY, radius: radius });
+        }
+    }
+
+    // Connect all rooms with corridors
+    for (let i = 0; i < rooms.length - 1; i++) {
+        const room1 = rooms[i];
+        const room2 = rooms[i + 1];
+        createCorridor(room1.x, room1.y, room2.x, room2.y);
+    }
+
+    // Connect first and last room for better connectivity
+    if (rooms.length > 2) {
+        const first = rooms[0];
+        const last = rooms[rooms.length - 1];
+        createCorridor(first.x, first.y, last.x, last.y);
+    }
+
+    // Add some additional connections for larger maps
+    if (sizeFactor > 1.5 && rooms.length > 3) {
+        const additionalConnections = Math.floor(rooms.length / 3);
+        for (let i = 0; i < additionalConnections; i++) {
+            const room1 = rooms[Math.floor(Math.random() * rooms.length)];
+            const room2 = rooms[Math.floor(Math.random() * rooms.length)];
+            if (room1 !== room2) {
+                createCorridor(room1.x, room1.y, room2.x, room2.y);
+            }
+        }
+    }
+
+    ensureConnectivity();
 }
 
 // main.js:22310-22780
@@ -1359,6 +2126,227 @@ function runAddonGenerator(id) {
     }
 }
 
+// main.js:15169-15249
+function normalMixedTickets() {
+    // Default mixed pool（混合型限定タイプ含む）
+    let types = [
+        'field', 'cave', 'maze', 'rooms', 'single-room',
+        'circle', 'circle-rooms', 'narrow-maze', 'wide-maze',
+        'imperfect-maze',
+        'snake', 'grid', 'open-space'
+    ];
+    // BlockDim の場合は選択ブロック由来のプールを使用（空ならデフォルト）
+    if (currentMode === 'blockdim' && blockDimState?.spec && Array.isArray(blockDimState.spec.typePool) && blockDimState.spec.typePool.length > 0) {
+        // ブロックが指示したタイプのみ（アドオンタイプを含んでいてもOK）
+        types = blockDimState.spec.typePool.slice();
+    } else {
+        // プールが空 or Normal のとき、アドオンの混合参加重みを考慮して拡張
+        try {
+            if (DungeonGenRegistry && DungeonGenRegistry.size > 0) {
+                const weighted = [];
+                for (const [id, def] of DungeonGenRegistry.entries()) {
+                    const w = currentMode === 'blockdim' ? (def?.mixin?.blockDimMixed || 0) : (def?.mixin?.normalMixed || 0);
+                    if (w > 0) {
+                        const n = Math.max(1, Math.floor(w * 10));
+                        for (let i = 0; i < n; i++) weighted.push(id);
+                    }
+                }
+                if (weighted.length) types = types.concat(weighted);
+            }
+        } catch {}
+    }
+    return types;
+}
+
+function generateMixedType() {
+    const types = normalMixedTickets();
+    const drawnType = types[Math.floor(Math.random() * Math.max(1, types.length))];
+    const selectedType = forcedGenerator ?? drawnType;
+    selectedGenerator = selectedType;
+    lastGeneratedGenType = selectedType;
+
+    // アドオンタイプなら専用アルゴリズムを実行
+    if (DungeonGenRegistry && DungeonGenRegistry.has(selectedType)) {
+        try { runAddonGenerator(selectedType); } catch (e) { console.warn('addon generator(mixed) failed', selectedType, e); usedMixedFieldFallback = true; generateFieldType(); }
+        return;
+    }
+
+    switch (selectedType) {
+        case 'field':
+            generateFieldType();
+            break;
+        case 'cave':
+            generateCaveType();
+            break;
+        case 'maze':
+            generateMazeType();
+            break;
+        case 'imperfect-maze':
+            generateImperfectMazeType();
+            break;
+        case 'rooms':
+            generateRoomsType();
+            break;
+        case 'narrow-maze':
+            generateNarrowMazeType();
+            break;
+        case 'wide-maze':
+            generateWideMazeType();
+            break;
+        case 'single-room':
+            generateSingleRoomType();
+            break;
+        case 'circle':
+            generateCircleType();
+            break;
+        case 'circle-rooms':
+            generateCircleRoomsType();
+            break;
+        case 'snake':
+            generateSnakeType();
+            break;
+        case 'grid':
+            generateGridType();
+            break;
+        case 'open-space':
+            generateOpenSpaceType();
+            break;
+        default:
+            // フォールバック（未知タイプ）
+            generateFieldType();
+    }
+}
+
+// main.js:21391-21400
+    const clampDimension = (value, fallback) => {
+        const n = Number(value);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.max(8, Math.min(180, Math.floor(n)));
+    };
+
+    const cloneTiles = (tiles) => tiles.map(row => row.slice());
+
+    const cloneTileMetaGrid = (metaGrid) => metaGrid.map(row => row.map(entry => (entry && typeof entry === 'object') ? Object.assign({}, entry) : null));
+
+// main.js:21418-21467
+    const runBuiltinGenerator = (type) => {
+        switch (type) {
+            case 'field':
+                generateFieldType();
+                break;
+            case 'cave':
+                generateCaveType();
+                break;
+            case 'grid':
+                generateGridType();
+                break;
+            case 'open-space':
+                generateOpenSpaceType();
+                break;
+            case 'maze':
+                generateMazeType();
+                break;
+            case 'imperfect-maze':
+                generateImperfectMazeType();
+                break;
+            case 'rooms':
+                generateRoomsType();
+                break;
+            case 'single-room':
+                generateSingleRoomType();
+                break;
+            case 'circle':
+                generateCircleType();
+                break;
+            case 'narrow-maze':
+                generateNarrowMazeType();
+                break;
+            case 'wide-maze':
+                generateWideMazeType();
+                break;
+            case 'snake':
+                generateSnakeType();
+                break;
+            case 'circle-rooms':
+                generateCircleRoomsType();
+                break;
+            case 'mixed':
+                generateMixedType();
+                break;
+            default:
+                generateFieldType();
+                break;
+        }
+    };
+
+// main.js:21602-21661
+function generateStage(options) {
+    let targetType = options.type;
+        const width = clampDimension(options.tilesX ?? options.width ?? options.cols ?? options.columns, mapState.width || 60);
+        const height = clampDimension(options.tilesY ?? options.height ?? options.rows ?? options.lines, mapState.height || 45);
+        const floorNumber = Number.isFinite(options.floor) ? Math.max(1, Math.floor(options.floor)) : 1;
+        const prevState = {
+            map,
+            tileMeta,
+            width: mapState.width,
+            height: mapState.height,
+            dungeonLevel,
+            lastGeneratedGenType
+        };
+        let tilesSnapshot = [];
+        let metaSnapshot = [];
+        let actualType = targetType;
+        let generationError = null;
+        try {
+            mapState.setSize(width, height);
+            map = mapState.setMap(Array.from({ length: height }, () => Array(width).fill(1)));
+            tileMeta = mapState.setTileMetaGrid(Array.from({ length: height }, () => Array(width).fill(null)));
+            dungeonLevel = floorNumber;
+            lastGeneratedGenType = targetType;
+            if (DungeonGenRegistry && DungeonGenRegistry.has(targetType)) {
+                try {
+                    runAddonGenerator(targetType);
+                } catch (err) {
+                    generationError = err;
+                    console.warn('MiniGame dungeon addon generation failed, fallback to field', err);
+                    targetType = 'field';
+                    lastGeneratedGenType = 'field';
+                    runBuiltinGenerator('field');
+                }
+            } else {
+                runBuiltinGenerator(targetType);
+            }
+            for (let x = 0; x < mapState.width; x++) {
+                map[0][x] = 1;
+                map[mapState.height - 1][x] = 1;
+            }
+            for (let y = 0; y < mapState.height; y++) {
+                map[y][0] = 1;
+                map[y][mapState.width - 1] = 1;
+            }
+            ensureMinimumFloors(10);
+            tilesSnapshot = cloneTiles(map);
+            metaSnapshot = cloneTileMetaGrid(tileMeta);
+            actualType = lastGeneratedGenType || targetType;
+        } catch (err) {
+            generationError = err;
+            tilesSnapshot = Array.from({ length: height }, (_, y) => Array.from({ length: width }, (_, x) => (x === 0 || y === 0 || x === width - 1 || y === height - 1) ? 1 : 0));
+            metaSnapshot = Array.from({ length: height }, () => Array(width).fill(null));
+            actualType = 'field';
+            console.error('MiniGame dungeon stage generation failed', err);
+        } finally {
+            map = mapState.setMap(prevState.map);
+            tileMeta = mapState.setTileMetaGrid(prevState.tileMeta);
+            mapState.setSize(prevState.width, prevState.height);
+            dungeonLevel = prevState.dungeonLevel;
+            lastGeneratedGenType = prevState.lastGeneratedGenType;
+        }
+
+// main.js:21667-21668
+        const stageId = `dungeon-stage-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    return { tiles: tilesSnapshot, tileMeta: metaSnapshot, type: actualType };
+}
+
 // games/exothello.js:2-5
   const EMPTY = 0;
   const BLACK = 1;
@@ -1540,224 +2528,3 @@ function setupDungeon(state, beforeOpening) {
         placeClusterOpening(board, { floors });
         return { board, victory: state.settings.victory };
       }
-
-// dungeontypes/geometric_structures.js:4-112
-  function inC(ctx,x,y){ return ctx.inBounds(x,y); }
-  function setF(ctx,x,y){ if(inC(ctx,x,y)) ctx.set(x,y,0); }
-  function setW(ctx,x,y){ if(inC(ctx,x,y)) ctx.set(x,y,1); }
-  function circle(ctx,cx,cy,r,thick=1,fill=false){
-    const r2 = r*r; const rin = Math.max(0, r-thick); const rin2 = rin*rin;
-    for(let y=cy-r-1;y<=cy+r+1;y++){
-      for(let x=cx-r-1;x<=cx+r+1;x++){
-        const dx=x-cx, dy=y-cy; const d2=dx*dx+dy*dy;
-        if(fill){ if(d2<=r2) setF(ctx,x,y); }
-        else { if(d2<=r2 && d2>=rin2) setF(ctx,x,y); }
-      }
-    }
-  }
-  function line(ctx,x1,y1,x2,y2,th=1){
-    let dx=Math.abs(x2-x1),sx=x1<x2?1:-1; let dy=-Math.abs(y2-y1),sy=y1<y2?1:-1; let err=dx+dy, e2;
-    for(;;){ for(let yy=-th;yy<=th;yy++) for(let xx=-th;xx<=th;xx++) setF(ctx,x1+xx,y1+yy); if(x1===x2&&y1===y2) break; e2=2*err; if(e2>=dy){err+=dy;x1+=sx;} if(e2<=dx){err+=dx;y1+=sy;} }
-  }
-
-  function placeStructure(ctx, id, x, y, opts){
-    if (!ctx || !ctx.structures) return false;
-    const base = Object.assign({ anchor:'center', strict:false }, opts || {});
-    return ctx.structures.place(id, x, y, base);
-  }
-
-  function randomRotation(ctx){
-    const rng = ctx.random?.() ?? Math.random();
-    return Math.floor(rng * 360) % 360;
-  }
-
-  const structures = [
-    {
-      id:'geo_cross_plaza',
-      name:'Geo Cross Plaza',
-      anchor:'center',
-      tags:['geo','plaza','geo-tile'],
-      pattern:[
-        '  ...  ',
-        '  ...  ',
-        '.......',
-        '.......',
-        '  ...  ',
-        '  ...  '
-      ]
-    },
-    {
-      id:'geo_ring_gate',
-      name:'Geo Ring Gate',
-      anchor:'center',
-      tags:['geo','gate','geo-tile'],
-      pattern:[
-        '..###..',
-        '.#...#.',
-        '#.....#',
-        '#.....#',
-        '.#...#.',
-        '..###..'
-      ]
-    },
-    {
-      id:'geo_corner_turn',
-      name:'Geo Corner Turn',
-      anchor:'center',
-      tags:['geo','corridor','geo-tile'],
-      pattern:[
-        '.....',
-        '...##',
-        '...##',
-        '.....',
-        '.....'
-      ]
-    },
-    {
-      id:'geo_split_hall',
-      name:'Geo Split Hall',
-      anchor:'center',
-      tags:['geo','corridor','geo-tile'],
-      pattern:[
-        '##...##',
-        '##...##',
-        '.......',
-        '##...##',
-        '##...##'
-      ]
-    }
-  ];
-
-  // 1) Ring-linked rooms
-  function genRingLinked(ctx){
-    const W=ctx.width,H=ctx.height; const step=Math.max(8, Math.floor(Math.min(W,H)/5)); const r=Math.max(3, Math.floor(step/3));
-    for(let y=step; y<H-step; y+=step){
-      for(let x=step; x<W-step; x+=step){ circle(ctx,x,y,r,2,false); }
-    }
-    // connect neighbors
-    for(let y=step; y<H-step; y+=step){
-      for(let x=step; x<W-step; x+=step){ if(x+step<W-step) line(ctx,x+r,y, x+step-r, y,1); if(y+step<H-step) line(ctx,x,y+r, x, y+step-r,1); }
-    }
-    if (ctx.structures) {
-      for(let y=step; y<H-step; y+=step){
-        for(let x=step; x<W-step; x+=step){
-          if ((ctx.random?.() ?? Math.random()) < 0.35) {
-            placeStructure(ctx,'geo_ring_gate',x,y,{ rotation: randomRotation(ctx), scaleX: 1.5, scaleY: 1 });
-          }
-        }
-      }
-      placeStructure(ctx,'geo_cross_plaza',Math.floor(W/2),Math.floor(H/2));
-    }
-    ctx.ensureConnectivity();
-  }
-
-// dungeontypes/geometric_structures.js:145-155
-  function genBubbleRooms(ctx){
-    const W=ctx.width,H=ctx.height; const n=8+Math.floor((W*H)/500);
-    for(let i=0;i<n;i++){
-      const r=3+Math.floor(ctx.random()*Math.max(4,Math.min(W,H)/8));
-      const x=2+r+Math.floor(ctx.random()*(W-4-2*r));
-      const y=2+r+Math.floor(ctx.random()*(H-4-2*r));
-      circle(ctx,x,y,r,1,true);
-    }
-    ctx.ensureConnectivity();
-  }
-
-// dungeontypes/geometric_structures.js:214-229
-  function genStructureMosaic(ctx){
-    if (!ctx.structures) { genBubbleRooms(ctx); return; }
-    const pool = ctx.structures.list({ tags:['geo-tile'] });
-    if (!pool.length) { genBubbleRooms(ctx); return; }
-    const W=ctx.width,H=ctx.height;
-    const step=Math.max(6, Math.floor(Math.min(W,H)/6));
-    for(let y=3; y<H-3; y+=step){
-      for(let x=3; x<W-3; x+=step){
-        const choice = pool[Math.floor(((ctx.random?.() ?? Math.random()) % 1) * pool.length)];
-        if (!choice) continue;
-        placeStructure(ctx, choice.id, x, y, { rotation: randomRotation(ctx) });
-      }
-    }
-    ctx.ensureConnectivity();
-  }
-
-// dungeontypes/geometric_structures.js:368-373
-function generateGeoFixed(ctx) {
-        if (!ctx.fixedMaps?.applyCurrent?.()) {
-          genRingLinked(ctx);
-        }
-}
-
-// dungeontypes/axis_gallery.js:3-76
-  function carveAxisGalleries(ctx){
-    const {
-      width: W,
-      height: H,
-      set,
-      setFloorType,
-      setFloorColor,
-      setWallColor,
-      getTileMeta,
-      ensureConnectivity,
-      random,
-      inBounds
-    } = ctx;
-
-    for (let y = 1; y < H - 1; y++) {
-      for (let x = 1; x < W - 1; x++) {
-        set(x, y, 0);
-        setFloorColor(x, y, '#f1f3f5');
-      }
-    }
-
-    const hubSpacing = 5;
-    const midX = Math.floor(W / 2);
-    const midY = Math.floor(H / 2);
-
-    for (let x = 2; x < W - 2; x += 4) {
-      for (let y = 1; y < H - 1; y++) {
-        if (x % hubSpacing === 0 || y % hubSpacing === 0 || x === midX || y === midY) continue;
-        setFloorType(x, y, { type: 'vertical' });
-        setFloorColor(x, y, '#63e6be');
-      }
-    }
-
-    for (let y = 2; y < H - 2; y += 4) {
-      for (let x = 1; x < W - 1; x++) {
-        if (x % hubSpacing === 0 || y % hubSpacing === 0 || x === midX || y === midY) continue;
-        const meta = getTileMeta(x, y);
-        if (meta && meta.floorType === 'vertical') {
-          setFloorType(x, y, 'normal');
-          setFloorColor(x, y, '#dee2ff');
-          continue;
-        }
-        setFloorType(x, y, { type: 'horizontal' });
-        setFloorColor(x, y, '#ffa94d');
-      }
-    }
-
-    for (let y = 1; y < H - 1; y++) {
-      for (let x = 1; x < W - 1; x++) {
-        if ((x % hubSpacing === 0 && y % hubSpacing === 0) || x === midX || y === midY) {
-          setFloorType(x, y, 'normal');
-          setFloorColor(x, y, '#e5dbff');
-        }
-      }
-    }
-
-    for (let y = 3; y < H - 3; y += hubSpacing) {
-      for (let x = 3; x < W - 3; x += hubSpacing) {
-        if (random() < 0.5) continue;
-        for (let dy = 0; dy < 2; dy++) {
-          for (let dx = 0; dx < 2; dx++) {
-            const tx = x + dx;
-            const ty = y + dy;
-            if (!inBounds(tx, ty)) continue;
-            set(tx, ty, 1);
-            setWallColor(tx, ty, '#868e96');
-          }
-        }
-      }
-    }
-
-    ensureConnectivity();
-  }

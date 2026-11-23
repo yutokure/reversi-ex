@@ -1,0 +1,4 @@
+# Keep the pinned upstream source unchanged, including the original whitespace.
+icy_caverns.js whitespace=-blank-at-eol
+serpentine_river.js whitespace=-blank-at-eol
+visceral_crimescene_pack.js whitespace=-blank-at-eof

@@ -1,14 +1,13 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { readFileSync, writeFileSync } = require('node:fs');
+const { mkdirSync, readFileSync, readdirSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
 const commit = '465c38e74a9cd9450c31bc2f9a09e75082e7ff6f';
 const root = path.join(__dirname, '..');
 const vendor = path.join(root, 'vendor', 'yu_roguelike_generation');
-const geometry = 'dungeontypes/geometric_structures.js';
-const axis = 'dungeontypes/axis_gallery.js';
+const manifestFile = 'dungeontypes/manifest.json.js';
 
 function git(checkout, ...args) {
   return execFileSync('git', ['--no-replace-objects', '-C', checkout, ...args], {
@@ -65,9 +64,8 @@ function source(read, inventory, oracle) {
     main('function normalizeFloorType(', 'function sanitizeTileMetaEntry('),
     main('function countFloorTiles(', 'function randomFloorPosition('),
     main('function getFixedMapRecord(', 'function prepareFixedMapDimensionsIfNeeded('),
-    main('function generateFieldType(', '// Open-space type'),
-    block('generateRoomsType'),
-    main('function inBounds(', '// Single room type'),
+    main('function generateFieldType(', 'function generateMixedType('),
+    block('generateCircleRoomsType'),
     main('function structureMatrixToStrings(', 'function injectScriptDyn('),
     block('parseBossFloors'),
     block('setGeneratorHazardFlags'),
@@ -75,6 +73,22 @@ function source(read, inventory, oracle) {
     block('getTileMeta'),
     main('function makeGenContext(', '// 起動時にアドオン', (code) => oracle
       ? code : code.split('\n').filter((line) => !line.includes('mapRenderer.markTileVisualDirty(')).join('\n')),
+    main('function generateMixedType(', '}', (code) => {
+      code = replaceOnce(code, 'function generateMixedType() {', 'function normalMixedTickets() {');
+      code = replaceOnce(code, '    const selectedType =',
+        '    return types;\n}\n\nfunction generateMixedType() {\n    const types = normalMixedTickets();\n    const drawnType =');
+      code = replaceOnce(code, "console.warn('addon generator(mixed) failed', selectedType, e); generateFieldType();",
+        "console.warn('addon generator(mixed) failed', selectedType, e); usedMixedFieldFallback = true; generateFieldType();");
+      return replaceOnce(code, '    lastGeneratedGenType = selectedType;',
+        `    const selectedType = ${oracle ? 'drawnType' : 'forcedGenerator ?? drawnType'};\n`
+        + '    selectedGenerator = selectedType;\n    lastGeneratedGenType = selectedType;') + '\n}';
+    }),
+    main('    const clampDimension', '    const computeFloorCells'),
+    main('    const runBuiltinGenerator', '    const makeFloorSampler'),
+    main('        const width = clampDimension(options.tilesX', '        const floorSampler =', (code) =>
+      `function generateStage(options) {\n    let targetType = options.type;\n${code}\n`
+      + main('        const stageId = `dungeon-stage-', '        const pixelWidth =')
+      + '\n    return { tiles: tilesSnapshot, tileMeta: metaSnapshot, type: actualType };\n}'),
     ex('  const EMPTY', '  const DIRS'),
     ex('  function isDungeonFloor(', '  }', (code) => `${code}\n  }`),
   ];
@@ -91,28 +105,6 @@ function source(read, inventory, oracle) {
     }),
   );
 
-  if (oracle) {
-    parts.push(
-      block('generateMixedType'),
-      main('    const runBuiltinGenerator', '    const makeFloorSampler'),
-      main('        const width = clampDimension(options.tilesX', '        const floorSampler =', (code) =>
-        `function referenceStage(options) {\n    let targetType = options.type;\n${code}\n`
-        + main('        const stageId = `dungeon-stage-', '        const pixelWidth =')
-        + '\n    return { tiles: tilesSnapshot, tileMeta: metaSnapshot, type: actualType, error: generationError };\n}'),
-      main('    const clampDimension', '    const computeFloorCells'),
-    );
-  } else {
-    const geo = (start, end, edit) => extract(geometry, start, end, edit);
-    parts.push(
-      geo('  function inC(', '  // 2) Hex lattice rooms'),
-      geo('  function genBubbleRooms(', '  // 4) Spiral room'),
-      geo('  function genStructureMosaic(', '  const gens'),
-      geo('      algorithm:function algorithm(ctx){', '      mixin:', (code) =>
-        replaceOnce(replaceOnce(code, '      algorithm:function algorithm(ctx){', 'function generateGeoFixed(ctx) {'),
-          '      },', '}')),
-      extract(axis, '  function carveAxisGalleries(', '  const generator'),
-    );
-  }
   return `${parts.join('\n\n')}\n`;
 }
 
@@ -121,54 +113,60 @@ function sameFile(file, text) {
 }
 
 function main([checkout, option, ...rest]) {
-  assert.ok(checkout && [undefined, '--check', '--oracle'].includes(option) && !rest.length,
-    'Usage: node tools/build-generation-pack.cjs <reference-checkout> [--check | --oracle]');
+  assert.ok(checkout && [undefined, '--check', '--oracle', '--oracle-candidates'].includes(option) && !rest.length,
+    'Usage: node tools/build-generation-pack.cjs <reference-checkout> [--check | --oracle | --oracle-candidates]');
   assert.equal(git(checkout, 'rev-parse', 'HEAD').trim(), commit, 'Wrong reference HEAD');
   const read = (file) => git(checkout, 'cat-file', 'blob', `${commit}:${file}`).replace(/\r\n/g, '\n');
   const inventory = JSON.parse(readFileSync(path.join(root, 'docs', 'dungeon-generators.json'), 'utf8'));
   assert.equal(inventory.reference.commit, commit);
-  const built = source(read, inventory, option === '--oracle');
+  const isOracle = option === '--oracle' || option === '--oracle-candidates';
+  const built = source(read, inventory, isOracle);
   const license = read('LICENCE');
-  if (option === '--oracle') {
-    runOracle(read, built);
+  if (isOracle) {
+    const run = loadPack(read, built, inventory);
+    const report = option === '--oracle' ? run('JSON.stringify(runGenerationProbe().cases)') : candidateReports(run);
+    process.stdout.write(`${report}\n`);
   } else if (option === '--check') {
     sameFile(path.join(vendor, 'upstream.js'), built);
     sameFile(path.join(vendor, 'LICENSE'), license);
+    const addonFiles = [manifestFile, ...inventory.manifestEntries.map(({ sourcePath }) => sourcePath)];
+    assert.deepEqual(readdirSync(path.join(vendor, 'dungeontypes')).filter(file => file.endsWith('.js')).sort(),
+      addonFiles.map(file => path.basename(file)).sort());
+    for (const file of addonFiles) sameFile(path.join(vendor, file), read(file));
+    loadPack(file => readFileSync(path.join(vendor, file), 'utf8'), built, inventory);
     process.stdout.write('Generation pack matches the pinned source.\n');
   } else {
+    mkdirSync(path.join(vendor, 'dungeontypes'), { recursive: true });
     writeFileSync(path.join(vendor, 'upstream.js'), built);
     writeFileSync(path.join(vendor, 'LICENSE'), license);
+    for (const file of [manifestFile, ...inventory.manifestEntries.map(({ sourcePath }) => sourcePath)]) {
+      writeFileSync(path.join(vendor, file), read(file));
+    }
   }
 }
 
-function runOracle(read, built) {
-  const issues = [];
-  const context = vm.createContext({
-    console: { warn: (...details) => issues.push(details), error: (...details) => issues.push(details) },
-    // The reference keeps renderer notifications. There is no renderer in the oracle.
-    mapRenderer: { markTileVisualDirty() {} },
-  }, { codeGeneration: { strings: false, wasm: false } });
-  const run = (code, filename) => vm.runInContext(code, context, { filename, timeout: 3_000 });
-  run(built, 'reference-excerpts.js');
-  run(readFileSync(path.join(vendor, 'probe.js'), 'utf8'), 'probe.js');
-  run(`
-    const window = globalThis;
-    const TILE_SIZE = 20;
-    window.registerDungeonAddon = (def) => {
-      const generators = (def.generators ?? []).map((generator) => generator.id === 'geo-fixed-labyrinth'
-        ? { ...generator, floors: probeFixedFloors } : generator);
-      registerAddonGenerators(generators, def.id);
-      registerAddonStructures(def.structures, def.id);
-    };
-  `, 'reference-registration.js');
-  const manifestFile = 'dungeontypes/manifest.json.js';
+function loadPack(read, built, inventory) {
+  const context = vm.createContext({ mapRenderer: { markTileVisualDirty() {} } },
+    { codeGeneration: { strings: false, wasm: false } });
+  const run = (code, filename = 'generation-audit') => vm.runInContext(code, context, { filename, timeout: 3_000 });
+  run(built, 'upstream.js');
+  for (const file of ['generation.js', 'probe.js']) run(readFileSync(path.join(vendor, file), 'utf8'), file);
   run(read(manifestFile), manifestFile);
-  for (const { entry } of run('window.DUNGEONTYPE_MANIFEST', manifestFile)) run(read(entry), entry);
-  assert.equal(run('DungeonGenRegistry.size', manifestFile), 443);
-  issues.length = 0; // Expected registration warnings are unrelated to generation.
-  const output = run('JSON.stringify(PROBE_CASES.map((c) => runSeededCase(c, referenceStage)))', 'reference-results.js');
-  assert.deepEqual(issues, [], 'Reference generation issued a fallback warning');
-  process.stdout.write(`${output}\n`);
+  const entries = JSON.parse(run('JSON.stringify(generationAddonEntries())'));
+  assert.deepEqual(entries, inventory.manifestEntries.map(({ sourcePath }) => sourcePath));
+  for (const entry of entries) run(read(entry), entry);
+  assert.equal(run('DungeonGenRegistry.size'), inventory.counts.addonCandidates);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(normalMixedTickets())')),
+    inventory.candidates.flatMap(({ id, tickets }) => Array(tickets).fill(id)));
+  return run;
+}
+
+function candidateReports(run) {
+  const cases = JSON.parse(run(`JSON.stringify(candidateRequests(16, 16))`));
+  return JSON.stringify(cases.map(request => {
+    const expression = `generateDungeonAttempt(${JSON.stringify({ ...request, include_meta: true })})`;
+    return JSON.parse(run(`JSON.stringify(${expression})`));
+  }));
 }
 
 main(process.argv.slice(2));

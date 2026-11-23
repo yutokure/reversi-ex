@@ -2,8 +2,6 @@
 
 import json
 import os
-import sys
-from contextlib import chdir
 from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,39 +19,15 @@ class ProbeReply(TypedDict):
     error: str | None
 
 
-def _initialize_windows_v8() -> None:
-    if sys.platform != "win32":
-        return
-
-    import py_mini_racer
-
-    bundle_root = getattr(sys, "_MEIPASS", None)
-    asset_root = Path(bundle_root) if bundle_root else Path(py_mini_racer.__file__).parent.parent
-    if str(asset_root).isascii():
-        return
-
-    # MiniRacer 0.14.1 passes the ICU filename to V8 as a narrow string.
-    # Initialize with a relative path in this dedicated child, then restore
-    # the bundle root and working directory before loading the generator.
-    with chdir(asset_root):
-        sys._MEIPASS = "."
-        try:
-            py_mini_racer.init_mini_racer(ignore_duplicate_init=True)
-        finally:
-            if bundle_root is None:
-                del sys._MEIPASS
-            else:
-                sys._MEIPASS = bundle_root
-
-
 def _probe(kind: ProbeKind) -> dict[str, object]:
     match kind:
         case "spawn":
             return {"value": sum(number**2 for number in range(1, 101))}
         case "miniracer":
             from py_mini_racer import MiniRacer
+            from reversi_ex.generation._runtime import initialize_windows_v8
 
-            _initialize_windows_v8()
+            initialize_windows_v8()
             with MiniRacer() as runtime:
                 return {"value": runtime.eval("6 * 7", timeout_sec=2)}
         case "generation":
@@ -64,7 +38,6 @@ def _probe(kind: ProbeKind) -> dict[str, object]:
                     raise RuntimeError("Generation probe is unavailable in this build") from exc
                 raise
 
-            _initialize_windows_v8()
             result = run_probe()
             if not isinstance(result, dict):
                 raise TypeError("Generation probe must return a dict")
