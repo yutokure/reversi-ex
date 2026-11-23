@@ -133,6 +133,7 @@ class _Search:
         version: int, table_limit: int | None,
     ) -> None:
         self.deadline = deadline
+        self.probe_deadline: float | None = None
         self.cancelled = cancelled
         self.victory = position.victory
         self.version = version
@@ -153,8 +154,11 @@ class _Search:
 
     def check_stop(self) -> None:
         self.check_cancelled()
-        if monotonic() >= self.deadline:
+        now = monotonic()
+        if now >= self.deadline:
             raise _SearchStopped("timeout")
+        if self.probe_deadline is not None and now >= self.probe_deadline:
+            raise _SearchStopped("probe_timeout")
 
     def disc_difference(self, side: Color) -> int:
         difference = self.board.black_count - self.board.white_count
@@ -371,7 +375,7 @@ def _endgame_scale(
     # last-iteration cost and growth. Predictions never certify a result.
     if empties <= (10 if master else 9):
         return _DISC_SCORING
-    if depth < 3 or empties > (22 if master else 17) or previous_nodes == 0:
+    if depth < max(3, empties - 10) or empties > (22 if master else 17) or previous_nodes == 0:
         return None
     growth = max(1.45, min(9.0, nodes / previous_nodes))
     forecast = max(0.05, last_ms) * growth ** (empties - depth)
@@ -467,6 +471,7 @@ def search_ex(
         )
         master = profile.difficulty_id is DifficultyId.MASTER
         depth, previous, previous_nodes = 1, (), 0
+        adaptive_attempted = False
         next_scale = _WDL_SCORING if scoring_id == _WDL_SCORING and empties <= cap else None
         if metrics is not None:
             metrics.preprocess_ms = (monotonic() - started) * 1000
@@ -475,7 +480,23 @@ def search_ex(
             current_depth = empties if exact_attempt else depth
             search.set_scale(next_scale == _WDL_SCORING, metrics is not None)
             iteration_start, before_nodes = monotonic(), search.nodes
-            lines, previous, solved = search.root(moves, side, other, current_depth, candidate_range, previous)
+            # A forecast can underestimate the cost on a wider endgame.
+            # Preserve most of the budget for iterative deepening unless a
+            # WDL certificate already guarantees the applied move.
+            direct = empties <= (10 if master else 9)
+            has_wdl = last is not None and last.value_kind == "win_draw_loss"
+            if exact_attempt and not direct and not has_wdl and scoring_id != _WDL_SCORING:
+                available = deadline - iteration_start
+                search.probe_deadline = iteration_start + min(0.3, 0.15 * available)
+            try:
+                lines, previous, solved = search.root(moves, side, other, current_depth, candidate_range, previous)
+            except _SearchStopped as stop:
+                if stop.args[0] != "probe_timeout":
+                    raise
+                next_scale = None
+                continue
+            finally:
+                search.probe_deadline = None
             output = _iteration_result(lines, current_depth, solved, position, passed, search, scoring_id,
                                        candidate_range, legal_count)
             completed_at = monotonic()
@@ -496,13 +517,14 @@ def search_ex(
             if solved:
                 break
             nodes = search.nodes - before_nodes
-            if adaptive:
+            if adaptive and not adaptive_attempted:
                 next_scale = _endgame_scale(
                     empties=empties, depth=depth, last_ms=(completed_at - iteration_start) * 1000,
                     nodes=nodes, previous_nodes=previous_nodes, time_left_ms=(deadline - completed_at) * 1000,
                     legal_count=legal_count, master=master,
                     allow_wdl=candidate_range is CandidateRange.BEST_MOVE and scoring_id is None,
                 )
+                adaptive_attempted = next_scale is not None
             previous_nodes = nodes
             depth += 1
     except _SearchStopped as stop:

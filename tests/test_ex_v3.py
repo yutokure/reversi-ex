@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 from reversi_ex.ai.profiles import resolve_profile
 from reversi_ex.ai.result import CandidateRange
-from reversi_ex.ai.search import _Entry, _Table, search_ex
-from reversi_ex.domain import Cell, Victory, apply_move, legal_moves, resolve_turn
+from reversi_ex.ai.search import _Entry, _Search, _Table, search_ex
+from reversi_ex.domain import Cell, Victory, apply_move, initial_position, legal_moves, resolve_turn
 from reversi_ex.storage.legacy_board import parse_legacy_board
 
 
@@ -116,3 +116,28 @@ class CommonExTest(unittest.TestCase):
         result = search_ex(position, profile, scoring_id="wdl")
         self.assertEqual((result.status, result.value_kind, result.score, result.depth),
                          ("incomplete", "uncomputed", None, profile.level))
+
+    def test_expired_speculative_solve_returns_to_regular_deepening(self):
+        original_root = _Search.root
+        tried_depths = []
+        clock = 0.0
+
+        def root(search, moves, side, other, depth, purpose, previous):
+            nonlocal clock
+            tried_depths.append(depth)
+            if depth == 60:
+                clock = 0.35
+                search.check_stop()
+            return original_root(search, moves, side, other, depth, purpose, previous)
+
+        def publish(_stamp, result):
+            nonlocal clock
+            if result.depth == 2:
+                clock = 3.0
+
+        with (patch("reversi_ex.ai.search._endgame_scale", return_value="actual_discs"),
+              patch("reversi_ex.ai.search.monotonic", side_effect=lambda: clock),
+              patch.object(_Search, "root", root)):
+            result = search_ex(initial_position(), resolve_profile("ex", "very_hard"), on_checkpoint=publish)
+        self.assertEqual((result.status, result.depth), ("timeout", 2))
+        self.assertEqual(tried_depths, [1, 60, 2, 3])
