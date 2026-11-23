@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -66,15 +67,24 @@ ROOT_ONLY = COMPLETED | {"all_candidates": False, "candidates": [ROOT]}
 
 class AdapterTest(unittest.TestCase):
     @contextmanager
-    def bridge(self, *events, hello=READY, delay=0, stay_open=False, book_error=False):
+    def bridge(self, *events, hello=READY, delay=0, stay_open=False, book_error=False, verify=False):
         """Run a supervised subprocess that returns a controlled transcript."""
         script = """
 import json, sys, time
-hello, events, delay, stay_open, book_error = json.loads(sys.argv[1])
+hello, events, delay, stay_open, book_error, verify = json.loads(sys.argv[1])
+if verify:
+    print(json.dumps(dict(event='verify_assets', protocol=2, engine_version=hello['engine_version'])), flush=True)
+    initialize = sys.stdin.readline()
+    if not initialize:
+        sys.exit()
+    assert json.loads(initialize) == {'op': 'initialize'}
 if hello is not None:
     print(json.dumps(hello), flush=True)
     if hello['event'] == 'ready':
-        request = json.loads(sys.stdin.readline())
+        line = sys.stdin.readline()
+        if not line:
+            sys.exit()
+        request = json.loads(line)
         job = request['job_id']
         if request['op'] == 'prepare':
             if book_error:
@@ -95,7 +105,8 @@ if stay_open:
 
         def launch(_):
             child = subprocess.Popen(
-                [sys.executable, "-u", "-c", script, json.dumps((hello, events, delay, stay_open, book_error))],
+                [sys.executable, "-u", "-c", script,
+                 json.dumps((hello, events, delay, stay_open, book_error, verify))],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
             children.append(child)
@@ -107,6 +118,65 @@ if stay_open:
         self.assertIsNotNone(child.returncode, "adapter returned before reaping the child")
         self.assertTrue(child.stdin.closed)
         self.assertTrue(child.stdout.closed)
+
+    def pinned_files(self, root):
+        digests = {}
+        for relative, _ in native._BASE_ASSETS + native._BOOK_ASSETS:
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = relative.encode("ascii")
+            path.write_bytes(content)
+            digests[relative] = sha256(content).hexdigest()
+        lock = {"upstream": {"commit": READY["engine_version"]}, "assets": digests}
+        lock_path = root / "asset-lock.json"
+        lock_path.write_text(json.dumps(lock), encoding="utf-8")
+        return lock_path, digests
+
+    def test_asset_id_and_cache_revalidate_a_same_size_replacement(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            lock, digests = self.pinned_files(root)
+            book, _ = native._BOOK_ASSETS[0]
+            (root / book).unlink()  # A book-off job has no dependency on this asset.
+            del digests[book]
+            canonical = json.dumps(digests, sort_keys=True, separators=(",", ":")).encode("ascii")
+            expected_id = "sha256:" + sha256(canonical).hexdigest()
+            engine = {"bridge_path": root / "test.exe"}
+            with (patch.object(native, "_ASSET_LOCK_PATH", lock),
+                  patch.object(native, "_read_digest", wraps=native._read_digest) as read):
+                for _ in range(2):
+                    with self.bridge(STARTED, COMPLETED, DONE, verify=True):
+                        result = native.search_native(position(), profile(budget_ms=500), **engine)
+                    self.assertEqual((result.status, result.asset_id), ("complete", expected_id))
+                self.assertEqual(read.call_count, 3)
+
+                target = root / "resources/eval_move_ordering_end.egev"
+                before = target.stat()
+                replacement = target.with_suffix(".replacement")
+                replacement.write_bytes(b"!" * before.st_size)
+                os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+                replacement.replace(target)
+                with self.bridge(verify=True):
+                    result = native.search_native(position(), profile(), **engine)
+                self.assertEqual((result.status, result.asset_id, result.candidates),
+                                 ("eval_initialization_failed", None, ()))
+                self.assertEqual(read.call_count, 4)
+
+    def test_first_missing_or_corrupt_asset_keeps_its_initialization_status(self):
+        for relative, status in native._BASE_ASSETS + native._BOOK_ASSETS:
+            for missing in (True, False):
+                with self.subTest(relative=relative, missing=missing), TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    lock, _ = self.pinned_files(root)
+                    resource = root / relative
+                    if missing:
+                        resource.unlink()
+                    else:
+                        resource.write_bytes(b"not the pinned content")
+                    with patch.object(native, "_ASSET_LOCK_PATH", lock), self.bridge(verify=True):
+                        result = native.search_native(position(), profile(DifficultyId.MASTER),
+                                                      bridge_path=root / "test.exe")
+                    self.assertEqual((result.status, result.asset_id, result.candidates), (status, None, ()))
 
     def test_capability_and_profile_errors_do_not_launch(self):
         cases = (
@@ -242,6 +312,7 @@ if stay_open:
         with self.bridge(STARTED, COMPLETED, DONE):
             result = native.search_native(position(), profile(budget_ms=500))
         self.assertEqual((result.status, result.completeness), ("complete", "level_1"))
+        self.assertIsNone(result.asset_id)
 
     def test_tt_continuation_replays_a_forced_pass(self):
         board = position("BBWWWWW.BBBWWBBBBWWBWBBBBBWBBBBBBWWWBWBBBBWWBWBBBBBWWWB.WWWWWWB.",
@@ -264,12 +335,14 @@ class PinnedBridgeTest(unittest.TestCase):
     def test_real_six_profiles_and_book_provenance(self):
         board = position()
         legal = {move.coordinate for move in legal_moves(board)}
+        asset_ids = {False: set(), True: set()}
         for difficulty, depth in zip(DifficultyId, (1, 3, 6, 10, None, None), strict=True):
             with self.subTest(difficulty=difficulty):
                 setting = profile(difficulty)
                 result = native.search_native(board, setting)
-                self.assertEqual((result.status, result.search_mode, result.level, result.depth),
-                                 ("complete", setting.search_mode, setting.level, depth))
+                self.assertEqual(result.status, "complete")
+                self.assertEqual((result.search_mode, result.level, result.depth),
+                                 (setting.search_mode, setting.level, depth))
                 self.assertEqual({item.move for item in result.candidates}, legal)
                 self.assertTrue(result.all_candidates)
                 expected_source = "book" if setting.book_enabled else "search"
@@ -278,16 +351,22 @@ class PinnedBridgeTest(unittest.TestCase):
                                  (None if setting.book_enabled else 100, Cell.BLACK))
                 self.assertEqual((result.value_kind, result.scoring_id),
                                  ("egaroucid_disc_difference", "egaroucid_discs"))
+                self.assertRegex(result.asset_id, r"^sha256:[0-9a-f]{64}$")
+                asset_ids[setting.book_enabled].add(result.asset_id)
                 for item in result.candidates:
                     self.assertEqual((item.move, item.pv_sources[0]), (item.pv[0], expected_source))
                     self.assertEqual((item.source, item.depth), (expected_source, depth))
+        self.assertEqual((len(asset_ids[False]), len(asset_ids[True])), (1, 1))
+        self.assertTrue(asset_ids[False].isdisjoint(asset_ids[True]))
 
     def test_real_time_search_and_forced_pass(self):
         board = position(SLOW, side=Cell.WHITE)
         result = native.search_native(board, profile(DifficultyId.MASTER))
-        self.assertEqual((result.status, result.search_mode, result.source), ("timeout", "time_iterative", "search"))
+        self.assertEqual(result.status, "timeout")
+        self.assertEqual((result.search_mode, result.source), ("time_iterative", "search"))
         self.assertGreater(result.comparison_depth, 1)
         self.assertTrue(result.all_candidates)
+        self.assertRegex(result.asset_id, r"^sha256:[0-9a-f]{64}$")
         self.assertTrue(any("tt" in item.pv_sources for item in result.candidates))
 
         board = position(".B" + "W" * 62)

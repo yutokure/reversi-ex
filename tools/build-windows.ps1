@@ -33,11 +33,13 @@ try {
     }
     if (Test-Path -LiteralPath $nativeBridge -PathType Leaf) {
         $nativeAssets = Join-Path $nativeBuild 'resources'
+        $nativeAssetLock = Join-Path $repo 'native/egaroucid_bridge/asset-lock.json'
         if (-not (Test-Path -LiteralPath $nativeAssets -PathType Container)) {
             throw "The Egaroucid bridge is present without its resources directory."
         }
         $buildArgs += @('--add-binary', "$nativeBridge;$nativeTarget")
         $buildArgs += @('--add-data', "$nativeAssets;$nativeTarget/resources")
+        $buildArgs += @('--add-data', "$nativeAssetLock;native/egaroucid_bridge")
     }
     & $python -m PyInstaller @buildArgs (Join-Path $source 'reversi_ex/__main__.py')
     if ($LASTEXITCODE -ne 0) {

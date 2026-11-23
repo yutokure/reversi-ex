@@ -6,6 +6,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "console/lib/json.hpp"
@@ -21,6 +22,7 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr int levels[] = {1, 3, 6, 10, 18};
 constexpr int max_pv_length = 12;
+constexpr char engine_version[] = "0c1b84ef12829b68b6d178deb35e2630e7ab5a18";
 std::mutex output_mutex;
 
 void send(const json& message) {
@@ -411,19 +413,29 @@ bool supported_level(const json& level) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string line;
+    if (argc == 2 && std::string_view(argv[1]) == "--verify-assets") {
+        send({{"event", "verify_assets"}, {"protocol", 2}, {"engine_version", engine_version}});
+        if (!std::getline(std::cin, line)) {
+            return 0;
+        }
+        if (json::parse(line, nullptr, false) != json{{"op", "initialize"}}) {
+            error(nullptr, "invalid_request");
+            return 1;
+        }
+    }
     // Startup has its own parent watchdog. Load book only for book-enabled jobs.
     if (!initialize()) {
         return 1;
     }
     send({{"event", "ready"}, {"protocol", 2}, {"engine_id", "egaroucid"},
-          {"engine_version", "0c1b84ef12829b68b6d178deb35e2630e7ab5a18"},
+          {"engine_version", engine_version},
           {"cpu_target", "Generic"}, {"levels", levels}, {"time_iterative", true}});
     bool book_loaded = false;
     bool searched = false;
     std::unique_ptr<Job> job;
     std::thread worker;
-    std::string line;
     while (std::getline(std::cin, line)) {
         const auto received = Clock::now();
         std::string id;

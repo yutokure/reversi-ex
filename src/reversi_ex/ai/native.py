@@ -1,14 +1,17 @@
 """Run one search through the pinned Egaroucid Generic JSON Lines bridge."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import re
 import subprocess
 import sys
-from threading import Thread
+from threading import Lock, Thread
 from time import monotonic
 from typing import BinaryIO
 from uuid import uuid4
@@ -19,10 +22,19 @@ from .profiles import EngineId, EngineProfile
 from .result import Candidate, EngineResult
 
 
-_BRIDGE_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "native" / "egaroucid_bridge" / "build" / "egaroucid-bridge-generic.exe"
+_NATIVE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[3])) / "native" / "egaroucid_bridge"
+_BRIDGE_PATH = _NATIVE_DIR / "build" / "egaroucid-bridge-generic.exe"
+_ASSET_LOCK_PATH = _NATIVE_DIR / "asset-lock.json"
+_VERIFY_ASSETS = "--verify-assets"
+_BASE_ASSETS = (
+    ("resources/hash/hash25.eghs", "hash_initialization_failed"),
+    ("resources/eval.egev2", "eval_initialization_failed"),
+    ("resources/eval_move_ordering_end.egev", "eval_initialization_failed"),
 )
+_BOOK_ASSETS = (("resources/book.egbk3", "book_initialization_failed"),)
+type _FileStamp = tuple[int, int, int, int, int]
+_verified_digests: dict[Path, tuple[_FileStamp, str]] = {}
+_digest_lock = Lock()
 _SUPPORTED_LEVELS = (1, 3, 6, 10, 18)
 _SELECTIVITY = (74, 88, 93, 98, 99, 99.9, 100)
 _STARTUP_TIMEOUT = 10.0
@@ -80,7 +92,7 @@ def _status(position: Position, status: str) -> EngineResult:
 def _start_bridge(path: Path) -> subprocess.Popen[bytes]:
     try:
         return subprocess.Popen(
-            [path], cwd=path.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            [path, _VERIFY_ASSETS], cwd=path.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
@@ -89,6 +101,106 @@ def _start_bridge(path: Path) -> subprocess.Popen[bytes]:
     except OSError as exc:
         status = "cpu_unsupported" if getattr(exc, "winerror", None) == 216 else "launch_failed"
         raise _BridgeFailure(status) from exc
+
+
+def _asset_lock(engine_version: str) -> dict[str, str]:
+    try:
+        lock = json.loads(_ASSET_LOCK_PATH.read_text(encoding="utf-8"))
+        if lock["upstream"]["commit"] == engine_version and isinstance(lock["assets"], dict):
+            return lock["assets"]
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        pass
+    raise _BridgeFailure("eval_initialization_failed")
+
+
+def _open_asset(path: Path) -> BinaryIO:
+    if sys.platform != "win32":
+        return path.open("rb")
+    import _winapi
+    import msvcrt
+
+    # Keep the verified file readable by the bridge and deny write/delete
+    # sharing until the engine has copied it into memory.
+    share_read, normal_attributes = 0x1, 0x80
+    handle = _winapi.CreateFile(
+        str(path), _winapi.GENERIC_READ, share_read, 0, _winapi.OPEN_EXISTING, normal_attributes, 0,
+    )
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        _winapi.CloseHandle(handle)
+        raise
+    return os.fdopen(fd, "rb")
+
+
+def _file_stamp(stat: os.stat_result) -> _FileStamp:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _read_digest(file: BinaryIO, check: Callable[[], None]) -> str:
+    digest = sha256()
+    while chunk := file.read(1024 * 1024):
+        check()
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+@contextmanager
+def _verified_assets(
+    root: Path, expected: dict[str, str], files: tuple[tuple[str, str], ...], check: Callable[[], None],
+) -> Iterator[None]:
+    with ExitStack() as readers:
+        stamps = []
+        for relative, status in files:
+            check()
+            path = root / relative
+            want = expected.get(relative)
+            if not isinstance(want, str) or re.fullmatch(r"[0-9a-f]{64}", want) is None:
+                raise _BridgeFailure(status)
+            try:
+                file = readers.enter_context(_open_asset(path))
+                stamp = _file_stamp(os.fstat(file.fileno()))
+                with _digest_lock:
+                    cached = _verified_digests.get(path)
+                if not stamp[1] or cached != (stamp, want):
+                    if _read_digest(file, check) != want or _file_stamp(os.fstat(file.fileno())) != stamp:
+                        raise _BridgeFailure(status)
+                    if stamp[1]:
+                        with _digest_lock:
+                            if len(_verified_digests) >= 32:
+                                _verified_digests.pop(next(iter(_verified_digests)))
+                            _verified_digests[path] = stamp, want
+            except OSError as exc:
+                raise _BridgeFailure(status) from exc
+            stamps.append((path, stamp, status))
+
+        check()
+        yield
+        # The engine has acknowledged loading. Check that the name still
+        # identifies the verified file as well (including a replaced parent).
+        for path, stamp, status in stamps:
+            try:
+                # Windows reports different ctime values through Path.stat
+                # and fstat. Compare two handles using the same stat API.
+                with _open_asset(path) as current:
+                    if _file_stamp(os.fstat(current.fileno())) != stamp:
+                        raise _BridgeFailure(status)
+            except OSError as exc:
+                raise _BridgeFailure(status) from exc
+        check()
+
+
+def _asset_id(assets: dict[str, str], book: bool) -> str:
+    files = _BASE_ASSETS + (_BOOK_ASSETS if book else ())
+    payload = json.dumps({name: assets[name] for name, _ in files}, sort_keys=True, separators=(",", ":"))
+    return f"sha256:{sha256(payload.encode('ascii')).hexdigest()}"
+
+
+def _check_deadline(cancelled: Callable[[], bool], deadline: float, timeout_status: str) -> None:
+    if cancelled():
+        raise _BridgeFailure("cancelled")
+    if monotonic() >= deadline:
+        raise _BridgeFailure(timeout_status)
 
 
 def _read_stdout(stream: BinaryIO, inbox: SimpleQueue[tuple[float, bytes]]) -> None:
@@ -195,6 +307,29 @@ def _validate_ready(message: dict, profile: EngineProfile) -> None:
             raise _BridgeFailure("unsupported_search_mode")
     elif profile.level not in levels:
         raise _BridgeFailure("unsupported_level")
+
+
+def _initialize_bridge(
+    child: subprocess.Popen[bytes], inbox: SimpleQueue[tuple[float, bytes]], deadline: float,
+    cancelled: Callable[[], bool], profile: EngineProfile, root: Path,
+) -> dict[str, str] | None:
+    message = _receive(child, inbox, deadline, cancelled, "startup_timeout")
+    if message.get("event") != "verify_assets":
+        _validate_ready(message, profile)
+        if _VERIFY_ASSETS in child.args:
+            raise _BridgeFailure("protocol_error")
+        # A directly injected JSON Lines test child can use the base protocol.
+        return None
+    if type(message.get("protocol")) is not int or message["protocol"] != 2:
+        raise _BridgeFailure("protocol_error")
+    if message.get("engine_version") != profile.engine_version:
+        raise _BridgeFailure("engine_version_mismatch")
+    assets = _asset_lock(profile.engine_version)
+    with _verified_assets(root, assets, _BASE_ASSETS,
+                          lambda: _check_deadline(cancelled, deadline, "startup_timeout")):
+        _send(child, {"op": "initialize"})
+        _validate_ready(_receive(child, inbox, deadline, cancelled, "startup_timeout"), profile)
+    return assets
 
 
 def _check_job(message: dict, job_id: str) -> None:
@@ -388,8 +523,8 @@ def _run_search(
             reader = Thread(target=_read_stdout, args=(child.stdout, inbox), daemon=True)
             try:
                 reader.start()
-                ready = _receive(child, inbox, startup_started + _STARTUP_TIMEOUT, cancelled, "startup_timeout")
-                _validate_ready(ready, profile)
+                assets = _initialize_bridge(child, inbox, startup_started + _STARTUP_TIMEOUT,
+                                            cancelled, profile, path.parent)
 
                 # The one-time engine startup has a separate watchdog. Charge
                 # all job work, including Python preflight and optional book load.
@@ -403,14 +538,19 @@ def _run_search(
                     return message
 
                 if profile.book_enabled:
-                    if cancelled():
-                        raise _BridgeFailure("cancelled")
-                    if monotonic() >= deadline:
-                        raise _BridgeFailure("timeout")
-                    _send(child, {"op": "prepare", "job_id": job_id, "book": True})
-                    prepared = receive()
-                    if prepared.get("event") != "prepared" or prepared.get("book") is not True:
-                        raise _BridgeFailure("protocol_error")
+                    check = lambda: _check_deadline(cancelled, deadline, "timeout")
+                    check()
+                    book = (
+                        _verified_assets(path.parent, assets, _BOOK_ASSETS, check)
+                        if assets is not None else nullcontext()
+                    )
+                    with book:
+                        _send(child, {"op": "prepare", "job_id": job_id, "book": True})
+                        prepared = receive()
+                        if prepared.get("event") != "prepared" or prepared.get("book") is not True:
+                            raise _BridgeFailure("protocol_error")
+
+                asset_id = _asset_id(assets, profile.book_enabled) if assets is not None else None
 
                 request = {
                     "op": "analyze", "job_id": job_id,
@@ -443,7 +583,7 @@ def _run_search(
                         raise _BridgeFailure("protocol_error")
                     current = _completed_result(message, original, position, profile, legal)
                     _check_progress(latest, current)
-                    latest = current
+                    latest = replace(current, asset_id=asset_id)
             finally:
                 _reap(child, job_id, done)
                 if reader.ident is not None:

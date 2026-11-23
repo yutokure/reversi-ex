@@ -32,3 +32,4 @@ class EngineResult:
     passed: Color | None = None
     bound: str | None = None
     completeness: str | None = None
+    asset_id: str | None = None

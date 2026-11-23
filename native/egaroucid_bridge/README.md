@@ -17,11 +17,13 @@ $env:REVERSI_EX_NATIVE_BRIDGE_TEST = '1'
 
 ビルドは参照先コミットと `src/` の差分を確認し、評価、終盤手順評価、book、hash25 の SHA-256 を [資産ロック](asset-lock.json) と照合する。書込先は Git 対象外の `build/`。二つの EXE、参照元から複製したエンジンヘッダー、約73 MBの資産、`build-manifest.json` が入る。生成した manifest はコンパイラ、CPU ターゲット、ビルド手順とソース、適用後のヘッダー、資産と EXE の SHA-256 を記録する。両 EXE の作業ディレクトリは `build/`。エンジンとブリッジのソースは GPL-3.0-or-later。配布時には対応ソースと通知を揃え、評価・book 資産の再配布条件を確認する。 [固定版ソース](https://github.com/Nyanyan/Egaroucid/tree/0c1b84ef12829b68b6d178deb35e2630e7ab5a18)
 
-Windows の凍結版は独自のブリッジコピーを持つ。ブリッジをビルドした後に `& ./tools/build-windows.ps1` でパッケージを作り直す。統合時に `protocol_error` が出たら、ローカルビルドと `dist/ReversiEX/_internal/native/egaroucid_bridge/build/egaroucid-bridge-generic.exe` の `Get-FileHash` を比較する。v2 の Python アダプターは、v1 の `ready` や完成通知を拒否する。
+Windows の凍結版はブリッジ、資産、`asset-lock.json` を同梱する。ブリッジをビルドした後に `& ./tools/build-windows.ps1` でパッケージを作り直す。統合時に `protocol_error` が出たら、ローカルビルドと `dist/ReversiEX/_internal/native/egaroucid_bridge/build/egaroucid-bridge-generic.exe` の `Get-FileHash` を比較する。現行の Python アダプターは資産照合の起動ハンドシェイクを要求する。
 
 ## JSON Lines v2
 
 stdin と stdout は UTF-8。1 行ごとに 1 JSON オブジェクトを送り、通知は即時 flush する。診断は stderr。起動時に eval と hash25 を読み込み、固定 SHA、Generic、レベル一覧と時間探索の対応を `ready` で通知する。book は `prepare` を要求したジョブだけが読み込む。初期化と book のエラーには個別の `code` がある。
+
+Python は `--verify-assets` を渡して起動し、`verify_assets` を受けてから eval、終盤手順評価、hash25 を資産ロックと照合する。`initialize` から `ready` まで Windows 上で読み込み中のファイルの書き込みと置換を防ぐ。book 有効時は `prepare` から `prepared` まで同様に照合し、探索の残予算を使う。ハッシュ照合はプロセス内でファイル識別子・サイズ・時刻が一致する間再利用する。探索結果の `asset_id` は照合・読込済みの相対パスと SHA-256 の辞書をキー順のコンパクト JSON にし、その SHA-256 に `sha256:` を付けた値。book 有効時だけ book が辞書に入る。資産照合の失敗は hash・eval・book ごとの初期化エラーを返す。引数なしの直接ブリッジ起動は従来どおり `ready` から始まる。
 
 盤面は左上 a1 から右下 h8 へ行優先で並べた64文字の `.`、`B`、`W`。手番は `B` または `W`。親は共通ルールで対応条件を確認し、パスの正規化と終局判定を行う。子の `job_id` は1〜128バイトの文字列。対局や研究の照合情報は親が要求に保持する。
 
