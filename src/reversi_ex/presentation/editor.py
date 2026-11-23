@@ -2,6 +2,8 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Literal
 
 import pygame
@@ -39,9 +41,27 @@ def copy_board_text(position: Position) -> str:
     return text
 
 
+def export_board_text(position: Position, directory: Path, *, name: str) -> Path:
+    """Write a standalone legacy EX file without depending on the clipboard."""
+    text = serialize_legacy_board(position)
+    directory.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile("w", encoding="utf-8", newline="\n", prefix=f"{name}-", suffix=".txt",
+                            dir=directory, delete=False) as stream:
+        stream.write(text + "\n")
+        return Path(stream.name)
+
+
+def legacy_board_format_note(skin: Skin) -> str:
+    return skin.language(
+        "旧EX形式は盤面の配置のみ。勝利条件、担当色、手番、AI設定、盤面名、棋譜、生成seedは含まれません。",
+        "Legacy EX text contains only the board layout. It omits the victory rule, player color, turn, "
+        "AI settings, board name, move history, and generation seed.",
+    )
+
+
 @dataclass(slots=True)
 class _Dialog:
-    kind: Literal["resize", "save", "delete"]
+    kind: Literal["resize", "save", "delete", "export"]
     fields: tuple[EditorField, ...] = ()
     focused: int | None = None
     record: BoardRecord | None = None
@@ -134,7 +154,9 @@ class EditorScreen:
 
     def _copy_board(self) -> None:
         copy_board_text(self.draft.position)
-        self.notice = self.skin.language("盤面をコピーしました。", "Board copied to clipboard.")
+        self.notice = self.skin.language("盤面をコピーしました。", "Board copied to clipboard.") + " " + (
+            legacy_board_format_note(self.skin)
+        )
 
     def _load(self, record: BoardRecord) -> None:
         self._loaded = self.library.load(record.record_id)
@@ -174,11 +196,37 @@ class EditorScreen:
 
     def _resize_dialog(self) -> None:
         topology = self.draft.position.topology
+        self._open_resize_dialog((topology.width, topology.height))
+
+    def request_resize(self, width: int, height: int) -> None:
+        """Apply setup expansion immediately and preview any requested crop."""
+        size = width, height
+        if self._crops_board(size):
+            self._open_resize_dialog(size, confirm_crop=True)
+        else:
+            self._apply_resize(size)
+
+    def _crops_board(self, size: tuple[int, int]) -> bool:
+        topology = self.draft.position.topology
+        return size[0] < topology.width or size[1] < topology.height
+
+    def _apply_resize(self, size: tuple[int, int]) -> None:
+        if self.draft.resize(*size):
+            self._focus = None
+
+    def _open_resize_dialog(self, size: tuple[int, int], *, confirm_crop: bool = False) -> None:
         t = self.skin.language
         self._set_dialog(_Dialog("resize", (
-            EditorField(t("幅", "Width"), 2, str(topology.width), numeric=True),
-            EditorField(t("高さ", "Height"), 2, str(topology.height), numeric=True),
+            EditorField(t("幅", "Width"), 2, str(size[0]), numeric=True),
+            EditorField(t("高さ", "Height"), 2, str(size[1]), numeric=True),
         )))
+        if confirm_crop:
+            self._confirm_crop(size)
+
+    def _confirm_crop(self, size: tuple[int, int]) -> None:
+        self._dialog.confirm_size = size
+        self.notice = self.skin.language("斜線のマスを切り取ります。ボタンを押して確定します。",
+                                        "Striped squares will be removed. Confirm to apply the crop.")
 
     def _save_dialog(self) -> None:
         self._set_dialog(_Dialog("save", (
@@ -197,14 +245,15 @@ class EditorScreen:
                 MODE_DEFINITIONS[Mode.SANDBOX].validate_dimensions(*size)
             except ValueError:
                 raise ValueError(t("幅と高さは4〜64で指定してください。", "Enter a width and height from 4 to 64.")) from None
-            topology = self.draft.position.topology
-            if size != dialog.confirm_size and (size[0] < topology.width or size[1] < topology.height):
-                dialog.confirm_size = size
-                self.notice = t("斜線のマスを切り取ります。もう一度押して確定します。",
-                                "Striped squares will be removed. Apply again to confirm.")
+            if size != dialog.confirm_size and self._crops_board(size):
+                self._confirm_crop(size)
                 return
-            if self.draft.resize(*size):
-                self._focus = None
+            self._apply_resize(size)
+        elif dialog.kind == "export":
+            path = export_board_text(self.draft.position, self.library.directory.parent / "exports", name="ex-draft")
+            self.notice = t(f"旧EX盤面を保存しました。 {path}", f"Saved legacy EX board. {path}")
+            self._set_dialog(None)
+            return
         elif dialog.kind == "save":
             name = dialog.fields[0].text.strip()
             if not name:
@@ -471,10 +520,12 @@ class EditorScreen:
                     (964, 241, 260, 35), lambda: self.draft.set_starting_color(next_first[state.starting_color]))
         skin.button(surface, "victory", t("多い方が勝ち", "Most discs wins") if most else t("少ない方が勝ち", "Fewest discs wins"),
                     (964, 285, 260, 35), lambda: self.draft.set_victory(Victory.LEAST if most else Victory.MOST))
-        skin.button(surface, "paste", t("旧盤面を貼付", "Paste EX board"), (964, 350, 126, 35),
+        skin.button(surface, "paste", t("旧盤面を貼付", "Paste EX board"), (964, 331, 126, 35),
                     lambda: self._report(self._import_board, t("旧盤面を読み込めません。", "Could not import the EX board.")))
-        skin.button(surface, "copy", t("盤面をコピー", "Copy EX board"), (1098, 350, 126, 35),
+        skin.button(surface, "copy", t("盤面をコピー", "Copy EX board"), (1098, 331, 126, 35),
                     lambda: self._report(self._copy_board, t("盤面をコピーできません。", "Could not copy the board.")))
+        skin.button(surface, "export", t("旧EXテキストを書出", "Export EX text"), (964, 373, 260, 29),
+                    lambda: self._set_dialog(_Dialog("export")))
         self._draw_records(surface)
 
     def _draw_dialog(self, surface: pygame.Surface) -> None:
@@ -482,7 +533,8 @@ class EditorScreen:
         skin = self.skin
         t = skin.language
         titles = {"resize": t("盤面サイズ", "Board size"), "save": t("名前付き保存", "Save named board"),
-                  "delete": t("盤面を削除しますか？", "Delete this board?")}
+                  "delete": t("盤面を削除しますか？", "Delete this board?"),
+                  "export": t("旧EXテキストを書出", "Export EX text")}
         skin.buttons.clear()
         skin.text(surface, titles[dialog.kind], (964, 158), size=22, bold=True)
         for index, field in enumerate(dialog.fields):
@@ -493,7 +545,10 @@ class EditorScreen:
             skin.text(surface, dialog.record.name, (964, 217), width=260)
             thumb = board_thumbnail(dialog.record.state.position, (168, 112))
             surface.blit(thumb, thumb.get_rect(center=(1094, 303)))
-        actions = {"resize": t("適用", "Apply"), "save": t("保存", "Save"), "delete": t("削除", "Delete")}
+        if dialog.kind == "export":
+            skin.paragraph(surface, legacy_board_format_note(skin), pygame.Rect(964, 211, 260, 166), size=16)
+        actions = {"resize": t("適用", "Apply"), "save": t("保存", "Save"), "delete": t("削除", "Delete"),
+                   "export": t("テキストを保存", "Save text file")}
         if dialog.confirm_size is not None:
             actions["resize"] = t("切り取って適用", "Crop and apply")
         skin.button(surface, "dialog-confirm", actions[dialog.kind], (964, 388, 260, 38),

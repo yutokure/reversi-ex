@@ -4,13 +4,14 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pygame
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId
-from reversi_ex.ai.runtime import SearchRuntime
-from reversi_ex.application.configuration import MatchSettings
+from reversi_ex.ai.result import EngineResult, ExCandidate
+from reversi_ex.ai.runtime import SearchReply, SearchRuntime
+from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
 from reversi_ex.application.dungeon import DungeonRuntime
 from reversi_ex.application.game import GameSession, MatchPhase
 from reversi_ex.application.match import AiConfigurationChanged
@@ -18,6 +19,7 @@ from reversi_ex.domain import Cell, Mode, Position, Victory, count_discs, legal_
 from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.storage.study_records import StudyLibrary
 from reversi_ex.storage.view_preferences import MotionMode
+from reversi_ex.study import StudyDocument
 from reversi_ex.presentation.game import GameUI, draw_game
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
 from tests.pygame_support import init_dummy_display
@@ -512,6 +514,22 @@ class GameUITests(unittest.TestCase):
             self.click("copy-position")
             copied, = copy.call_args.args
         self.assertEqual(parse_legacy_board(copied, side_to_move=shown.position.side_to_move), shown.position)
+        with patch("pygame.scrap.put_text", side_effect=pygame.error("Clipboard unavailable")) as copy:
+            self.click("copy-position")
+            copy.assert_called_once()
+            self.click("export-position")
+            with patch.object(self.game.skin, "paragraph", wraps=self.game.skin.paragraph) as draw_text:
+                self.draw()
+            self.assertTrue(any("生成seed" in call.args[1] for call in draw_text.call_args_list))
+            self.click("export-text-confirm")
+            copy.assert_called_once()
+            path = self.game.legacy_export.path
+            self.assertEqual(path.parent, self.directory / "exports")
+            self.assertTrue(path.name.startswith("ex-move-1-"))
+            self.assertEqual(parse_legacy_board(path.read_text(encoding="utf-8"),
+                                                side_to_move=shown.position.side_to_move), shown.position)
+            self.click("export-text-close")
+        self.assertEqual(parent.displayed, shown)
         self.click("retry-trial")
         self.assertNotEqual(parent.match_id, self.game.session.match_id)
         self.assertEqual(self.game.session.trial_parent.match_id, parent.match_id)
@@ -526,6 +544,165 @@ class GameUITests(unittest.TestCase):
         self.assertEqual(draft.position, shown.position)
         self.click("undo")
         self.assertEqual(draft.position, original)
+
+    def test_sandbox_setup_previews_crop_and_keeps_expansion_immediate(self):
+        self.click("editor-tab")
+        self.click("paint-wall")
+        draft = self.game.editor.draft
+        self.click_at(self.game.editor.board.geometry.bounds((7, 7)).center)
+        original = draft.position
+        self.assertIs(original.cell_at((7, 7)), Cell.WALL)
+        self.click("exit")
+        for confirm in (False, True):
+            self.click("new")
+            self.click("mode-sandbox")
+            self.click("width-dec")
+            self.click("height-inc")
+            self.click("confirm-setup")
+            self.assertIs(draft.position, original)
+            board = self.game.editor.board
+            with patch.object(board, "draw", wraps=board.draw) as draw_board:
+                self.draw()
+            self.assertEqual(draw_board.call_args.args[-1], (7, 9))
+            self.click("dialog-confirm" if confirm else "dialog-cancel")
+            if not confirm:
+                self.assertIs(draft.position, original)
+                self.click("exit")
+        self.assertEqual((draft.position.topology.width, draft.position.topology.height), (7, 9))
+        self.click("undo")
+        self.assertIs(draft.position, original)
+        self.click("exit")
+        self.click("new")
+        self.click("width-inc")
+        self.click("confirm-setup")
+        self.draw()
+        self.assertNotIn("dialog-confirm", {button.key for button in self.game.skin.buttons})
+        self.assertEqual(draft.position.topology.width, 9)
+        self.assertIs(draft.position.cell_at((7, 7)), Cell.WALL)
+        self.assertIs(draft.position.cell_at((8, 7)), Cell.EMPTY)
+
+    def test_master_budget_reaches_setup_requests_and_is_saved_for_both_engines(self):
+        self.click("new")
+        self.click("profile-2")
+        self.click("difficulty-master")
+        self.assertEqual(self.game.picker[0].budget_ms, 6000)
+        self.click("master-budget-10000")
+        self.click("engine-egaroucid")
+        self.assertEqual(self.game.picker[0].budget_ms, 3000)
+        self.click("master-budget-1000")
+        self.click("engine-ex")
+        self.assertEqual(self.game.picker[0].budget_ms, 10000)
+        self.click("engine-egaroucid")
+        self.click("difficulty-easy")
+        self.assertEqual(self.game.picker[0].budget_ms, 200)
+        self.draw()
+        self.assertNotIn("master-budget-1000", {button.key for button in self.game.skin.buttons})
+        self.click("difficulty-master")
+        self.assertEqual(self.game.picker[0].budget_ms, 1000)
+        self.click("choose-profile")
+        self.click("confirm-setup")
+        self.assertEqual(self.game.session.settings.white.profile.budget_ms, 1000)
+        opening = legal_moves(self.game.session.latest.position)[0].coordinate
+        self.click_at(self.game.geometry.bounds(opening).center)
+        self.key(pygame.K_SPACE)
+        with patch.object(self.runtime, "submit", return_value=False) as submit:
+            self.game.update(self.now)
+        request, = submit.call_args.args
+        self.assertIs(request.profile.engine_id, EngineId.EGAROUCID)
+        self.assertEqual(request.profile.budget_ms, 1000)
+        self.click("analysis-visibility")
+        self.click("analysis-profile")
+        self.click("master-budget-3000")
+        self.click("choose-profile")
+        self.assertEqual(self.game._match_request.profile.budget_ms, 3000)
+        self.game = GameUI(self.runtime, self.directory, start_home=True)
+        self.click("home-play")
+        self.assertEqual(self.game.settings.choices.white.profile.budget_ms, 1000)
+        self.assertEqual(self.game.settings.choices.analysis.profile.budget_ms, 3000)
+
+    def test_setup_localizes_incompatible_walls_at_render_time(self):
+        self.click("new")
+        self.click("mode-corner_walls")
+        self.choose_profile("profile-2", EngineId.EGAROUCID, DifficultyId.EASY)
+        self.click("confirm-setup")
+        reason = "Egaroucid requires a board without walls."
+        self.assertEqual(self.game.settings.issues[Cell.WHITE], reason)
+        with patch.object(self.game.skin, "text", wraps=self.game.skin.text) as draw_text:
+            self.draw()
+            japanese = {call.args[1] for call in draw_text.call_args_list}
+            draw_text.reset_mock()
+            self.game.skin.language_id = "en"
+            self.draw()
+            english = {call.args[1] for call in draw_text.call_args_list}
+        self.assertIn("白 · Egaroucidは壁のある盤面に対応していません。", japanese)
+        self.assertFalse(any(reason in label for label in japanese))
+        self.assertIn(f"White · {reason}", english)
+
+    def test_match_analysis_uses_human_view_and_keeps_candidate_rank(self):
+        self.click("new")
+        self.click("ai-1")
+        self.click("human-2")
+        self.click("confirm-setup")
+        self.assertIs(self.game.active_color, Cell.BLACK)
+        self.game.skin.language_id = "en"
+        self.click("analysis-visibility")
+        request = self.game._match_request
+        result = EngineResult(
+            (
+                ExCandidate((3, 2), 8, value_kind="exact_disc_difference", scoring_id="actual_discs",
+                            depth=3, bound="exact", completeness="exact"),
+                ExCandidate((2, 3), 3, value_kind="ex_points", scoring_id="ex_pt_v2_most",
+                            depth=3, bound="upper", completeness="estimated"),
+            ),
+            "terminal_line_disc_difference", Cell.BLACK, "actual_discs", "search", "partial", 3,
+            score=8, bound="lower",
+        )
+        reply = SearchReply(request, "partial", result)
+        with (patch.object(GameUI, "analysis_reply", new_callable=PropertyMock, return_value=reply),
+              patch.object(self.game.skin, "text", wraps=self.game.skin.text) as draw_text,
+              patch.object(self.game.skin, "button", wraps=self.game.skin.button) as draw_button):
+            self.draw()
+        self.assertIn("White view  ≤ -8 actual discs · resolved line", {call.args[1] for call in draw_text.call_args_list})
+        labels = [call.args[2] for call in draw_button.call_args_list if call.args[1].startswith("candidate-")]
+        self.assertEqual(labels, ["D3  -8 exact discs", "C4  ≥ -3 pt"])
+        self.assertEqual(result.score, 8)
+        self.assertEqual(result.bound, "lower")
+
+    def test_explicit_ex_analysis_switch_preserves_requested_actual_discs(self):
+        position = parse_legacy_board(".WB#\n####\n####\n####")
+        config = AnalysisConfig.choose("egaroucid", "easy", visible=True, scoring_id="actual_discs")
+        session = GameSession.start(position, settings=MatchSettings(white=None, analysis=config))
+        self.game = GameUI(self.runtime, self.directory, session=session)
+        self.click("analysis-use-ex")
+        self.assertIs(self.game.analysis_config.profile.engine_id, EngineId.EX)
+        self.assertEqual(self.game._match_request.scoring_id, "actual_discs")
+        self.wait_for(lambda: self.game.analysis_reply is not None)
+        reply = self.game.analysis_reply
+        self.assertIsNotNone(reply.result, reply.error)
+        self.assertEqual(reply.result.scoring_id, "actual_discs")
+
+    def test_study_pv_draws_current_move_turn_and_terminal_result(self):
+        session = GameSession.start(parse_legacy_board("....\n.WB.\n.BW.\n...."),
+                                    settings=MatchSettings(white=None), animate=False)
+        for square in ((2, 3), (3, 3), (3, 2), (1, 3), (0, 3), (3, 1), (3, 0)):
+            session.submit_move(square)
+        study = StudyDocument.from_match(session)
+        self.game._open_study(study)
+        line = ((0, 1), (1, 0))
+        study.preview_line(line)
+        self.assertIs(self.game.active_color, Cell.WHITE)
+        self.assertEqual(self.game.display.last, line[0])
+        self.assertTrue(study.advance_preview())
+        self.assertEqual(self.game.preview, line[0])
+        self.assertEqual(self.game.display.position, study.preview_node.position)
+        self.assertIs(self.game.display.result.winner, Cell.WHITE)
+        self.assertIsNone(self.game.active_color)
+        self.assertEqual(self.game.display.last, line[1])
+        self.assertIsNone(study.selected_node.result)
+        with patch.object(self.game.skin, "text", wraps=self.game.skin.text) as draw_text:
+            self.draw()
+        labels = {call.args[1] for call in draw_text.call_args_list}
+        self.assertIn("候補 A2 をプレビュー中 · 終局 · 白の勝ち · 最終着手 B1", labels)
 
     def test_dungeon_process_cancel_generated_start_and_same_board_rematch(self):
         dungeon = DungeonRuntime()

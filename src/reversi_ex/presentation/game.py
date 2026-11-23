@@ -12,8 +12,8 @@ from secrets import randbits
 
 import pygame
 
-from reversi_ex.ai.native import check_native_startup, select_native_bridge
-from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
+from reversi_ex.ai.native import check_native_installation
+from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile
 from reversi_ex.ai.runtime import SearchReply, SearchRequest, SearchRuntime
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
 from reversi_ex.application.dungeon import DungeonReply, DungeonRequest, DungeonRuntime
@@ -34,7 +34,7 @@ from . import palette
 from .audio import FeedbackController
 from .board_view import square_name
 from .camera import BoardCamera, BoardGeometry
-from .editor import EditorScreen, copy_board_text
+from .editor import EditorScreen, copy_board_text, export_board_text, legacy_board_format_note
 from .game_view import draw_game as draw_workspace
 from .home_view import draw_home
 from .motion import MoveAnimation, make_move_animation
@@ -48,6 +48,13 @@ class Display:
     position: Position
     last: Coordinate | None
     result: MatchResult | None
+
+
+@dataclass(slots=True)
+class LegacyBoardExport:
+    position: Position
+    move_number: int
+    path: Path | None = None
 
 
 @dataclass(slots=True)
@@ -89,6 +96,13 @@ _ARROWS = {pygame.K_LEFT: (-1, 0), pygame.K_RIGHT: (1, 0), pygame.K_UP: (0, -1),
 _RESULT_STATUSES = {"ok", "complete", "partial", "timeout"}
 _STUDIES_PER_PAGE = 4
 _DEFAULT_KEYS = {"legal_move": "l", "history_first": "home", "history_latest": "end"}
+_CAPABILITY_STATUSES = {
+    "Egaroucid requires an 8×8 board.": "unsupported_board_size",
+    "Egaroucid requires a board without walls.": "unsupported_walls",
+    "Egaroucid requires the most-discs victory rule.": "unsupported_victory",
+    "Egaroucid requires at least four discs for a nonterminal search.": "outside_eval_domain",
+    "Egaroucid does not support the requested scoring policy.": "unsupported_scoring",
+}
 
 
 @lru_cache(maxsize=24)
@@ -143,6 +157,8 @@ class GameUI:
         self._draft_trial_id: str | None = None
         self.settings: SettingsDialog | None = None
         self.picker: tuple[EngineProfile, Color | None] | None = None
+        self._picker_profiles: dict[tuple[EngineId, DifficultyId], EngineProfile] = {}
+        self.legacy_export: LegacyBoardExport | None = None
         self.skin = Skin(language=self.preferences.language, text_scale=self.preferences.text_scale)
         self.feedback = FeedbackController(self.preferences.volume)
         topology = self.session.displayed.position.topology
@@ -165,15 +181,18 @@ class GameUI:
         self._recorded_reward: str | None = None
         self._reward_error: str | None = None
         self._now = 0
+        analysis = self.session.settings.analysis
         try:
             self.setup_mode, setups = load_mode_setups(self.save_dir / "mode-setups.json")
             self.mode_setups.update(setups)
+            analysis = self.setup.settings.analysis
         except FileNotFoundError:
             pass
         except (OSError, ValueError) as error:
             self.notice = self.skin.language(
                 f"対局設定を読み込めませんでした。 {error}", f"Could not load match setup. {error}",
             )
+        self._remember_analysis_selection(analysis)
 
     @property
     def setup(self) -> ModeSetup:
@@ -206,11 +225,8 @@ class GameUI:
     def display(self) -> Display:
         if self.in_study:
             study = self.study
-            selected = study.selected_node
-            last = selected
-            while last.move is None and last.parent_id is not None:
-                last = study.nodes[last.parent_id]
-            return Display(study.displayed_position, self.preview or last.move, selected.result)
+            node = study.displayed_node
+            return Display(node.position, study.displayed_last_move, node.result)
         entry = self.session.displayed
         return Display(entry.position, entry.last_move.move.coordinate if entry.last_move else None, entry.result)
 
@@ -401,7 +417,7 @@ class GameUI:
         if self._seat_failure is not None:
             return passed + self._reply_status(self._seat_failure)
         if self.session.latest.last_move is None and (issue := self.session.start_issue()):
-            return passed + issue
+            return passed + self.capability_text(issue)
         if self.session.phase is MatchPhase.STOPPED:
             return passed + t("対局は終了しました。", "The match has stopped.")
         if self.paused:
@@ -422,6 +438,13 @@ class GameUI:
     @property
     def analysis_config(self) -> AnalysisConfig:
         return self.study.analysis_config if self.in_study else self.session.settings.analysis
+
+    @property
+    def match_analysis_view(self) -> Color:
+        settings = self.session.settings
+        if settings.black is not None and settings.white is None:
+            return Cell.WHITE
+        return Cell.BLACK
 
     @property
     def analysis_reply(self) -> SearchReply | None:
@@ -455,6 +478,7 @@ class GameUI:
             "eval_initialization_failed": ("ネイティブ評価資産を読み込めません。", "Native evaluation assets could not be loaded."),
             "book_initialization_failed": ("ネイティブ定石資産を読み込めません。", "The native book could not be loaded."),
             "launch_failed": ("ネイティブの起動に失敗しました。", "The native engine could not start."),
+            "native_preparing": ("Egaroucidを準備中です。", "Preparing Egaroucid."),
             "startup_timeout": ("ネイティブの起動が時間切れになりました。", "The native engine timed out during startup."),
             "cpu_unsupported": ("このCPUはネイティブエンジンに非対応です。", "The native engine does not support this CPU."),
             "outside_eval_domain": ("この局面はネイティブ評価の対象外です。", "Position is outside the native evaluation domain."),
@@ -463,13 +487,17 @@ class GameUI:
         }
         return t(*reasons[status]) if status in reasons else status.replace("_", " ")
 
+    def capability_text(self, reason: str) -> str:
+        status = _CAPABILITY_STATUSES.get(reason)
+        return self._engine_status_text(status) if status is not None else reason
+
     def _reply_status(self, reply: SearchReply) -> str:
         t = self.skin.language
         profile = profile_label(reply.request.profile)
         result = reply.result
         status = reply.status
         if result is None or result.value_kind == "uncomputed":
-            detail = reply.error or self._engine_status_text(status)
+            detail = self.capability_text(reply.error) if reply.error else self._engine_status_text(status)
             return f"{profile} · {detail}"
 
         source = {"rules": t("共通ルール", "Rules"), "book": t("定石", "Book"), "search": t("探索", "Search")}
@@ -611,9 +639,7 @@ class GameUI:
             self.toggle_pause()
         if self.in_study:
             self.research.stop()
-        choices = self.session.settings if live else self._next_match_settings(
-            replace(self.setup.settings, analysis=self.session.settings.analysis),
-        )
+        choices = self.session.settings if live else self._next_match_settings(self.setup.settings)
         self.settings = SettingsDialog(choices, live, active)
         self.notice = ""
 
@@ -639,7 +665,13 @@ class GameUI:
         self._clear_setup_issue()
 
     def _remember_setup(self) -> None:
-        self.mode_setups[self.setup_mode] = replace(self.setup, settings=self.settings.choices)
+        choices = replace(self.settings.choices, analysis=self.setup.settings.analysis)
+        self.mode_setups[self.setup_mode] = replace(self.setup, settings=choices)
+
+    def _remember_analysis_selection(self, config: AnalysisConfig) -> None:
+        """Use one match analysis selection for all modes and keep the save format."""
+        for mode, setup in self.mode_setups.items():
+            self.mode_setups[mode] = replace(setup, settings=replace(setup.settings, analysis=config))
 
     def _persist_setups(self) -> None:
         try:
@@ -655,7 +687,7 @@ class GameUI:
         self._remember_setup()
         self._cancel_generation()
         self.setup_mode = mode
-        self.settings.choices = self._next_match_settings(replace(self.setup.settings, analysis=self.session.settings.analysis))
+        self.settings.choices = self._next_match_settings(self.setup.settings)
         self._clear_setup_issue()
 
     def change_dimensions(self, width: int, height: int) -> None:
@@ -691,20 +723,35 @@ class GameUI:
     def open_seat_profile(self, color: Color) -> None:
         if self.generating:
             self._cancel_generation()
-        self.picker = self.settings.choices.seat(color).profile, color
+        self._open_profile(self.settings.choices.seat(color).profile, color)
 
     def open_analysis_profile(self) -> None:
-        self.picker = self.analysis_config.profile, None
+        self._open_profile(self.analysis_config.profile, None)
+
+    def _open_profile(self, profile: EngineProfile, target: Color | None) -> None:
+        self._picker_profiles.clear()
+        self.picker = profile, target
+
+    def _pick_profile(self, engine: EngineId, difficulty: DifficultyId) -> None:
+        profile, target = self.picker
+        self._picker_profiles[profile.engine_id, profile.difficulty_id] = profile
+        selected = self._picker_profiles.get((engine, difficulty))
+        self.picker = (selected if selected is not None else resolve_profile(engine, difficulty)), target
 
     def pick_engine(self, engine: EngineId) -> None:
-        profile, target = self.picker
+        profile, _ = self.picker
         if engine is not profile.engine_id:
-            self.picker = resolve_profile(engine, profile.difficulty_id), target
+            self._pick_profile(engine, profile.difficulty_id)
 
     def pick_difficulty(self, difficulty: DifficultyId) -> None:
-        profile, target = self.picker
+        profile, _ = self.picker
         if difficulty is not profile.difficulty_id:
-            self.picker = resolve_profile(profile.engine_id, difficulty), target
+            self._pick_profile(profile.engine_id, difficulty)
+
+    def pick_master_budget(self, budget_ms: int) -> None:
+        profile, target = self.picker
+        if profile.difficulty_id is DifficultyId.MASTER and budget_ms in master_ms_options(profile.engine_id):
+            self.picker = replace(profile, budget_ms=budget_ms), target
 
     def profile_warning(self, profile: EngineProfile) -> str:
         dialog = self.settings
@@ -720,8 +767,13 @@ class GameUI:
     def apply_profile(self, profile: EngineProfile, target: Color | None) -> None:
         self.picker = None
         if target is None:
-            if profile != self.analysis_config.profile:
-                self._change_analysis(replace(self.analysis_config, profile=profile, scoring_id=None))
+            config = self.analysis_config
+            scoring_id = config.scoring_id
+            if profile.engine_id is not config.profile.engine_id and (
+                profile.engine_id is not EngineId.EX or scoring_id != "actual_discs"
+            ):
+                scoring_id = None
+            self._change_analysis(replace(config, profile=profile, scoring_id=scoring_id))
         else:
             self.settings.choices = replace(self.settings.choices, **{target.name.lower(): AiSeatConfig(profile)})
             self._clear_setup_issue()
@@ -844,7 +896,7 @@ class GameUI:
             draft = self.editor.draft
             draft.return_to_draft()
             draft.set_player_color(player)
-            draft.resize(self.setup.width, self.setup.height)
+            self.editor.request_resize(self.setup.width, self.setup.height)
             draft.set_victory(self.setup.victory)
         self._remember_setup()
         self._persist_setups()
@@ -890,7 +942,8 @@ class GameUI:
         position = self.editor.draft.position
         topology = position.topology
         self.mode_setups[Mode.SANDBOX] = ModeSetup(
-            Mode.SANDBOX, topology.width, topology.height, position.victory, settings,
+            Mode.SANDBOX, topology.width, topology.height, position.victory,
+            replace(settings, analysis=self.setup.settings.analysis),
         )
         self._persist_setups()
 
@@ -923,8 +976,35 @@ class GameUI:
         except pygame.error as error:
             self.notice = t(f"盤面をコピーできませんでした。 {error}", f"Could not copy the board. {error}")
         else:
-            turn = sum(isinstance(event, MoveApplied) for event in self.session.events[:self.session.displayed.sequence])
-            self.notice = t(f"第{turn}手の盤面をコピーしました。", f"Copied the board after move {turn}.")
+            turn = self._displayed_move_number()
+            self.notice = t(f"第{turn}手の盤面をコピーしました。", f"Copied the board after move {turn}.") + " " + (
+                legacy_board_format_note(self.skin)
+            )
+
+    def _displayed_move_number(self) -> int:
+        return sum(isinstance(event, MoveApplied) for event in self.session.events[:self.session.displayed.sequence])
+
+    def open_legacy_export(self) -> None:
+        self.legacy_export = LegacyBoardExport(self.session.displayed.position, self._displayed_move_number())
+        self.skin.focus = None
+        self.notice = ""
+
+    def close_legacy_export(self) -> None:
+        self.legacy_export = None
+        self.skin.focus = None
+        self.notice = ""
+
+    def export_match_position(self) -> None:
+        export = self.legacy_export
+        try:
+            export.path = export_board_text(export.position, self.save_dir / "exports",
+                                            name=f"ex-move-{export.move_number}")
+        except OSError as error:
+            self.notice = self.skin.language(
+                f"旧EXテキストを保存できませんでした。 {error}", f"Could not save the legacy EX text. {error}",
+            )
+        else:
+            self.notice = ""
 
     @staticmethod
     def _trial_candidate(trial: TrialStart, choices: MatchSettings) -> GameSession:
@@ -936,7 +1016,7 @@ class GameUI:
             ai = choices.black or choices.white
             seats = {player: None, opponent(player): ai}
             choices = replace(choices, black=seats[Cell.BLACK], white=seats[Cell.WHITE])
-        return replace(choices, analysis=self.session.settings.analysis)
+        return choices
 
     def play_editor_trial(self, trial: TrialStart) -> None:
         choices = self._next_match_settings(self._trial_settings(trial.player_color))
@@ -985,8 +1065,12 @@ class GameUI:
             self.research.clear_preview()
             self.research.update()
         else:
+            previous = self.session.settings.analysis
             self._reset_match_analysis_control()
             self.session.change_analysis(config)
+            if (previous.profile, previous.scoring_id) != (config.profile, config.scoring_id):
+                self._remember_analysis_selection(replace(config, visible=self.setup.settings.analysis.visible))
+                self._persist_setups()
             if config.visible:
                 self._match_request = self.session.request_analysis(self.runtime)
 
@@ -995,7 +1079,7 @@ class GameUI:
 
     def switch_analysis_to_ex(self) -> None:
         profile = resolve_profile(EngineId.EX, self.analysis_config.profile.difficulty_id)
-        self._change_analysis(replace(self.analysis_config, profile=profile, scoring_id=None))
+        self.apply_profile(profile, None)
 
     def analyze_or_stop(self) -> None:
         if self.in_study:
@@ -1190,6 +1274,20 @@ class GameUI:
         return t(f"枝 {node.node_id} · {square_name(node.move)}", f"Branch {node.node_id} · {square_name(node.move)}")
 
     @property
+    def study_preview_status(self) -> str:
+        node = self.study.preview_node
+        if node is None:
+            return ""
+        t = self.skin.language
+        if node.result is None:
+            color = color_label(self.skin, node.position.side_to_move)
+            return t(f"{color}の手番", f"{color} to move")
+        if node.result.winner is None:
+            return t("終局 · 引き分け", "Final · Draw")
+        color = color_label(self.skin, node.result.winner)
+        return t(f"終局 · {color}の勝ち", f"Final · {color} wins")
+
+    @property
     def _history_bounds(self) -> tuple[int, int]:
         if self.in_study:
             return self.study.selected_node.node_id, len(self.study.nodes) - 1
@@ -1296,7 +1394,8 @@ class GameUI:
         if self.in_editor and self.settings is None and not self.preferences_open:
             self.editor.handle_event(event, viewport)
             return
-        modal = self.settings is not None or self.picker is not None or self.match_study_dialog is not None or self.preferences_open
+        modal = (self.settings is not None or self.picker is not None or self.match_study_dialog is not None
+                 or self.preferences_open or self.legacy_export is not None)
         if self.in_study and not modal and self.research.handle(event, viewport):
             return
         if event.type == pygame.MOUSEBUTTONUP and event.button == self._pan_button:
@@ -1348,7 +1447,7 @@ class GameUI:
 
     def _handle_key(self, key: int, mods: int) -> None:
         workspace = not (self.in_home or self.preferences_open or self.settings is not None or
-                         self.picker is not None or self.match_study_dialog is not None)
+                         self.picker is not None or self.match_study_dialog is not None or self.legacy_export is not None)
         if key == pygame.K_TAB:
             self.skin.cycle_focus(bool(mods & pygame.KMOD_SHIFT), board=workspace)
             if self.skin.focus == "board":
@@ -1358,6 +1457,8 @@ class GameUI:
                 self.close_preferences()
             elif self.match_study_dialog is not None:
                 self.close_match_study_dialog()
+            elif self.legacy_export is not None:
+                self.close_legacy_export()
             elif self.settings is not None or self.picker is not None:
                 self.close_dialog()
             elif self.in_home:
@@ -1448,10 +1549,9 @@ def run_game() -> int:
         os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")
     pygame.display.init()
     pygame.font.init()
-    bridge = select_native_bridge()
-    if status := check_native_startup(bridge):
-        getLogger(__name__).warning("Egaroucid startup check failed for %s (%s)", bridge.name, status)
-    runtime = SearchRuntime(bridge_path=bridge)
+    if status := check_native_installation():
+        getLogger(__name__).warning("Egaroucid installation check failed (%s)", status)
+    runtime = SearchRuntime()
     dungeon = DungeonRuntime()
     try:
         window = pygame.display.set_mode(CANVAS_SIZE, pygame.RESIZABLE)

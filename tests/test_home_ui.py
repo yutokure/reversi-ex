@@ -13,10 +13,11 @@ from unittest.mock import patch
 
 import pygame
 
+from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
 from reversi_ex.ai.runtime import SearchRuntime
 from reversi_ex.application.game import MatchPhase
 from reversi_ex.presentation.editor_fields import position_text_input
-from reversi_ex.presentation.game import GameUI, draw_game
+from reversi_ex.presentation.game import GameUI, draw_game, run_game
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
 from reversi_ex.storage.match_records import load_match
 from reversi_ex.storage.view_preferences import MotionMode, load_view_preferences
@@ -80,6 +81,18 @@ class HomeUITests(unittest.TestCase):
         self.click("match-tab")
         self.assertTrue(self.game.in_home)
 
+    def test_app_startup_checks_native_files_without_probing_or_launching_a_child(self):
+        self.addCleanup(self.setUpClass)
+        with (patch("reversi_ex.presentation.game.check_native_installation", return_value=None) as check,
+              patch("reversi_ex.ai.native._start_bridge") as start,
+              patch("reversi_ex.ai.native.select_native_bridge") as select,
+              patch("reversi_ex.presentation.game.data_directory", return_value=self.directory),
+              patch("pygame.event.get", return_value=[pygame.event.Event(pygame.QUIT)])):
+            self.assertEqual(run_game(), 0)
+        check.assert_called_once_with()
+        start.assert_not_called()
+        select.assert_not_called()
+
     def test_saved_game_continues_and_can_open_as_a_study(self):
         self.click("home-play")
         self.click("human-2")
@@ -109,6 +122,31 @@ class HomeUITests(unittest.TestCase):
         self.click("home-continue")
         self.assertEqual(self.game.session.match_id, match.match_id)
         self.assertEqual(self.game.session.history, match.history)
+
+    def test_match_analysis_selection_survives_home_restart_and_mode_changes(self):
+        self.click("home-play")
+        self.click("human-2")
+        self.click("confirm-setup")
+        self.click("analysis-visibility")
+        self.click("analysis-profile")
+        self.click("engine-egaroucid")
+        self.click("difficulty-easy")
+        self.click("choose-profile")
+        expected = resolve_profile(EngineId.EGAROUCID, DifficultyId.EASY)
+        self.assertEqual(self.game.analysis_config.profile, expected)
+        self.click("new")
+        self.assertEqual(self.game.settings.choices.analysis.profile, expected)
+
+        # Reopen from disk without saving the live match or closing its setup.
+        self.game = GameUI(self.runtime, self.directory, start_home=True)
+        self.click("home-play")
+        for mode in ("corner_walls", "normal"):
+            self.click(f"mode-{mode}")
+            self.assertEqual(self.game.settings.choices.analysis.profile, expected)
+        self.click("confirm-setup")
+        self.assertEqual(self.game.analysis_config.profile, expected)
+        self.assertFalse(self.game.analysis_config.visible)
+        self.assertIsNone(self.game.session.settings.white)
 
     def test_shared_preferences_restore_and_affect_only_the_intended_paths(self):
         self.click("home-preferences")

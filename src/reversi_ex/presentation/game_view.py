@@ -1,17 +1,18 @@
 """The 1280×800 match and study screens."""
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import pygame
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile
+from reversi_ex.ai.profiles import DifficultyId, EngineId, master_ms_options
+from reversi_ex.analysis.series import candidate_evaluation, score_for
 from reversi_ex.application.match import MoveApplied
 from reversi_ex.domain import MODE_DEFINITIONS, Cell, Color, Mode, Victory
 from reversi_ex.storage.view_preferences import MotionMode
 
 from . import palette
 from .board_view import board_preview, draw_board, draw_minimap, square_name
+from .editor import legacy_board_format_note
 from .table_view import (
     DIFFICULTY_LABELS, ENGINE_LABELS, SIDE, SIDE_LEFT, SIDE_RIGHT,
     color_label, draw_compact_scores, draw_recent, draw_scores, evaluation_label, profile_label,
@@ -108,6 +109,8 @@ def _draw_workspace_dialogs(surface: pygame.Surface, game: "GameUI") -> None:
         _draw_setup(surface, game)
     if game.picker is not None:
         _draw_picker(surface, game)
+    if game.legacy_export is not None:
+        _draw_legacy_export(surface, game)
     if game.preferences_open:
         _draw_preferences(surface, game)
 
@@ -142,7 +145,7 @@ def _draw_compact_info(surface: pygame.Surface, game: "GameUI") -> None:
     view = game.display
     panel(surface, (51, 91, 1177, 59))
     if game.in_study:
-        heading = game.heading
+        heading = game.study_preview_status or game.heading
     elif game.paused:
         heading = t("一時停止中", "Paused")
     else:
@@ -199,29 +202,67 @@ def _draw_match(surface: pygame.Surface, game: "GameUI") -> None:
         moves = tuple(event for event in game.session.events if isinstance(event, MoveApplied))
         numbered = enumerate(moves, 1)
         draw_recent(surface, s, tuple((i, event.color, event.move.coordinate) for i, event in numbered)[-5:][::-1])
-    s.button(surface, "edit-position", t("表示局面を編集", "Edit shown board"), (SIDE_LEFT, 674, 152, 33),
+    s.button(surface, "edit-position", t("局面を編集", "Edit board"), (SIDE_LEFT, 674, 112, 33),
              game.edit_match_position)
-    s.button(surface, "copy-position", t("表示局面をコピー", "Copy shown board"), (901, 674, 150, 33),
+    s.button(surface, "copy-position", t("盤面をコピー", "Copy board"), (861, 674, 112, 33),
              game.copy_match_position)
+    s.button(surface, "export-position", t("旧EX書出", "Export EX text"), (978, 674, 112, 33),
+             game.open_legacy_export)
     if game.can_restore_draft:
-        s.button(surface, "restore-draft", t("原稿へ戻る", "Return to draft"), (1056, 674, 151, 33),
+        s.button(surface, "restore-draft", t("原稿へ戻る", "Back to draft"), (1095, 674, 112, 33),
                  game.open_editor)
     elif game.session.mode is Mode.DUNGEON:
-        s.button(surface, "regenerate", t("別seedで生成", "Generate new map"), (1056, 674, 151, 33),
+        s.button(surface, "regenerate", t("別seedで生成", "New map"), (1095, 674, 112, 33),
                  game.regenerate_dungeon)
+
+
+def _draw_legacy_export(surface: pygame.Surface, game: "GameUI") -> None:
+    s = game.skin
+    t = s.language
+    export = game.legacy_export
+    dialog_panel(surface, s, (280, 225, 720, 350))
+    s.text(surface, t("旧EXテキストを書出", "Export EX text"), (310, 248), size=27, bold=True)
+    turn = export.move_number
+    target = t("初期局面", "Initial position") if turn == 0 else t(f"第{turn}手の盤面", f"Board after move {turn}")
+    s.text(surface, target, (310, 296), size=19, bold=True)
+    s.paragraph(surface, legacy_board_format_note(s), pygame.Rect(310, 333, 660, 86), size=17)
+    if export.path is None:
+        s.button(surface, "export-text-confirm", t("テキストを保存", "Save text file"), (740, 506, 230, 43),
+                 game.export_match_position, primary=True)
+    if export.path is not None or game.notice:
+        message = str(export.path) if export.path is not None else game.notice
+        s.paragraph(surface, message, pygame.Rect(310, 412, 660, 80), size=16, color=palette.NOTICE)
+    s.button(surface, "export-text-close", t("閉じる", "Close"), (310, 506, 115, 43), game.close_legacy_export)
 
 
 def _draw_study(surface: pygame.Surface, game: "GameUI") -> None:
     s = game.skin
     t = s.language
-    s.text(surface, game.study_status, (SIDE_LEFT, 257), size=17, color=palette.TEXT_MUTED, width=462)
+    status = game.study_status
+    if preview_status := game.study_preview_status:
+        last = square_name(game.display.last)
+        status = f"{status} · {preview_status} · " + t(f"最終着手 {last}", f"Last {last}")
+    s.text(surface, status, (SIDE_LEFT, 257), size=17, color=palette.TEXT_MUTED, width=462)
     game.research.draw(surface, s, pygame.Rect(SIDE_LEFT, 286, 462, 419))
+
+
+def _bound_prefix(bound: str | None, flipped: bool) -> str:
+    if bound == "lower":
+        return "≤ " if flipped else "≥ "
+    if bound == "upper":
+        return "≥ " if flipped else "≤ "
+    return ""
+
 
 def _draw_analysis(surface: pygame.Surface, game: "GameUI", y: int) -> None:
     s = game.skin
     t = s.language
     profile = game.analysis_config.profile
-    s.button(surface, "analysis-profile", profile_label(profile), (SIDE_LEFT, y, 213, 36), game.open_analysis_profile)
+    label = profile_label(profile)
+    if profile.difficulty_id is DifficultyId.MASTER:
+        seconds = f"{profile.budget_ms / 1000:g}"
+        label += t(f" · {seconds}秒", f" · {seconds}s")
+    s.button(surface, "analysis-profile", label, (SIDE_LEFT, y, 213, 36), game.open_analysis_profile)
     label = t("解析を停止", "Stop analysis") if game.analysis_pending else t("局面を解析", "Analyze position")
     s.button(surface, "analyze", label, (967, y, 143, 36), game.analyze_or_stop, primary=not game.analysis_pending)
     if profile.engine_id is EngineId.EGAROUCID:
@@ -235,8 +276,16 @@ def _draw_analysis(surface: pygame.Surface, game: "GameUI", y: int) -> None:
                     color=palette.NOTICE if reply is not None else palette.TEXT_MUTED)
         return
 
-    perspective = color_label(s, result.perspective)
-    score = evaluation_label(s, result, result.score)
+    view = game.match_analysis_view
+    flipped = view is not result.perspective
+    perspective = color_label(s, view)
+    value = None if result.score is None else score_for(result.score, result.perspective, view)
+    if value is not None and result.value_kind == "terminal_line_disc_difference":
+        score = f"{value:+d} " + t("実石差・読み切った手順", "actual discs · resolved line")
+    else:
+        score = evaluation_label(s, result, value)
+    if value is not None:
+        score = _bound_prefix(result.bound, flipped) + score
     s.text(surface, t(f"{perspective}視点  {score}", f"{perspective} view  {score}"), (SIDE_LEFT, y + 55),
            size=19, bold=True, width=462)
     s.text(surface, game.analysis_status, (SIDE_LEFT, y + 83), size=15, color=palette.TEXT_MUTED, width=462)
@@ -244,7 +293,16 @@ def _draw_analysis(surface: pygame.Surface, game: "GameUI", y: int) -> None:
         x = SIDE_LEFT + index * 155
         selected = game.preview == candidate.move
         coordinate = square_name(candidate.move)
-        points = f"{coordinate}   {candidate.score:+d}"
+        evaluation = candidate_evaluation(result, candidate)
+        value = score_for(evaluation.score, evaluation.perspective, view)
+        bound = _bound_prefix(evaluation.bound, view is not evaluation.perspective)
+        if evaluation.value_kind == "terminal_line_disc_difference":
+            unit = t("手順の石差", "line discs")
+        elif evaluation.value_kind in ("exact_disc_difference", "terminal_disc_difference"):
+            unit = t("確定石差", "exact discs")
+        else:
+            unit = t("石", "discs") if evaluation.unit == "discs" else evaluation.unit
+        points = f"{coordinate}  {bound}{value:+d} {unit}"
         s.button(surface, f"candidate-{index}", points, (x, y + 110, 146, 38),
                  lambda move=candidate.move: game.choose_candidate(move), enabled=game.in_study, selected=selected)
         if candidate.pv:
@@ -315,7 +373,7 @@ def _draw_setup(surface: pygame.Surface, game: "GameUI") -> None:
     if not dialog.live and derived is None:
         s.button(surface, "defaults", t("初期値に戻す", "Reset defaults"), (240, 643, 164, 42), game.reset_setup)
     for index, (color, reason) in enumerate((dialog.issues or {}).items()):
-        s.text(surface, f"{color_label(s, color)} · {reason}", (240, 554 + 24 * index),
+        s.text(surface, f"{color_label(s, color)} · {game.capability_text(reason)}", (240, 554 + 24 * index),
                size=17, color=palette.NOTICE, width=795)
     if game.notice and not dialog.issues:
         s.paragraph(surface, game.notice, pygame.Rect(240, 554, 798, 68), color=palette.NOTICE)
@@ -381,7 +439,7 @@ def _draw_picker(surface: pygame.Surface, game: "GameUI") -> None:
     s = game.skin
     t = s.language
     profile, apply = game.picker
-    dialog_panel(surface, s, (356, 185, 568, 430))
+    dialog_panel(surface, s, (356, 175, 568, 493))
     s.text(surface, t("エンジンと難易度", "Engine and difficulty"), (385, 211), size=27, bold=True)
     s.button(surface, "close-picker", t("戻る", "Back"), (805, 207, 88, 37), game.close_dialog)
     for index, engine in enumerate(EngineId):
@@ -391,14 +449,23 @@ def _draw_picker(surface: pygame.Surface, game: "GameUI") -> None:
         x, y = 385 + index % 3 * 172, 337 + index // 3 * 48
         s.button(surface, f"difficulty-{difficulty.value}", DIFFICULTY_LABELS[difficulty], (x, y, 158, 40),
                  lambda difficulty=difficulty: game.pick_difficulty(difficulty), selected=profile.difficulty_id is difficulty)
+    if profile.difficulty_id is DifficultyId.MASTER:
+        s.text(surface, t("探索時間", "Search time"), (385, 432), size=16)
+        for index, (budget, name) in enumerate(zip(master_ms_options(profile.engine_id), (
+            t("快適", "Quick"), t("標準", "Standard"), t("じっくり", "Long"),
+        ))):
+            seconds = f"{budget / 1000:g}"
+            label = t(f"{name} {seconds}秒", f"{name} {seconds}s")
+            s.button(surface, f"master-budget-{budget}", label, (385 + index * 172, 461, 158, 35),
+                     lambda budget=budget: game.pick_master_budget(budget), selected=profile.budget_ms == budget)
     warning = game.profile_warning(profile)
     if warning:
-        s.paragraph(surface, warning, pygame.Rect(385, 438, 510, 64), color=palette.NOTICE)
+        s.paragraph(surface, warning, pygame.Rect(385, 507, 510, 53), color=palette.NOTICE)
     s.paragraph(surface, t("同じ難易度名でも、エンジンごとに棋力が異なります。",
                            "Playing strength at the same difficulty varies by engine."),
-                pygame.Rect(385, 507, 510, 38), size=15)
+                pygame.Rect(385, 564, 510, 38), size=15)
     label = t("この設定を選ぶ", "Use this profile")
-    s.button(surface, "choose-profile", label, (683, 551, 211, 41), lambda: game.apply_profile(profile, apply), primary=True)
+    s.button(surface, "choose-profile", label, (683, 614, 211, 41), lambda: game.apply_profile(profile, apply), primary=True)
 
 
 def _draw_preferences(surface: pygame.Surface, game: "GameUI") -> None:

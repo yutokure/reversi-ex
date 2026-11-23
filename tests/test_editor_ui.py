@@ -35,7 +35,7 @@ class EditorScreenTests(unittest.TestCase):
 
     def setUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
-        self.library = BoardLibrary(self.directory)
+        self.library = BoardLibrary(self.directory / "boards")
         self.draft = BoardDraft()
         self.game = None
         self.exits = 0
@@ -117,6 +117,25 @@ class EditorScreenTests(unittest.TestCase):
         self.assertIs(self.draft.state, draft_before_play)
         self.button("copy")
         self.assertEqual(parse_legacy_board(pygame.scrap.get_text()).stones, draft_before_play.position.stones)
+
+    def test_legacy_text_export_describes_metadata_loss_and_works_without_clipboard(self):
+        self.button("stamp")
+        self.button("victory")
+        position = self.draft.position
+        with patch("pygame.scrap.put_text", side_effect=pygame.error("Clipboard unavailable")) as copy:
+            self.button("copy")
+            self.assertIn("Clipboard unavailable", self.screen.notice)
+            self.button("export")
+            with patch.object(self.screen.skin, "paragraph", wraps=self.screen.skin.paragraph) as draw_text:
+                self.draw()
+            note = next(call.args[1] for call in draw_text.call_args_list if "生成seed" in call.args[1])
+            for omitted in ("勝利条件", "担当色", "手番", "AI設定", "盤面名", "棋譜"):
+                self.assertIn(omitted, note)
+            self.button("dialog-confirm")
+            copy.assert_called_once()
+        path, = (self.directory / "exports").glob("ex-draft-*.txt")
+        self.assertEqual(path.read_text(encoding="utf-8").strip(), serialize_legacy_board(position))
+        self.assertIs(self.draft.position, position)
 
     def test_drawing_tools_confirmation_preview_and_one_stroke_undo(self):
         self.button("paint-wall")

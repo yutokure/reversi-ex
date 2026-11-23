@@ -63,6 +63,16 @@ _EGAROUCID_LIMITS = {
 }
 
 
+def master_ms_options(engine_id: EngineId) -> tuple[int, int, int]:
+    """Return the short, standard and long MASTER time limits in milliseconds."""
+    if engine_id is EngineId.EGAROUCID:
+        return 1000, _EGAROUCID_LIMITS[DifficultyId.MASTER][0], 10000
+    return 3000, _EX_LIMITS[DifficultyId.MASTER][0], 10000
+
+
+master_budget_options = master_ms_options
+
+
 def resolve_profile(
     engine_id: EngineId | str, difficulty_id: DifficultyId | str
 ) -> EngineProfile:
