@@ -1,7 +1,7 @@
 """Run the preregistered EXAI fixture, search and paired game comparisons."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from functools import cache
 from hashlib import sha256
@@ -14,6 +14,7 @@ from statistics import mean, median
 from subprocess import check_output
 import sys
 from time import perf_counter
+from unittest.mock import patch
 
 from reversi_ex.ai import native, search
 from reversi_ex.ai.bitboard import _GEOMETRIES, _GEOMETRY_LOCK
@@ -219,13 +220,38 @@ class Baseline:
 
 
 class PreparedNative:
-    def __init__(self, path):
+    def __init__(self, path, setup_seconds, *, linux_avx2=False):
         self.bridge = native.NativeBridge(path)
         self.profile = resolve_profile("egaroucid", "normal")
-        started = perf_counter()
-        self.error = self.bridge.warm(self.profile, lambda: False)
-        self.prepare_ms = round(1000 * (perf_counter() - started), 3)
+        self.setup_seconds = setup_seconds
+        self.avx2_directory = path.resolve().parent if linux_avx2 else None
+        self.preparations = 0
+        self.prepare_ms = 0.0
+        self.error = self.ensure_ready()
         self.asset_id = self.bridge.asset_id(self.profile)
+
+    def cpu_check(self):
+        if self.avx2_directory is None:
+            return nullcontext()
+        configured_probe = native._probe_avx2
+
+        def probe(directory, *args, **kwargs):
+            return directory.resolve() == self.avx2_directory or configured_probe(directory, *args, **kwargs)
+
+        return patch.object(native, "_probe_avx2", probe)
+
+    def ensure_ready(self, stop_at=None):
+        if self.bridge.ready_for(self.profile):
+            return None
+        started = perf_counter()
+        remaining = stop_at - started if stop_at is not None else self.setup_seconds
+        if remaining <= 0:
+            return "comparison_timeout"
+        with self.cpu_check(), patch.object(native, "_STARTUP_TIMEOUT", min(self.setup_seconds, remaining)):
+            error = self.bridge.warm(self.profile, lambda: False)
+        self.preparations += 1
+        self.prepare_ms += 1000 * (perf_counter() - started)
+        return error
 
     def close(self):
         self.bridge.close()
@@ -272,9 +298,10 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
 
     if budget_override is not None:
         profile = replace(profile, budget_ms=budget_override)
-    started = perf_counter()
-    result = searcher(board, profile, **kwargs)
-    elapsed_ms = round(1000 * (perf_counter() - started), 3)
+    with egaroucid.cpu_check() if side == "native" else nullcontext():
+        started = perf_counter()
+        result = searcher(board, profile, **kwargs)
+        elapsed_ms = round(1000 * (perf_counter() - started), 3)
     applied = result.candidates[0] if result.candidates else None
     measurement = {
         "ms": elapsed_ms, "budget_ms": profile.budget_ms, "depth": result.depth, "status": result.status,
@@ -303,7 +330,7 @@ def reference(cases):
         emit("reference", case=item["id"], scores=scores)
 
 
-def quality(cases, baseline, *, tune=False):
+def quality(cases, baseline, *, tune=False, levels=LEVELS):
     totals = {}
     for item, position in cases:
         if item["stage"] != "late":
@@ -313,7 +340,7 @@ def quality(cases, baseline, *, tune=False):
             continue
         attainable = max(utilities.values())
         exact_scores = {notation(move): utility for move, utility in utilities.items()}
-        for level in ("very_hard",) if tune else LEVELS:
+        for level in ("very_hard",) if tune else levels:
             evaluations = (("new", 2), ("new", 3)) if tune else (("old", None), ("new", None))
             for side, evaluator in evaluations:
                 result, data = measure(side, level, position, baseline,
@@ -345,42 +372,45 @@ def quality(cases, baseline, *, tune=False):
              best_moves=sum(best_moves), missed_wins=sum(missed_wins), fallback=sum(fallback))
 
 
-def performance(cases, baseline, *, timed):
+def fixed_performance(item, position, baseline, label):
+    depth = item["fixed_depth"]
+    runs = ((side, purpose) for side, purposes in (
+        ("old", (CandidateRange.ALL_CANDIDATES,)), ("new", tuple(CandidateRange)),
+    ) for purpose in purposes)
+    expected = None
+    for side, purpose in runs:
+        samples = []
+        for _ in range(3):
+            result, data = measure(side, "very_hard", position, baseline, depth=depth, purpose=purpose,
+                                   evaluation_version=2, diagnostics=False)
+            samples.append(data["ms"])
+        if side == "old":
+            with baseline.trace() as trace:
+                measure(side, "very_hard", position, baseline, depth=depth, diagnostics=False)
+            data.update(trace)
+        else:
+            _, counters = measure(side, "very_hard", position, baseline, depth=depth, purpose=purpose,
+                                  evaluation_version=2)
+            data.update((key, counters[key]) for key in asdict(search.SearchMetrics()))
+        same_value = False
+        if result.depth == depth:
+            observed = result.score, result.scoring_id
+            if side == "old":
+                expected = observed
+            same_value = observed == expected
+        emit("fixed", **label, side=side, level="very_hard", requested_depth=depth,
+             samples_ms=samples, median_ms=median(samples), same_value=same_value, **data)
+
+
+def performance(cases, baseline, *, timed, fixed, levels):
     for item, position in cases:
         if item["stage"] != "mid":
             continue
         label = {"case": item["id"], "group": item["group"], "rule": item["victory"], "mode": item["mode"]}
-        depth = item["fixed_depth"]
-        runs = ((side, purpose) for side, purposes in (
-            ("old", (CandidateRange.ALL_CANDIDATES,)), ("new", tuple(CandidateRange)),
-        ) for purpose in purposes)
-        expected = None
-        for side, purpose in runs:
-            samples = []
-            for _ in range(3):
-                result, data = measure(side, "very_hard", position, baseline, depth=depth, purpose=purpose,
-                                       evaluation_version=2, diagnostics=False)
-                samples.append(data["ms"])
-            if side == "old":
-                with baseline.trace() as trace:
-                    measure(side, "very_hard", position, baseline, depth=depth, diagnostics=False)
-                data.update(trace)
-            else:
-                _, counters = measure(side, "very_hard", position, baseline, depth=depth, purpose=purpose,
-                                      evaluation_version=2)
-                data.update((key, counters[key]) for key in asdict(search.SearchMetrics()))
-            if result.depth != depth:
-                same_value = False
-            else:
-                observed = result.score, result.scoring_id
-                if expected is None and side == "old":
-                    expected = observed
-                same_value = observed == expected
-            emit("fixed", **label, side=side, level="very_hard", requested_depth=depth,
-                 samples_ms=samples, median_ms=median(samples), same_value=same_value, **data)
-
+        if fixed:
+            fixed_performance(item, position, baseline, label)
         if timed:
-            for level in LEVELS:
+            for level in levels:
                 for side in ("old", "new"):
                     _, data = measure(side, level, position, baseline)
                     emit("timed", **label, side=side, level=level, **data)
@@ -398,6 +428,12 @@ def game(position, players, baseline, egaroucid, stop_at, *, equal_native_time=F
         current = turn.position
         player = players[current.side_to_move]
         side, level = player.split(":")
+        if side == "native":
+            # A previous timed job can close its process while retaining a good reply.
+            # As in the supervisor, rewarm before beginning the next thought budget.
+            error = egaroucid.ensure_ready(stop_at)
+            if error is not None:
+                return None, fallbacks, placements, error
         override = 400 if equal_native_time and side == "new" else None
         result, data = measure(side, level, current, baseline, egaroucid, diagnostics=False,
                                stop_at=stop_at, budget_override=override)
@@ -436,23 +472,33 @@ def paired_games(cases, baseline, egaroucid, comparisons):
             pairs = []
             failure = None
             for item, position in pair_starts:
+                if perf_counter() >= stop_at:
+                    break
                 pair = []
                 for color in (Cell.BLACK, Cell.WHITE):
                     players = {color: challenger, opponent(color): opponent_player}
-                    result, fallbacks, count, failure = game(position, players, baseline, egaroucid, stop_at,
-                                                              equal_native_time=equal_time)
+                    prepared = egaroucid if opponent_player.startswith("native:") else None
+                    before = (prepared.preparations, prepared.prepare_ms) if prepared is not None else (0, 0)
+                    result, fallbacks, count, error = game(position, players, baseline, egaroucid, stop_at,
+                                                            equal_native_time=equal_time)
+                    details = {}
+                    if prepared is not None:
+                        details = dict(native_rewarms=prepared.preparations - before[0],
+                                       native_rewarm_ms=round(prepared.prepare_ms - before[1], 3))
                     if result is None:
+                        failure = error
                         emit("game_incomplete", **metadata, case=item["id"], color=color.name.lower(),
-                             reason=failure, moves=count, fallback=fallbacks)
-                        break
+                             reason=failure, moves=count, fallback=fallbacks, **details)
+                        if perf_counter() >= stop_at:
+                            break
+                        continue
                     score = 0.5 if result.winner is None else float(result.winner is color)
                     emit("game", **metadata, case=item["id"], color=color.name.lower(), score=score,
-                         black=result.counts.black, white=result.counts.white, moves=count, fallback=fallbacks)
+                         black=result.counts.black, white=result.counts.white, moves=count, fallback=fallbacks,
+                         **details)
                     pair.append(score)
                 if len(pair) == 2:
                     pairs.append(pair)
-                else:
-                    break
             score_rate = mean(mean(pair) for pair in pairs) if pairs else None
             radius = sqrt(log(40) / (2 * len(pairs))) if pairs else None
             interval = None if radius is None else [max(0, score_rate - radius), min(1, score_rate + radius)]
@@ -471,9 +517,28 @@ def main():
     parser.add_argument("--group", action="append", default=[])
     parser.add_argument("--rule", action="append", choices=tuple(Victory), default=[])
     parser.add_argument("--comparison", action="append", default=[])
-    parser.add_argument("--fixed-only", action="store_true")
+    parser.add_argument("--level", action="append", choices=LEVELS)
+    purpose = parser.add_mutually_exclusive_group()
+    purpose.add_argument("--fixed-only", action="store_true")
+    purpose.add_argument("--timed-only", action="store_true")
     parser.add_argument("--bridge", type=Path)
+    parser.add_argument("--native-setup-seconds", type=float, default=native._STARTUP_TIMEOUT,
+                        help="Separate startup watchdog for warming the bridge before play.")
+    parser.add_argument("--linux-native-avx2", action="store_true",
+                        help="Use an explicit Linux AVX2 bridge after checking the host CPU flags.")
     options = parser.parse_args()
+    if not 0 < options.native_setup_seconds < float("inf"):
+        parser.error("Native startup watchdog must be a positive finite duration.")
+    if options.linux_native_avx2:
+        if (options.operation != "games" or options.bridge is None or options.bridge.name != native._AVX2_EXE
+                or not sys.platform.startswith("linux") or platform.machine() != "x86_64"):
+            parser.error("Linux AVX2 requires games and the explicit x86-64 AVX2 bridge path.")
+        required = {"avx2", "bmi1", "bmi2", "popcnt", "ssse3", "sse4_1", "sse4_2"}
+        cpu_info = Path("/proc/cpuinfo")
+        flags = [set(line.partition(":")[2].split()) for line in cpu_info.read_text().splitlines()
+                 if line.partition(":")[0].strip() == "flags"] if cpu_info.is_file() else []
+        if not flags or not all(required <= cpu_flags for cpu_flags in flags):
+            parser.error("Linux CPU flags do not verify the required AVX2 features.")
     cases = load_cases(options.split, options.group, options.rule)
     if not cases:
         parser.error("The requested selection has no fixtures.")
@@ -485,7 +550,8 @@ def main():
         reference(cases)
         return
     baseline = Baseline(options.baseline)
-    egaroucid = PreparedNative(options.bridge) if options.bridge and options.operation == "games" else None
+    egaroucid = (PreparedNative(options.bridge, options.native_setup_seconds, linux_avx2=options.linux_native_avx2)
+                 if options.bridge and options.operation == "games" else None)
     cpu_model = platform.processor()
     cpu_info = Path("/proc/cpuinfo")
     if cpu_info.is_file():
@@ -497,17 +563,20 @@ def main():
          baseline=BASELINE_COMMIT,
          candidate=check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip(),
          split=options.split, native_asset_id=egaroucid.asset_id if egaroucid else None,
-         native_prepare_ms=egaroucid.prepare_ms if egaroucid else None,
+         native_prepare_ms=round(egaroucid.prepare_ms, 3) if egaroucid else None,
+         native_setup_seconds=options.native_setup_seconds if egaroucid else None,
          native_version=egaroucid.profile.engine_version if egaroucid else None,
          native_level=6 if egaroucid else None, native_budget_ms=400 if egaroucid else None,
-         native_book=False if egaroucid else None, native_binary=options.bridge.name if egaroucid else None)
+         native_book=False if egaroucid else None, native_binary=options.bridge.name if egaroucid else None,
+         native_cpu_target=("AVX2" if options.bridge.name == native._AVX2_EXE else "Generic") if egaroucid else None)
     try:
         if options.operation == "performance":
-            performance(cases, baseline, timed=not options.fixed_only)
+            performance(cases, baseline, timed=not options.fixed_only, fixed=not options.timed_only,
+                        levels=options.level or LEVELS)
         elif options.operation in ("quality", "tuning"):
             if options.operation == "tuning" and options.split != "tuning":
                 parser.error("Evaluation diagnostics must use the tuning split.")
-            quality(cases, baseline, tune=options.operation == "tuning")
+            quality(cases, baseline, tune=options.operation == "tuning", levels=options.level or LEVELS)
         else:
             paired_games(cases, baseline, egaroucid, options.comparison)
     finally:
