@@ -23,3 +23,49 @@ Normal以上の対局は最善手、下位2段階の対局と研究は全候補�
 - 対局棋力。初期対応は標準、多数の不規則壁、多数の奇数矩形、少数の奇数矩形。各群で新版Very Hard対旧Very Hard、新版Master対旧Master、新版Very Hard対新版Hard、新版Master対新版Very Hardを各2pairで実行する。標準は新版Very Hard・Master対 Egaroucid Normal（固定コミット、Lv6、400ms、bookなし）も各2pairとする。各pairは同じ開始局面から色を交換した完走2局。開始局面の系列は受入用seed 2026112301、2026112302。各比較の上限は600秒で、未完pairは得点率に入れず件数を別記する。pair内の平均得点を1標本として、独立開始局面の有界平均に対するHoeffdingの両側95%区間を使う。下限が0.5を超えた比較のみ優越。2pairは観測用であり、この区間では優越を立証できない。大盤面は実サイズの中盤性能と終盤品質を判定し、対局棋力は全局未測定として扱う。
 - 受入と調整の系列を分離する。調整用seedは 2026112311、2026112312、受入用は上記2つ。追加の修正評価は1回までとし、新しい保留seed 2026112321、2026112322 を用いる。正しさの再現不具合は修正回数によらず修正する。
 - 思考時間は100／200／400／1,200／2,400／6,000ms。Masterの保存済み予算と短・標準・長の選択を維持する。プラットフォーム、資産、前処理、探索、深さ、ノード、置換、メモリ、fallbackと、未測定の範囲を記録する。
+
+## 実効プロファイルと接続
+
+| 難易度 | 予算 | 中盤上限（着手） | 評価 | 対局目的 |
+| --- | ---: | ---: | --- | --- |
+| Very Easy | 100ms | 1 | v2互換 | 全候補からseedで選択 |
+| Easy | 200ms | 2 | v2互換 | 全候補からseedで選択 |
+| Normal | 400ms | 4 | v2互換 | 最善手 |
+| Hard | 1,200ms | 6 | v2互換 | 最善手 |
+| Very Hard | 2,400ms | 12 | v3 | 最善手 |
+| Master | 6,000ms（短3,000／長10,000） | 時間制御、内部上限80 | v3 | 最善手 |
+
+エンジンIDは `ex`、版は `ex-v3`、既定のプロファイル版は2。v3の評価尺度は `ex_pt_v3_most` と `ex_pt_v3_least`、重み識別子は `ex-v3-geometry-1`。明示された旧版のスコアは元の評価枝と区別できる。初期研究と現在・全局解析のEX要求は全候補。保存済みの有効な予算は、旧既定プロファイルから移行しても保持する。移行表に一致しない設定と未知の版は既存の互換契約に従う。
+
+石の配置と手番を使う置換表は探索ジョブと尺度ごとに持ち、最大8,192エントリと盤面サイズから求めるメモリ上限で制限する。合法手と反転は最大64×64の共通ビットセットで処理する。既存のリバー、試遊、ダンジョン生成器の入力も同じ経路を通る。
+
+終盤はルール上固定された8近傍成分だけを着手数の上限から除外する。Hardは既存の深さ内で同じ完全読みを行う。Very Hardは有効空き9、Masterは10まで直接実石差を読みに行き、深い局面には前反復の所要時間・ノード増加と残予算で判断する。WDLの後で石差探索が中断された場合は、確定勝敗とその着手を採用する。確定実石差は表示上もWDLと区別する。
+
+## 実行方法
+
+基準と候補を同一Python・同一ホストで測定した。次の例はPOSIX環境用。Windowsビルドでは既存の固定入力と候補ワークフローを使う。
+
+```sh
+mkdir -p /tmp/reversi-ex-baseline
+git archive aa21c58a5c8400e0c0bfbc55d1e3dc40d9dc2884 | tar -x -C /tmp/reversi-ex-baseline
+PYTHONPATH=src python3.13 tools/benchmark-exai.py verify --split regression
+PYTHONPATH=src python3.13 tools/benchmark-exai.py quality --split regression
+PYTHONPATH=src python3.13 tools/benchmark-exai.py quality --split holdout
+PYTHONPATH=src python3.13 tools/benchmark-exai.py performance --split holdout
+PYTHONPATH=src python3.13 tools/benchmark-exai.py games --split holdout --group standard --bridge /path/to/egaroucid-bridge-generic.exe
+PYTHONPATH=src python3.13 tools/benchmark-exai.py games --split holdout --group rect --group wall
+```
+
+Linuxでの対戦比較には、固定版 Egaroucid `0c1b84ef12829b68b6d178deb35e2630e7ab5a18` とリポジトリのブリッジを使った。比較用ビルドではWindows限定のコンパイルガードとCPU照会を置き換え、既存のatomic停止フラグの修正を適用した。GCC 14、`-O2 -march=x86-64 -DHAS_NO_AVX2 -pthread`。ルール、Lv6、400ms、book無効と固定資産を確認した。資産IDは `sha256:c8d59a6a145e96b39dc9da14a72fabbe5e7e4d4a88d3156718689a3fc03e8a89`。約7秒の初回準備は対戦の一手予算に含めていない。
+
+## 検証記録
+
+### 機能と正しさ
+
+独立レビューでは全6モード・10通りに対して対局、現局面解析、全局解析の計30要求を実際の子プロセスで実行した。492局面の参照照合と5,568件の終盤（実石差・WDL）検索を実施し、両探索目的とTTなし・1枠・既定を比較した。別に深さ1〜4の560件をTTなしと強制hash衝突で照合した。64×64でのWDL再帰と、評価資産の異なる系列の重ね表示を修正して再検証した。
+
+Python 3.13.5、Linux x86-64、Xeon Platinum 8573C。9空き反例は旧Very HardのC8・石差0を再現し、新Very Hardは31.1msでH8・白+2を確定した。旧・新Hardはともに深さ6でC8を選んだ。旧・新MasterはF3・H8でそれぞれ白+2を確定した。
+
+### 評価の調整
+
+保留と異なる調整用局面で深さ3を比較した。多数16局面でv2からv3へ石差損失22→14、最善手10→12、時間中央値2.707→4.946ms。少数12局面で損失10→8、最善手8→9、中央値2.975→6.568ms。勝ちの取り逃しは全比較で0だった。係数を固定してから以下の保留計測を実行した。
