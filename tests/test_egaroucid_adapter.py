@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -16,9 +17,13 @@ from unittest.mock import patch
 
 from reversi_ex.ai import native
 from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
-from reversi_ex.ai.runtime import SearchKind, SearchRequest, SearchRuntime
+from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime
+from reversi_ex.analysis.study_analysis import NodeEvaluation
+from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.domain.board import Cell, Position, Victory
 from reversi_ex.domain.rules import apply_move, legal_moves, resolve_turn
+from reversi_ex.study import StudyDocument
+from reversi_ex.study.standard import parse_standard_transcript
 
 from test_native_bridge import AVX2_BRIDGE, BRIDGE, BUILD, INITIAL, SLOW, WHITE
 from tests.env_support import temporary_env
@@ -45,14 +50,27 @@ def wait_for_runtime_reply(runtime, request):
     raise AssertionError(f"No reply to {request.job_id}")
 
 
-def wait_for_native(runtime, board, setting):
+def native_request(board, setting, kind=SearchKind.ANALYSIS, owner="study"):
+    return SearchRequest(kind, owner, 0, 0, board, setting, 0, board.side_to_move)
+
+
+def wait_for_native(runtime, request):
     deadline = monotonic() + 5
     while monotonic() < deadline:
-        status = runtime.prepare_native(board, setting)
+        status = runtime.prepare_native(request)
         if status != "native_preparing":
             return status
         sleep(0.005)
     raise AssertionError("Native preparation did not settle")
+
+
+def wait_until(predicate, timeout=5):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        if predicate():
+            return True
+        sleep(0.005)
+    return False
 
 
 READY = {
@@ -186,7 +204,7 @@ if stay_open:
                 os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
                 replacement.replace(target)
                 with self.bridge(verify=True):
-                    result = native.search_native(position(), profile(), **engine)
+                    result = native.search_native(position(), profile(budget_ms=500), **engine)
                 self.assertEqual((result.status, result.asset_id, result.candidates),
                                  ("eval_initialization_failed", None, ()))
                 self.assertEqual(read.call_count, 4)
@@ -337,9 +355,9 @@ if stay_open:
             with (patch.object(native, "_ASSET_LOCK_PATH", lock), self.bridge(verify=True) as children,
                   self.assert_runtime(exe) as runtime):
                 position_ex = resolve_profile("ex", "normal")
-                self.assertIsNone(runtime.prepare_native(position(), position_ex))
+                self.assertIsNone(runtime.prepare_native(native_request(position(), position_ex)))
                 self.assertEqual(children, [])
-                self.assertIsNone(wait_for_native(runtime, position(), profile()))
+                self.assertIsNone(wait_for_native(runtime, native_request(position(), profile())))
                 self.assertIsNotNone(runtime.native_asset_id(profile()))
                 self.assertIsNone(runtime.native_asset_id(profile(DifficultyId.MASTER)))
                 relative, _ = native._BASE_ASSETS[1]
@@ -348,6 +366,113 @@ if stay_open:
                 replacement.write_bytes(b"!" * asset.stat().st_size)
                 replacement.replace(asset)
                 self.assertIsNone(runtime.native_asset_id(profile()))
+
+    def test_preparation_uses_search_priority_and_transfers_compatible_inflight_work(self):
+        board, setting = position(), profile(DifficultyId.NORMAL)
+        full = native_request(board, setting, SearchKind.FULL_ANALYSIS)
+        current = native_request(board, setting)
+        game = native_request(board, setting, SearchKind.GAME, "match")
+        queued = native_request(board, resolve_profile("ex", "normal"), SearchKind.FULL_ANALYSIS, "other-study")
+        warmed, warming, release = Event(), Event(), Event()
+        events = []
+
+        def warm(_profile, cancelled):
+            events.append("warm")
+            warming.set()
+            if not release.wait(3) or cancelled():
+                return "cancelled"
+            warmed.set()
+            return None
+
+        def execute(request, *_args):
+            events.append(request)
+            return SearchReply(request, "complete")
+
+        with self.assert_runtime(BRIDGE) as runtime:
+            with (patch.object(runtime._native, "warm", side_effect=warm),
+                  patch.object(runtime._native, "ready_for", side_effect=lambda _: warmed.is_set()),
+                  patch("reversi_ex.ai.runtime._guarded_search", side_effect=execute),
+                  patch.object(runtime, "_run_ex", side_effect=lambda job, _: execute(job.request))):
+                self.assertEqual(runtime.prepare_native(full), "native_preparing")
+                self.assertTrue(warming.wait(3))
+                self.assertEqual(runtime.prepare_native(current), "native_preparing")
+                self.assertEqual(runtime.prepare_native(game), "native_preparing")
+                runtime.submit(queued)
+                runtime.cancel(full)
+                release.set()
+                self.assertIsNone(wait_for_native(runtime, game))
+                self.assertIsNone(runtime.prepare_native(current))
+                runtime.submit(current)
+                self.assertIsNone(runtime.poll(current))
+                runtime.submit(game)
+                for request in (game, current, queued):
+                    self.assertEqual(wait_for_runtime_reply(runtime, request).status, "complete")
+                self.assertEqual(events, ["warm", game, current, queued])
+
+    def test_ex_replacement_preempts_stale_current_preparation(self):
+        board = position()
+        current = native_request(board, profile(DifficultyId.VERY_HARD))
+        replacement = native_request(board, resolve_profile("ex", "very_hard"))
+        warming, reaped = Event(), Event()
+
+        def warm(_profile, cancelled):
+            warming.set()
+            if wait_until(cancelled, timeout=2):
+                reaped.set()
+            return "cancelled"
+
+        def execute(job, _):
+            self.assertTrue(reaped.is_set())
+            return SearchReply(job.request, "complete")
+
+        with self.assert_runtime(BRIDGE) as runtime:
+            with (patch.object(runtime._native, "warm", side_effect=warm),
+                  patch.object(runtime, "_run_ex", side_effect=execute)):
+                self.assertEqual(runtime.prepare_native(current), "native_preparing")
+                self.assertTrue(warming.wait(3))
+                runtime.submit(replacement)
+                self.assertEqual(wait_for_runtime_reply(runtime, replacement).status, "complete")
+                self.assertIsNone(runtime.poll(current))
+
+    def test_ready_native_search_queued_behind_ex_can_stop_or_reprepare(self):
+        board = position()
+        current = native_request(board, profile(DifficultyId.NORMAL))
+        game = native_request(board, resolve_profile("ex", "normal"), SearchKind.GAME, "match")
+        for stop in (False, True):
+            with self.subTest(stop=stop), self.assert_runtime(BRIDGE) as runtime:
+                ready, game_started, finish_game = Event(), Event(), Event()
+
+                def warm(_profile, _cancelled):
+                    ready.set()
+
+                def execute_game(job, _):
+                    self.assertFalse(ready.is_set())
+                    game_started.set()
+                    finish_game.wait(2)
+                    return SearchReply(job.request, "complete")
+
+                def execute_native(request, *_):
+                    self.assertTrue(ready.is_set())
+                    return SearchReply(request, "complete")
+
+                with (patch.object(runtime._native, "warm", side_effect=warm) as measure_warm,
+                      patch.object(runtime._native, "ready_for", side_effect=lambda _: ready.is_set()),
+                      patch.object(runtime._native, "close", side_effect=ready.clear),
+                      patch.object(runtime, "_run_ex", side_effect=execute_game),
+                      patch("reversi_ex.ai.runtime._guarded_search", side_effect=execute_native)):
+                    self.assertIsNone(wait_for_native(runtime, current))
+                    with runtime._condition:
+                        runtime.submit(current)
+                        runtime.submit(game)
+                    self.assertTrue(game_started.wait(3))
+                    if stop:
+                        runtime.stop_analysis(current)
+                        self.assertEqual(wait_for_runtime_reply(runtime, current).status, "cancelled")
+                    finish_game.set()
+                    self.assertEqual(wait_for_runtime_reply(runtime, game).status, "complete")
+                    if not stop:
+                        self.assertEqual(wait_for_runtime_reply(runtime, current).status, "complete")
+                    self.assertEqual(measure_warm.call_count, 1 if stop else 2)
 
     def test_explicit_stop_retains_native_progress_and_invalidation_discards(self):
         setting = profile(DifficultyId.MASTER, budget_ms=2000, book_enabled=False, book_accuracy=None)
@@ -503,31 +628,131 @@ class NativeSelectionTest(unittest.TestCase):
 
     def test_probe_requires_exact_success_and_fails_closed(self):
         self.avx2.touch()
-        self.addCleanup(native._supports_avx2.cache_clear)
+        self.addCleanup(native._cpu_support.pop, self.build, None)
         good = b"egaroucid-avx2-supported\r\n"
         probes = ((0, good, True), (1, good, False), (0, b'{"event":"ready"}\r\n', False))
         with (
             patch.object(native.sys, "platform", "win32"),
             patch.object(native.subprocess, "CREATE_NO_WINDOW", 0, create=True),
-            patch.object(native.subprocess, "run") as run,
+            patch.object(native.subprocess, "Popen") as launch,
         ):
+            process = launch.return_value.__enter__.return_value
             for code, stdout, supported in probes:
                 with self.subTest(code=code, stdout=stdout):
-                    native._supports_avx2.cache_clear()
-                    run.return_value = subprocess.CompletedProcess([], code, stdout)
+                    native._cpu_support.pop(self.build, None)
+                    process.poll.return_value = process.returncode = code
+                    process.stdout = BytesIO(stdout)
                     self.assertEqual(native.select_native_bridge(), self.avx2 if supported else self.generic)
-                    self.assertEqual(run.call_args.args[0], [self.generic, "--supports-avx2"])
-            for error in (FileNotFoundError(), subprocess.TimeoutExpired("probe", 1)):
-                with self.subTest(error=type(error)):
-                    native._supports_avx2.cache_clear()
-                    run.side_effect = error
-                    self.assertEqual(native.select_native_bridge(), self.generic)
+                    self.assertEqual(launch.call_args.args[0], [self.generic, "--supports-avx2"])
+            native._cpu_support.pop(self.build, None)
+            process.poll.return_value = None
+            with self.assertRaisesRegex(native._BridgeFailure, "cancelled"):
+                native.select_native_bridge(cancelled=lambda: True)
+            process.kill.assert_called_once()
+            process.wait.assert_called_once()
+            self.assertNotIn(self.build, native._cpu_support)
+            self.assertFalse(native._supports_avx2(self.build, timeout=0))
+            launch.side_effect = FileNotFoundError()
+            self.assertEqual(native.select_native_bridge(), self.generic)
 
 
 @unittest.skipUnless(os.environ.get("REVERSI_EX_NATIVE_BRIDGE_TEST") == "1", "needs the pinned bridge builds")
 class PinnedBridgeTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(native, "_NATIVE_DIR", BUILD.parent))
+
+    def test_real_research_ui_reaps_cold_and_ready_unclaimed_native_preparation(self):
+        import pygame
+        from reversi_ex.presentation.research import ResearchPanel
+
+        start = native._start_bridge
+        for action in ("cold_escape", "ready_escape", "profile_change", "view_close", "runtime_close"):
+            with self.subTest(action=action), TemporaryDirectory() as directory:
+                study = parse_standard_transcript("f5d6")
+                runtime = SearchRuntime(bridge_path=BRIDGE)
+                children = []
+                launched = Event()
+
+                def launch(path):
+                    child = start(path)
+                    children.append(child)
+                    launched.set()
+                    return child
+
+                try:
+                    with patch.object(native, "_start_bridge", side_effect=launch):
+                        study.set_analysis_config(AnalysisConfig.choose("ex", "very_easy", visible=True))
+                        panel = ResearchPanel(study, runtime, save_dir=Path(directory))
+                        panel.update()
+                        self.assertTrue(wait_until(lambda: (panel.update(), panel.analysis.current_reply)[1]))
+                        self.assertEqual(children, [])
+                        setting = profile(DifficultyId.VERY_HARD)
+                        study.set_analysis_config(AnalysisConfig(setting, visible=True))
+                        panel.update()
+                        self.assertTrue(panel.analysis.current_preparing)
+                        self.assertTrue(launched.wait(3))
+                        if action != "cold_escape":
+                            self.assertTrue(wait_until(lambda: runtime._native.ready_for(setting)))
+                        started = monotonic()
+                        if action in ("cold_escape", "ready_escape"):
+                            self.assertTrue(panel.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0)))
+                            self.assertEqual(panel.analysis.current_reply.status, "cancelled")
+                        elif action == "profile_change":
+                            panel.switch_analysis_to_ex()
+                        elif action == "view_close":
+                            panel.stop()
+                        else:
+                            runtime.close()
+                        self.assertLess(monotonic() - started, 0.1)
+                        self.assertTrue(wait_until(lambda: children[0].poll() is not None, timeout=0.5))
+                        self.assertLess(monotonic() - started, 0.5)
+                        if action == "ready_escape":
+                            verified = runtime.native_asset_id(setting)
+                            self.assertIsNotNone(verified)
+                            panel.analysis.start_current()
+                            self.assertTrue(wait_until(lambda: len(children) == 2))
+                            self.assertNotEqual(children[0].pid, children[1].pid)
+                            self.assertTrue(wait_until(lambda: runtime._native.ready_for(setting)))
+                            self.assertEqual(runtime.native_asset_id(setting), verified)
+                finally:
+                    runtime.close()
+                    self.assertTrue(runtime.wait_closed(5))
+
+    def test_real_v3_level_eighteen_presearch_is_reusable_only_for_display(self):
+        from reversi_ex.analysis import StudyAnalysis
+
+        setting = profile(DifficultyId.VERY_HARD, book_enabled=False, book_accuracy=None)
+        board = position(SLOW, side=Cell.WHITE)
+        study = StudyDocument(board)
+        study.set_analysis_config(AnalysisConfig(setting, visible=True))
+        runtime = SearchRuntime(bridge_path=BRIDGE)
+        analysis = StudyAnalysis(study, runtime)
+        first_checkpoint = Event()
+        validate = native._completed_result
+
+        def checkpoint(*args):
+            result = validate(*args)
+            if result.preliminary:
+                first_checkpoint.set()
+            return result
+
+        try:
+            with patch.object(native, "_completed_result", side_effect=checkpoint):
+                analysis.start_current()
+                self.assertTrue(wait_until(lambda: (analysis.update(), first_checkpoint.is_set())[1]))
+                analysis.stop_current()
+                self.assertTrue(wait_until(lambda: (analysis.update(), not analysis.current_pending)[1]))
+            entry = analysis.selected_evaluation()
+            self.assertIsInstance(entry, NodeEvaluation)
+            self.assertTrue(entry.result.all_candidates)
+            self.assertTrue(entry.result.preliminary)
+            self.assertEqual(entry.result.completeness, "level_18_presearch")
+            analysis.start_full()
+            self.assertEqual(analysis.progress, (0, 1))
+            self.assertTrue(analysis.full_pending)
+        finally:
+            runtime.close()
+            self.assertTrue(runtime.wait_closed(5))
 
     def test_real_runtime_warm_low_profiles_stop_and_restart(self):
         children = []
@@ -547,8 +772,8 @@ class PinnedBridgeTest(unittest.TestCase):
                 board = position()
                 for difficulty in (DifficultyId.VERY_EASY, DifficultyId.EASY):
                     setting = profile(difficulty)
-                    self.assertIsNone(wait_for_native(runtime, board, setting))
                     request = SearchRequest(SearchKind.GAME, "game", 0, 0, board, setting, 0, board.side_to_move)
+                    self.assertIsNone(wait_for_native(runtime, request))
                     runtime.submit(request)
                     reply = wait_for_runtime_reply(runtime, request)
                     self.assertEqual((reply.status, reply.result.depth), ("complete", setting.level))
@@ -557,7 +782,7 @@ class PinnedBridgeTest(unittest.TestCase):
                 slow = position(SLOW, side=Cell.WHITE)
                 setting = profile(DifficultyId.MASTER, book_enabled=False, book_accuracy=None)
                 request = SearchRequest(SearchKind.ANALYSIS, "study", 0, 0, slow, setting, 0, slow.side_to_move)
-                self.assertIsNone(wait_for_native(runtime, slow, setting))
+                self.assertIsNone(wait_for_native(runtime, request))
                 assets = runtime.native_asset_id(setting)
                 checkpoint_ready = Event()
                 validate = native._completed_result
@@ -575,7 +800,7 @@ class PinnedBridgeTest(unittest.TestCase):
                 self.assertEqual((reply.status, reply.result.asset_id), ("partial", assets))
                 self.assertIsNotNone(children[0].poll())
                 self.assertEqual(runtime.native_asset_id(setting), assets)
-                self.assertIsNone(wait_for_native(runtime, slow, setting))
+                self.assertIsNone(wait_for_native(runtime, native_request(slow, setting)))
                 self.assertEqual(len(children), 2)
         finally:
             runtime.close()

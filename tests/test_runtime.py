@@ -1,11 +1,17 @@
 import importlib
 import multiprocessing
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from time import monotonic, sleep
 from unittest.mock import patch
 
-from reversi_ex.ai import worker
+from reversi_ex.ai import runtime as search_runtime, worker
+from reversi_ex.ai.profiles import resolve_profile
+from reversi_ex.ai.result import EngineResult, ExCandidate
+from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime
+from reversi_ex.domain import initial_position, legal_moves
 
 
 def wait_for_reply(probe: worker.ProbeWorker) -> worker.ProbeReply:
@@ -21,7 +27,75 @@ def slow_probe(_kind, _reply_path):
     sleep(30)
 
 
+def ex_completes_iteration_after_stop(request, _resolution, ready, stopped, connection):
+    with connection:
+        def result(depth):
+            if request.scoring_id == "actual_discs":
+                candidates = tuple(ExCandidate(move.coordinate, depth, value_kind="ex_points", scoring_id="ex_pt_v2_most",
+                                               depth=depth, bound="exact", completeness="estimated")
+                                   for move in legal_moves(request.position))
+                return SearchReply(request, "incomplete", EngineResult(
+                    candidates, "uncomputed", request.side_to_move, "actual_discs", "search", "incomplete",
+                    depth, completeness="uncomputed", asset_id="builtin",
+                ))
+            return SearchReply(request, "complete", EngineResult(
+                (), "ex_points", request.side_to_move, "ex_pt_v2_most", "search", "complete",
+                depth, score=depth, completeness="estimated",
+            ))
+
+        ready.set()
+        if request.seed:
+            connection.send((monotonic(), result(1)))
+        Path(request.document_id).touch()
+        if not stopped.wait(3):
+            raise AssertionError("EX worker was never signalled")
+        connection.send((monotonic(), result(2)))
+        connection.send((None, result(2)))
+
+
 class RuntimeTests(unittest.TestCase):
+    def test_explicit_ex_stop_uses_the_parent_cutoff_and_invalidation_discards_everything(self):
+        for action, seed, scoring_id in (("stop", 1, None), ("stop", 0, None), ("invalidate", 1, None),
+                                         ("stop", 1, "actual_discs")):
+            with self.subTest(action=action, pre_stop_checkpoint=seed), TemporaryDirectory() as directory:
+                marker = Path(directory) / "worker-ready"
+                board = initial_position()
+                request = SearchRequest(SearchKind.ANALYSIS, str(marker), 0, 0, board,
+                                        resolve_profile("ex", "master"), 0, board.side_to_move, seed, scoring_id)
+                with patch.object(search_runtime, "_ex_worker", ex_completes_iteration_after_stop):
+                    runtime = SearchRuntime()
+                    try:
+                        runtime.submit(request)
+                        deadline = monotonic() + 3
+                        while not marker.exists() and monotonic() < deadline:
+                            sleep(0.005)
+                        self.assertTrue(marker.exists())
+                        if action == "invalidate":
+                            runtime.cancel(request)
+                        else:
+                            runtime.stop_analysis(request)
+                        reply = None
+                        deadline = monotonic() + 2
+                        while monotonic() < deadline:
+                            reply = runtime.poll(request)
+                            if reply is not None or runtime._active is None:
+                                break
+                            sleep(0.005)
+                        if action == "invalidate":
+                            self.assertIsNone(reply)
+                            self.assertIsNone(runtime._active)
+                        elif seed:
+                            self.assertEqual((reply.status, reply.result.status, reply.result.depth),
+                                             ("partial", "partial", 1))
+                            if scoring_id == "actual_discs":
+                                self.assertIsNone(reply.result.score)
+                                self.assertTrue(reply.result.candidates)
+                        else:
+                            self.assertEqual((reply.status, reply.result), ("cancelled", None))
+                    finally:
+                        runtime.close()
+                        self.assertTrue(runtime.wait_closed(3))
+
     def test_importing_entry_point_does_not_start_pygame(self):
         with patch.dict("sys.modules", {"reversi_ex.presentation.startup": None}):
             importlib.import_module("reversi_ex.__main__")

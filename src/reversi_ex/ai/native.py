@@ -3,7 +3,6 @@
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from functools import lru_cache
 from hashlib import sha256
 import json
 import os
@@ -29,6 +28,7 @@ _GENERIC_EXE = "egaroucid-bridge-generic.exe"
 _AVX2_EXE = "egaroucid-bridge-avx2.exe"
 _FORCE_GENERIC = "REVERSI_EX_FORCE_GENERIC"
 _CPU_PROBE_TIMEOUT = 1.0
+_cpu_support: dict[Path, bool] = {}
 _VERIFY_ASSETS = "--verify-assets"
 _PROTOCOL = 3
 _BASE_ASSETS = (
@@ -82,6 +82,21 @@ class NativeResult(EngineResult):
     comparison_depth: int | None = None
     comparison_mpc_percent: float | None = None
 
+    def completes_profile(self, profile: EngineProfile) -> bool:
+        """Distinguish a finished comparison from a displayable checkpoint."""
+        if (not self.all_candidates or self.preliminary or self.search_mode != profile.search_mode
+                or self.level != profile.level or self.book_accuracy != profile.book_accuracy):
+            return False
+        if self.completeness == "exact":
+            return self.bound == "exact"
+        if profile.level is not None:
+            return self.completeness in (f"level_{profile.level}", "book")
+        if self.completeness == "book" and all(
+            isinstance(candidate, NativeCandidate) and candidate.source == "book" for candidate in self.candidates
+        ):
+            return True
+        return self.completeness in ("time_iteration", "book") and self.status in ("complete", "timeout")
+
 
 class _BridgeFailure(Exception):
     def __init__(self, status: str):
@@ -96,34 +111,55 @@ def _status(position: Position, status: str) -> EngineResult:
     )
 
 
-@lru_cache(maxsize=4)
-def _supports_avx2(directory: Path, timeout: float = _CPU_PROBE_TIMEOUT) -> bool:
+def _supports_avx2(
+    directory: Path, timeout: float = _CPU_PROBE_TIMEOUT, cancelled: Callable[[], bool] | None = None,
+) -> bool:
     if sys.platform != "win32":
         return False
+    if directory in _cpu_support:
+        return _cpu_support[directory]
     try:
-        probe = subprocess.run(
+        with subprocess.Popen(
             [directory / _GENERIC_EXE, "--supports-avx2"], cwd=directory, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
-            creationflags=subprocess.CREATE_NO_WINDOW, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+        ) as probe:
+            deadline = monotonic() + timeout
+            try:
+                while probe.poll() is None:
+                    if cancelled is not None and cancelled():
+                        raise _BridgeFailure("cancelled")
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        return False
+                    try:
+                        probe.wait(timeout=min(_POLL_INTERVAL, remaining))
+                    except subprocess.TimeoutExpired:
+                        continue
+                assert probe.stdout is not None
+                # Old Generic bridges can exit successfully after greeting and seeing EOF.
+                supported = probe.returncode == 0 and probe.stdout.read(128).strip() == b"egaroucid-avx2-supported"
+            finally:
+                if probe.poll() is None:
+                    probe.kill()
+                    probe.wait()
+    except OSError:
         return False
-    # An older Generic bridge can exit successfully after greeting and seeing EOF.
-    return probe.returncode == 0 and probe.stdout.strip() == b"egaroucid-avx2-supported"
+    _cpu_support[directory] = supported
+    return supported
 
 
-def _probe_avx2(directory: Path, deadline: float | None) -> bool:
-    if deadline is None or deadline - monotonic() >= _CPU_PROBE_TIMEOUT:
+def _probe_avx2(directory: Path, deadline: float | None, cancelled: Callable[[], bool] | None) -> bool:
+    if deadline is None and cancelled is None:
         return _supports_avx2(directory)
-    remaining = deadline - monotonic()
-    return remaining > 0 and _supports_avx2(directory, remaining)
+    remaining = _CPU_PROBE_TIMEOUT if deadline is None else min(_CPU_PROBE_TIMEOUT, deadline - monotonic())
+    return remaining > 0 and _supports_avx2(directory, remaining, cancelled)
 
 
-def select_native_bridge(*, deadline: float | None = None) -> Path:
+def select_native_bridge(*, deadline: float | None = None, cancelled: Callable[[], bool] | None = None) -> Path:
     """Find the bridge in the source or frozen layout, with Generic as the baseline."""
     directory = _NATIVE_DIR / "build"
     optimized = directory / _AVX2_EXE
-    if os.environ.get(_FORCE_GENERIC) != "1" and optimized.is_file() and _probe_avx2(directory, deadline):
+    if os.environ.get(_FORCE_GENERIC) != "1" and optimized.is_file() and _probe_avx2(directory, deadline, cancelled):
         return optimized
     return directory / _GENERIC_EXE
 
@@ -881,10 +917,10 @@ def _execution_path(
     bridge_path: str | Path | None, deadline: float, cancelled: Callable[[], bool], timeout_status: str,
 ) -> Path:
     if bridge_path is None:
-        return select_native_bridge(deadline=deadline)
+        return select_native_bridge(deadline=deadline, cancelled=cancelled)
     path = Path(bridge_path).absolute()
     if path.name.lower() == _AVX2_EXE and path.is_file():
-        supported = _probe_avx2(path.parent, deadline)
+        supported = _probe_avx2(path.parent, deadline, cancelled)
         _check_deadline(cancelled, deadline, timeout_status)
         if not supported:
             raise _BridgeFailure("cpu_unsupported")
