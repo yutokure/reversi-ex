@@ -5,6 +5,7 @@ $python = Join-Path $repo '.venv/Scripts/python.exe'
 $source = Join-Path $repo 'src'
 $work = Join-Path $repo 'build/reversi-ex-win'
 $dist = Join-Path $repo 'dist'
+$fontAssets = Join-Path $repo 'assets/fonts'
 $generationPack = Join-Path $repo 'vendor/yu_roguelike_generation'
 $nativeTarget = 'native/egaroucid_bridge/build'
 $nativeBuild = Join-Path $repo $nativeTarget
@@ -23,6 +24,9 @@ $buildArgs = @(
     '--distpath', $dist
     '--collect-binaries', 'py_mini_racer'
     '--collect-data', 'py_mini_racer'
+    '--add-data', "${fontAssets}/BIZUDPGothic-Regular.ttf;assets/fonts"
+    '--add-data', "${fontAssets}/OFL.txt;assets/fonts"
+    '--add-data', "${fontAssets}/asset-lock.json;assets/fonts"
 )
 
 $previousCache = $env:PYINSTALLER_CONFIG_DIR

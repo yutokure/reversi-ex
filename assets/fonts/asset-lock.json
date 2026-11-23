@@ -1,0 +1,17 @@
+{
+  "family": "BIZ UDPGothic",
+  "license": "OFL-1.1",
+  "upstream": "https://github.com/googlefonts/morisawa-biz-ud-gothic",
+  "tag": "v1.051",
+  "commit": "18934af56b9c003ca58c54bffbf226848cb11032",
+  "files": {
+    "BIZUDPGothic-Regular.ttf": {
+      "upstream_path": "fonts/ttf/BIZUDPGothic-Regular.ttf",
+      "sha256": "258d7156c165f2ff774b6efee637c22c3b950de0d8a10e501137061bc8085d01"
+    },
+    "OFL.txt": {
+      "upstream_path": "OFL.txt",
+      "sha256": "e753d7155d53c747d037a445e584c8ecfca6dd79846db610417e282a736b28bc"
+    }
+  }
+}
