@@ -1,0 +1,56 @@
+{
+  "21": {
+    "black_time_msec": 0,
+    "board_opponent": 290605562255638528,
+    "board_player": 17937978053305040896,
+    "is_random_generated_position": true,
+    "level": -1,
+    "next_policy": 57,
+    "player": 1,
+    "policy": -1,
+    "value": 100000000,
+    "white_time_msec": 0
+  },
+  "22": {
+    "black_time_msec": 0,
+    "board_opponent": 2375186103926784,
+    "board_player": 18370323617532608512,
+    "is_random_generated_position": false,
+    "level": -1,
+    "next_policy": 50,
+    "player": 1,
+    "policy": 57,
+    "value": 100000000,
+    "white_time_msec": 0
+  },
+  "23": {
+    "black_time_msec": 0,
+    "board_opponent": 123386290241536,
+    "board_player": 18373701317253136384,
+    "is_random_generated_position": false,
+    "level": -1,
+    "next_policy": 43,
+    "player": 1,
+    "policy": 50,
+    "value": 100000000,
+    "white_time_msec": 0
+  },
+  "24": {
+    "black_time_msec": 0,
+    "board_opponent": 240987930624,
+    "board_player": 18373833258648469504,
+    "is_random_generated_position": false,
+    "level": -1,
+    "next_policy": -1,
+    "player": 1,
+    "policy": 43,
+    "value": 100000000,
+    "white_time_msec": 0
+  },
+  "black_discs": -1,
+  "black_player": "黒",
+  "date": "2026-10-31",
+  "memo": "途中からの局面",
+  "white_discs": -1,
+  "white_player": "白"
+}

@@ -19,7 +19,7 @@ from reversi_ex.study import StudyDocument, StudyOrigin
 from reversi_ex.study.openings import OpeningTable
 from reversi_ex.study.standard import (
     can_export_standard_transcript, format_standard_position, format_standard_transcript, is_standard_position,
-    parse_standard_position, parse_standard_transcript,
+    parse_egaroucid_game_json, parse_standard_position, parse_standard_transcript,
 )
 
 from . import palette
@@ -31,7 +31,9 @@ from .widgets import Skin
 
 
 _STUDY_FILE = "study.rexstudy.json"
-_IMPORT_FILES = {"transcript": "transcript.txt", "position": "position.txt", "legacy": "board.txt"}
+_IMPORT_FILES = {
+    "transcript": "transcript.txt", "position": "position.txt", "legacy": "board.txt", "egaroucid": "egaroucid.json",
+}
 
 
 @dataclass(slots=True)
@@ -228,6 +230,8 @@ class ResearchPanel:
         text = file.read_text(encoding="utf-8-sig")
         if kind == "transcript":
             self._pending_import = parse_standard_transcript(text, name=file.stem)
+        elif kind == "egaroucid":
+            self._pending_import = parse_egaroucid_game_json(text, name=file.stem)
         else:
             parser = parse_standard_position if kind == "position" else parse_legacy_board
             self._pending_import = StudyDocument(parser(text), name=file.stem)
@@ -574,7 +578,8 @@ class ResearchPanel:
             ("clear-cache", t("解析値を消去", "Clear analysis"), lambda: self._run(self._clear_analysis)),
         ))
         self._buttons(surface, skin, area, 65, tuple(
-            (f"import-{kind}", path, lambda key=kind: self._run(lambda: self._prepare_import(key)), can_open)
+            (f"import-{kind}", "Egaroucid" if kind == "egaroucid" else path,
+             lambda key=kind: self._run(lambda: self._prepare_import(key)), can_open)
             for kind, path in _IMPORT_FILES.items()
         ))
         standard_board = is_standard_position(self.document.displayed_position)
@@ -601,6 +606,8 @@ class ResearchPanel:
             _draw_static_board(surface, skin, geometry, position)
         else:
             skin.text(surface, str(self._save_dir), (area.x, area.y + 172), size=14, width=area.width)
+            skin.text(surface, t("Egaroucid対局JSONは egaroucid.json から読込", "Place Egaroucid game JSON in egaroucid.json."),
+                      (area.x, area.y + 194), size=14, width=area.width, color=palette.TEXT_MUTED)
 
 
 def _draw_static_board(surface, skin, geometry, position) -> None:

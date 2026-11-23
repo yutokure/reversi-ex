@@ -1,11 +1,17 @@
-"""Read standard coordinate transcripts and Egaroucid-style board strings."""
+"""Read standard transcripts, Egaroucid board strings and pinned game JSON."""
 
+from dataclasses import dataclass
+from datetime import date
+import json
 import re
 
 from reversi_ex.application.match import MatchSession, TurnPassed
-from reversi_ex.domain import BoardTopology, Cell, Coordinate, Position, Victory, initial_position
+from reversi_ex.domain import (
+    BoardTopology, Cell, Coordinate, Mode, Position, Victory, apply_move, count_discs, initial_position, resolve_turn,
+)
 
 from .document import StudyDocument
+from .metadata import StudyMetadata
 
 _STANDARD = BoardTopology(8, 8, bytes(64))
 _OPENING = initial_position()
@@ -14,6 +20,26 @@ _EXTERNAL_CELLS = {
     **dict.fromkeys("wWoO1", Cell.WHITE),
     **dict.fromkeys("-.", Cell.EMPTY),
 }
+_GAME_FIELDS = {"date", "black_player", "white_player", "memo", "black_discs", "white_discs"}
+_NODE_INTEGERS = {
+    "board_player": (0, (1 << 64) - 1),
+    "board_opponent": (0, (1 << 64) - 1),
+    "player": (0, 1),
+    "policy": (-1, 63),
+    "next_policy": (-1, 63),
+    "level": (-(1 << 31), (1 << 31) - 1),
+    "value": (-(1 << 31), (1 << 31) - 1),
+    "black_time_msec": (-(1 << 63), (1 << 63) - 1),
+    "white_time_msec": (-(1 << 63), (1 << 63) - 1),
+}
+_NODE_FIELDS = {*_NODE_INTEGERS, "is_random_generated_position"}
+
+
+@dataclass(frozen=True, slots=True)
+class _EgaroucidNode:
+    position: Position
+    policy: int
+    next_policy: int
 
 
 def is_standard_position(position: Position) -> bool:
@@ -77,3 +103,103 @@ def format_standard_transcript(document: StudyDocument) -> str:
 
 def can_export_standard_transcript(document: StudyDocument) -> bool:
     return document.initial_position == _OPENING
+
+
+def _unique_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate Egaroucid JSON key: {key!r}.")
+        result[key] = value
+    return result
+
+
+def _read_game_metadata(record: dict) -> StudyMetadata:
+    text = {key: record[key] for key in ("date", "black_player", "white_player", "memo")}
+    if any(not isinstance(value, str) for value in text.values()):
+        raise ValueError("Egaroucid date, players and memo must be text.")
+    raw_date = text["date"]
+    if raw_date:
+        try:
+            played_on = date.fromisoformat(raw_date)
+        except ValueError as exc:
+            raise ValueError("Egaroucid date must use YYYY-MM-DD.") from exc
+        if played_on.isoformat() != raw_date:
+            raise ValueError("Egaroucid date must use YYYY-MM-DD.")
+    else:
+        played_on = None
+    return StudyMetadata(played_on, text["black_player"], text["white_player"], memo=text["memo"])
+
+
+def _read_egaroucid_node(count: int, node: object) -> _EgaroucidNode:
+    if not isinstance(node, dict) or set(node) != _NODE_FIELDS:
+        raise ValueError(f"Egaroucid position {count} does not match the pinned writer fields.")
+    for key, (minimum, maximum) in _NODE_INTEGERS.items():
+        value = node[key]
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise ValueError(f"Egaroucid position {count} has an invalid {key}.")
+    if type(node["is_random_generated_position"]) is not bool:
+        raise ValueError(f"Egaroucid position {count} has an invalid random position flag.")
+    player, opponent = node["board_player"], node["board_opponent"]
+    occupied = player | opponent
+    if player & opponent or occupied.bit_count() != count:
+        raise ValueError(f"Egaroucid position {count} has inconsistent disc bitboards.")
+    turn = Cell.BLACK if node["player"] == 0 else Cell.WHITE
+    black, white = (player, opponent) if turn is Cell.BLACK else (opponent, player)
+    stones = bytes(
+        Cell.BLACK if black & (1 << bit) else Cell.WHITE if white & (1 << bit) else Cell.EMPTY
+        for bit in range(63, -1, -1)
+    )
+    return _EgaroucidNode(Position(_STANDARD, stones, turn), node["policy"], node["next_policy"])
+
+
+def parse_egaroucid_game_json(text: str, *, name: str = "Egaroucid") -> StudyDocument:
+    """Validate a single-line 8×8 export from the pinned GUI writer."""
+    try:
+        record = json.loads(text.removeprefix("\ufeff"), object_pairs_hook=_unique_json_keys)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("Invalid Egaroucid game JSON.") from exc
+    if not isinstance(record, dict) or not _GAME_FIELDS <= record.keys():
+        raise ValueError("The file does not match the Egaroucid game JSON fields.")
+    metadata = _read_game_metadata(record)
+    position_keys = record.keys() - _GAME_FIELDS
+    if not position_keys or any(re.fullmatch(r"[4-9]|[1-5][0-9]|6[0-4]", key) is None for key in position_keys):
+        raise ValueError("Egaroucid game JSON requires positions keyed by disc counts from 4 to 64.")
+    counts = sorted(map(int, position_keys))
+    if counts != list(range(counts[0], counts[-1] + 1)):
+        raise ValueError("Egaroucid game contains a gap in its position history.")
+    history = tuple(_read_egaroucid_node(count, record[str(count)]) for count in counts)
+    if history[-1].next_policy != -1:
+        raise ValueError("The final Egaroucid position must have no next move.")
+    moves = []
+    for index, (before, after) in enumerate(zip(history, history[1:]), 1):
+        if before.next_policy < 0:
+            raise ValueError(f"Move {index}: the previous Egaroucid position has no next move.")
+        linear = 63 - before.next_policy
+        move = linear % 8, linear // 8
+        label = f"Move {index} ({_standard_square(move)})"
+        turn = resolve_turn(before.position)
+        if turn.result is not None or (index > 1 and turn.passed is not None):
+            raise ValueError(f"{label}: Egaroucid history has an invalid turn.")
+        try:
+            placed, _ = apply_move(turn.position, move)
+        except ValueError as exc:
+            raise ValueError(f"{label}: illegal move.") from exc
+        if after.policy != before.next_policy or after.position != resolve_turn(placed).position:
+            raise ValueError(f"{label}: Egaroucid history does not match the replayed position.")
+        moves.append(move)
+    _check_game_counts(record, history[-1].position)
+    return StudyDocument.from_moves(
+        history[0].position, tuple(moves), name=name, mode=Mode.NORMAL, metadata=metadata,
+    )
+
+
+def _check_game_counts(record: dict, position: Position) -> None:
+    scores = record["black_discs"], record["white_discs"]
+    if any(type(score) is not int or not -1 <= score <= 64 for score in scores):
+        raise ValueError("Egaroucid game has invalid final disc counts.")
+    if scores == (-1, -1):
+        return
+    counts = count_discs(position)
+    if resolve_turn(position).result is None or scores != (counts.black, counts.white):
+        raise ValueError("Egaroucid supplied scores differ from the terminal board's actual disc counts.")
