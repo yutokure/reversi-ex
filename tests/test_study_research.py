@@ -332,6 +332,43 @@ class StudyResearchTest(unittest.TestCase):
                 self.assertEqual(doc.selected_node.annotation, "メモ変換済み")
                 self.assertEqual(format_standard_transcript(doc), "f5d6")
 
+    def test_page_keys_keep_branch_path_instead_of_crossing_to_adjacent_id(self):
+        with TemporaryDirectory() as directory:
+            doc = parse_standard_transcript("f5d6")
+            panel = ResearchPanel(doc, RecordedRuntime(), save_dir=Path(directory))
+            panel.select_node(0)
+            self.assertTrue(panel.preview_move((3, 2)))
+            panel.create_branch()
+            branch = doc.selected_node
+            for key, expected in ((pygame.K_PAGEUP, doc.mainline[0]), (pygame.K_PAGEDOWN, branch)):
+                self.assertTrue(panel.handle(pygame.event.Event(pygame.KEYDOWN, key=key)))
+                self.assertEqual(doc.selected_node, expected)
+
+    def test_failed_native_request_keeps_choice_until_explicit_ex_switch(self):
+        self.open_display()
+        surface = pygame.Surface(CANVAS_SIZE)
+        skin = Skin(language="en")
+        for requested, expected in (("actual_discs", "actual_discs"), ("egaroucid_discs", None)):
+            with self.subTest(scoring_id=requested), TemporaryDirectory() as directory:
+                config = AnalysisConfig.choose("egaroucid", "master", scoring_id=requested, visible=True)
+                doc = StudyDocument(initial_position(), analysis_config=config)
+                runtime = RecordedRuntime()
+                panel = ResearchPanel(doc, runtime, save_dir=Path(directory))
+                panel.update()
+                failed, = runtime.submitted
+                runtime.complete(failed, status="unsupported" if requested == "actual_discs" else "bridge_missing")
+                panel.update()
+                self.assertEqual(doc.analysis_config, config)
+                self.assertEqual(runtime.submitted, [failed])
+                skin.begin((-1, -1))
+                panel.draw(surface, skin, pygame.Rect(744, 286, 462, 419))
+                engine = next(button for button in skin.buttons if button.key == "research-engine")
+                self.assertTrue(skin.click(engine.rect.center))
+                sent = runtime.submitted[-1]
+                self.assertEqual((sent.profile.engine_id, sent.profile.difficulty_id, sent.scoring_id),
+                                 ("ex", "master", expected))
+                self.assertFalse(sent.profile.book_enabled)
+
     @unittest.skipUnless(os.environ.get("REVERSI_EX_NATIVE_BRIDGE_TEST") == "1", "needs the pinned Generic build")
     def test_native_candidates_and_provenance_survive_research_save(self):
         bridge = Path("native/egaroucid_bridge/build/egaroucid-bridge-generic.exe").resolve()

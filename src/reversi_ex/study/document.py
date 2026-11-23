@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import date
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
@@ -97,6 +97,7 @@ class StudyDocument:
         self._nodes = [StudyNode(0, None, initial_position, result=opening.result)]
         self._mainline_count = 1
         self._selected_node_id = 0
+        self._history_line: range | tuple[int, ...] = range(1)
         self._selection_revision = 0
         self._preview: StudyNode | None = None
         self._preview_line: tuple[StudyNode, ...] = ()
@@ -137,6 +138,7 @@ class StudyDocument:
             if entry.sequence <= displayed_sequence:
                 document._selected_node_id = node_id
         document._mainline_count = len(document._nodes)
+        document._history_line = range(document._mainline_count)
         return document
 
     @classmethod
@@ -201,8 +203,19 @@ class StudyDocument:
         return self._nodes[self._selected_node_id]
 
     @property
+    def displayed_node(self) -> StudyNode:
+        return self._preview if self._preview is not None else self.selected_node
+
+    @property
     def displayed_position(self) -> Position:
-        return self._preview.position if self._preview is not None else self.selected_node.position
+        return self.displayed_node.position
+
+    @property
+    def displayed_last_move(self) -> Coordinate | None:
+        node = self.displayed_node
+        while node.move is None and node.parent_id is not None:
+            node = self._node(node.parent_id)
+        return node.move
 
     @property
     def preview_position(self) -> Position | None:
@@ -262,9 +275,41 @@ class StudyDocument:
 
     def select_node(self, node_id: int) -> StudyNode:
         node = self._node(node_id)
-        if node_id != self._selected_node_id:
+        if node_id < self._mainline_count:
+            self._history_line = range(self._mainline_count)
+        else:
+            path = [node_id]
+            parent_id = node.parent_id
+            while parent_id is not None:
+                path.append(parent_id)
+                parent_id = self._node(parent_id).parent_id
+            path.reverse()
+            children: dict[int | None, list[int]] = {}
+            for child in self._nodes[node_id + 1:]:
+                children.setdefault(child.parent_id, []).append(child.node_id)
+            while len(next_ids := children.get(path[-1], ())) == 1:
+                path.append(next_ids[0])
+            self._history_line = tuple(path)
+        return self._select(node)
+
+    @property
+    def history_bounds(self) -> tuple[int, int]:
+        """Indices of the cursor and end of the currently chosen history line."""
+        return self._history_line.index(self._selected_node_id), len(self._history_line) - 1
+
+    def navigate_history(self, direction: Literal["first", "previous", "next", "latest"]) -> StudyNode:
+        """Browse the chosen line, keeping its fork choices when stepping back."""
+        current, last = self.history_bounds
+        target = {"first": 0, "previous": max(0, current - 1),
+                  "next": min(current + 1, last), "latest": last}[direction]
+        if target == current:
+            return self.selected_node
+        return self._select(self._node(self._history_line[target]))
+
+    def _select(self, node: StudyNode) -> StudyNode:
+        if node.node_id != self._selected_node_id:
             self._selection_revision += 1
-        self._selected_node_id = node_id
+        self._selected_node_id = node.node_id
         self.clear_preview()
         return node
 

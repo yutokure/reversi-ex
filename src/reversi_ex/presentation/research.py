@@ -5,10 +5,11 @@ from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
 import pygame
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
+from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
 from reversi_ex.ai.runtime import SearchRuntime
 from reversi_ex.analysis import StudyAnalysis
 from reversi_ex.analysis.export import export_analysis_csv
@@ -194,6 +195,10 @@ class ResearchPanel:
         self.document.select_node(node_id)
         self.update()
 
+    def navigate_history(self, direction: Literal["first", "previous", "next", "latest"]) -> None:
+        self.document.navigate_history(direction)
+        self.update()
+
     def preview_move(self, coordinate: Coordinate) -> bool:
         self._pv_due = None
         try:
@@ -229,8 +234,15 @@ class ResearchPanel:
 
     def _change_engine(self) -> None:
         profile = self.document.analysis_profile
-        engine = EngineId.EGAROUCID if profile.engine_id is EngineId.EX else EngineId.EX
-        self._set_profile(resolve_profile(engine, profile.difficulty_id))
+        if profile.engine_id is EngineId.EX:
+            self._set_profile(resolve_profile(EngineId.EGAROUCID, profile.difficulty_id))
+        else:
+            self.switch_analysis_to_ex()
+
+    def switch_analysis_to_ex(self) -> None:
+        profile = self.document.analysis_profile
+        if profile.engine_id is not EngineId.EX:
+            self._set_profile(resolve_profile(EngineId.EX, profile.difficulty_id))
 
     def _change_difficulty(self) -> None:
         profile = self.document.analysis_profile
@@ -238,8 +250,12 @@ class ResearchPanel:
         difficulty = options[(options.index(profile.difficulty_id) + 1) % len(options)]
         self._set_profile(resolve_profile(profile.engine_id, difficulty))
 
-    def _set_profile(self, profile) -> None:
-        self.document.set_analysis_config(replace(self.document.analysis_config, profile=profile, scoring_id=None))
+    def _set_profile(self, profile: EngineProfile) -> None:
+        config = self.document.analysis_config
+        scoring_id = config.scoring_id
+        if profile.engine_id is not config.profile.engine_id and scoring_id != "actual_discs":
+            scoring_id = None
+        self.document.set_analysis_config(replace(config, profile=profile, scoring_id=scoring_id))
         self.update()
 
     def _toggle_book(self) -> None:
@@ -276,12 +292,6 @@ class ResearchPanel:
         config = self.document.analysis_config
         self.document.set_analysis_config(replace(config, visible=not config.visible))
         self.update()
-
-    def _step_history(self, direction: int) -> None:
-        node = self.document.selected_node.node_id
-        target = node + direction
-        if 0 <= target < len(self.document.nodes):
-            self.select_node(target)
 
     def _toggle_candidates(self) -> None:
         self._full_candidates = not self._full_candidates
@@ -483,7 +493,7 @@ class ResearchPanel:
         elif event.key == pygame.K_m:
             self._return_to_mainline()
         elif event.key in (pygame.K_PAGEUP, pygame.K_PAGEDOWN):
-            self._step_history(-1 if event.key == pygame.K_PAGEUP else 1)
+            self.navigate_history("previous" if event.key == pygame.K_PAGEUP else "next")
         else:
             return False
         return True
