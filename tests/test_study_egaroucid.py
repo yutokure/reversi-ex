@@ -1,10 +1,8 @@
 from datetime import date
 import json
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 
 import pygame
 
@@ -17,6 +15,7 @@ from reversi_ex.study import StudyDocument, StudyMetadata
 from reversi_ex.study.standard import (
     format_standard_position, format_standard_transcript, parse_egaroucid_game_json, parse_standard_transcript,
 )
+from tests.pygame_support import init_dummy_display
 
 
 FIXTURES = Path(__file__).with_name("fixtures") / "egaroucid"
@@ -98,10 +97,9 @@ class EgaroucidStudyImportTest(unittest.TestCase):
             parse_egaroucid_game_json('{"type":"study","schema_version":1}')
 
     def test_research_import_previews_before_opening_and_clears_a_failed_preview(self):
-        with patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}):
-            pygame.display.init()
-            pygame.font.init()
+        init_dummy_display()
         self.addCleanup(pygame.display.quit)
+        pygame.font.init()
         self.addCleanup(pygame.font.quit)
         screen = pygame.display.set_mode((500, 440))
         skin = Skin()

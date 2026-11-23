@@ -21,6 +21,7 @@ from reversi_ex.study.openings import OpeningTable
 from reversi_ex.study.standard import (
     format_standard_position, format_standard_transcript, parse_standard_position, parse_standard_transcript,
 )
+from tests.pygame_support import init_dummy_display
 
 
 def wait_for(panel, ready, timeout=8):
@@ -149,12 +150,9 @@ class StudyResearchTest(unittest.TestCase):
                     panel.stop()
 
     def test_pygame_buttons_preview_import_annotations_and_export_files(self):
-        previous_driver = os.environ.get("SDL_VIDEODRIVER")
-        os.environ["SDL_VIDEODRIVER"] = "dummy"
-        self.addCleanup(_restore_driver, previous_driver)
-        pygame.display.init()
-        pygame.font.init()
+        init_dummy_display()
         self.addCleanup(pygame.display.quit)
+        pygame.font.init()
         self.addCleanup(pygame.font.quit)
         pygame.display.set_mode((500, 440))
         runtime = SearchRuntime()
@@ -249,10 +247,3 @@ class StudyResearchTest(unittest.TestCase):
             panel.save()
             loaded = ResearchPanel(load_study(path / "study.rexstudy.json"), runtime, save_dir=path)
             self.assertEqual(loaded.analysis.evaluations, panel.analysis.evaluations)
-
-
-def _restore_driver(value):
-    if value is None:
-        os.environ.pop("SDL_VIDEODRIVER", None)
-    else:
-        os.environ["SDL_VIDEODRIVER"] = value

@@ -1,6 +1,5 @@
 """Drive the standard desktop controls through Pygame input events."""
 
-import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,6 +19,7 @@ from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.storage.study_records import StudyLibrary
 from reversi_ex.presentation.game import GameUI, draw_game
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
+from tests.pygame_support import init_dummy_display
 
 BRIDGE = Path(__file__).resolve().parents[1] / "native/egaroucid_bridge/build/egaroucid-bridge-generic.exe"
 
@@ -27,8 +27,7 @@ BRIDGE = Path(__file__).resolve().parents[1] / "native/egaroucid_bridge/build/eg
 class GameUITests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}):
-            pygame.display.init()
+        init_dummy_display()
         pygame.font.init()
         pygame.display.set_mode((8, 8))
 

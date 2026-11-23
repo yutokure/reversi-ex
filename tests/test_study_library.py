@@ -15,6 +15,7 @@ from reversi_ex.presentation.widgets import Skin
 from reversi_ex.storage.json_files import read_json, write_json
 from reversi_ex.storage.study_records import StudyLibrary, load_study, save_study
 from reversi_ex.study import StudyDocument, StudyMetadata
+from tests.pygame_support import init_dummy_display
 
 
 def sourced_study(match_id: str, *, name: str = "研究") -> StudyDocument:
@@ -137,10 +138,9 @@ class StudyLibraryTest(unittest.TestCase):
             self.library.load(bad.document_id)
 
     def test_pygame_edits_searches_and_opens_the_saved_study(self):
-        with patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}):
-            pygame.display.init()
-            pygame.font.init()
+        init_dummy_display()
         self.addCleanup(pygame.display.quit)
+        pygame.font.init()
         self.addCleanup(pygame.font.quit)
         screen = pygame.display.set_mode((500, 440))
         skin = Skin()

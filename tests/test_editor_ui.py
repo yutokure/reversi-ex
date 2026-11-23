@@ -16,6 +16,7 @@ from reversi_ex.presentation.editor import EditorScreen, copy_board_text
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
 from reversi_ex.storage.board_records import BoardLibrary
 from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
+from tests.pygame_support import init_dummy_display
 
 
 class EditorScreenTests(unittest.TestCase):
@@ -24,8 +25,7 @@ class EditorScreenTests(unittest.TestCase):
         if os.environ.get("REVERSI_EDITOR_NATIVE_VIDEO"):
             pygame.display.init()
         else:
-            with patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}):
-                pygame.display.init()
+            init_dummy_display()
         pygame.font.init()
         pygame.display.set_mode((960, 600))
 
