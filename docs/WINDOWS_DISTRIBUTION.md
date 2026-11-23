@@ -1,0 +1,89 @@
+# リバーシEX Windows x64 配布
+
+ZIP全体を展開し、`ReversiEX/ReversiEX.exe` を開いてください。Windows 10／11 x64向けのフォルダー型配布です。`_internal` はexeと同じフォルダーに置きます。利用者によるPython、Node.js、C++開発環境のインストールとネット接続は不要です。保存先は `%LOCALAPPDATA%\ReversiEX` です。
+
+GenericのEgaroucidブリッジは常に入ります。AVX2を含む配布では、対応するCPUとOSでアプリがAVX2版を選択します。Genericで確認する場合は起動するPowerShellプロセスの `REVERSI_EX_FORCE_GENERIC` を `1` に設定できます。
+
+## 依存ライブラリと資産
+
+| 内容 | 出典と配布上の扱い |
+| --- | --- |
+| リバーシEX、合成の着手音・反転音 | アプリはMIT。音は `src/reversi_ex/presentation/audio.py` から実行時に生成する。 |
+| Yu Roguelikeダンジョン生成 | 原作 `465c38e74a9cd9450c31bc2f9a09e75082e7ff6f` のMIT。ビルド時にNodeで生成パックと候補登録を照合し、実行時は内蔵V8がJavaScriptを処理する。 |
+| Egaroucid | 固定版 `console_v7.8.2`、`0c1b84ef12829b68b6d178deb35e2630e7ab5a18`。upstreamのREADMEとライセンスに従い、ブリッジとエンジンはGPL-3.0-or-later。 |
+| Egaroucidの標準資産 | 固定版のConsole配布に含まれる標準 `book.egbk3`、`eval.egev2`、`eval_move_ordering_end.egev`、`hash25.eghs`。固定版の配布設定と公式説明から、この4点を同版の公式配布物として扱う。個別の追加条件は固定版で見つからなかった。 |
+| BIZ UDPGothic | Morisawaのv1.051、OFL-1.1。同梱するRegularとOFL本文はフォントの資産ロックで照合する。 |
+| CPython、Pygame、V8 | CPython 3.13.7、pygame-ce 2.5.8とSDL、MiniRacer 0.14.1とV8 14.4.258.23およびICU。PyInstaller 6.22.3のブートローダーを使用。通知は `licenses/` に収録。Windows付属のUCRTを利用し、CPython配布に付属するVCランタイム2点を同梱する。 |
+
+Egaroucid資産の相対パスとSHA-256は `_internal/native/egaroucid_bridge/asset-lock.json` にあります。同梱対象は固定の4点です。外部book、定石名表、XOT、公式GUI画像、参照Console exeは配布対象外です。EgaroucidのFAQ、固定リリース、Consoleの配布設定を確認しました。[固定版READMEとLICENSE](https://github.com/Nyanyan/Egaroucid/tree/0c1b84ef12829b68b6d178deb35e2630e7ab5a18) [固定リリース](https://github.com/Nyanyan/Egaroucid/releases/tag/console_v7.8.2) [固定版のConsole配布設定](https://github.com/Nyanyan/Egaroucid/blob/0c1b84ef12829b68b6d178deb35e2630e7ab5a18/src/tools/release_script/format_files/0_common_files/tasks.txt) [公式Consoleの構成](https://www.egaroucid.nyanyan.dev/ja/console/)
+
+[Yu RoguelikeのMIT本文](https://github.com/yutokure/yu-roguelike/blob/465c38e74a9cd9450c31bc2f9a09e75082e7ff6f/LICENCE) [BIZ UDPGothicのOFL本文](https://github.com/googlefonts/morisawa-biz-ud-gothic/blob/18934af56b9c003ca58c54bffbf226848cb11032/OFL.txt) [CPython 3.13.7](https://www.python.org/downloads/release/python-3137/) [pygame-ce 2.5.8](https://github.com/pygame-community/pygame-ce/releases/tag/2.5.8) [PyMiniRacer 0.14.1](https://github.com/bpcreech/PyMiniRacer/tree/v0.14.1) [PyInstaller 6.22.3](https://github.com/pyinstaller/pyinstaller/tree/v6.22.3)
+
+## 対応ソース
+
+同じZIPに `sources/reversi-ex.zip`（アプリをビルドしたGitコミット）、`sources/egaroucid-upstream.zip`（固定版のエンジンとConsoleソース、README、GPL本文）、`sources/bridge/`（ビルドしたブリッジソースと適用後のヘッダー、ビルドレシピ、ビルドマニフェスト）、`sources/packaging/`（実行した配布レシピ）、`sources/pygame_ce-2.5.8.tar.gz`（LGPL対応ソース）を収録します。Egaroucidの変更点は制御スレッドで共有する `global_searching` のアトミック化と別プロセス用ブリッジです。評価とbook等の固定入力は配布の `_internal/native/egaroucid_bridge/build/resources` にあります。
+
+配布物だけからブリッジを再コンパイルするには、`sources/egaroucid-upstream.zip` を `sources/upstream` に展開し、`sources/bridge` で下記を実行します。GCCの版、フラグ、対応するソースとバイナリのハッシュは `build-manifest.json` に記録されています。AVX2への再ビルドは `variants.avx2.flags` とAVX2用の出力名を使います。
+
+```powershell
+$build = Get-Content -Raw ./build-manifest.json | ConvertFrom-Json
+$flags = $build.variants.generic.flags ?? $build.flags
+$env:SOURCE_DATE_EPOCH = $build.source_date_epoch
+g++ @flags -I build/upstream-src -I ../upstream/src bridge.cpp -o build/egaroucid-bridge-generic.exe
+```
+
+コンパイル先を変えると、アサーション用に埋め込まれる `console/lib/json.hpp` のパスが変わり、EXEのSHA-256も変わります。
+同じGCCと元の参照パスでバイト単位の一致を確認する場合は、上記のg++引数に `"-fmacro-prefix-map=../upstream/src=$originalUpstream/src"` を加えます。`$originalUpstream` には当初のビルドで使った固定版checkoutの絶対パスを指定します。
+
+## 作成手順
+
+ビルド用のWindows x64にPowerShell 7、CPython 3.13.7、Git、Node.js、MinGW-w64 GCCを用意します。作成済みの `.venv` に `requirements-windows.lock` を導入します。ビルド入力として、[PyPIのpygame-ce 2.5.8公式ソース](https://pypi.org/project/pygame-ce/2.5.8/#files) の `pygame_ce-2.5.8.tar.gz` を `build/dependencies/` に置きます。期待SHA-256は `3c8e69088ead310037972c391306ea58e74d7296b35d1890067749235fd554ba` です。
+
+両参照ディレクトリは固定コミットの読み取り専用checkoutです。最終組み込み対象のコミットをcheckoutした後、一度ブリッジを作り直します。配布スクリプトは `-SourceCommit` からアプリを展開するため、編集中のファイルは凍結対象に入りません。既存の別の配布フォルダーを再利用する場合は `-OutputDirectory` に新しい名前を指定します。
+
+```powershell
+$refs = 'C:/Users/youmi/AppData/Local/Temp/reversi-ex-reference-5886fd0'
+$native = Join-Path $refs 'egaroucid'
+$generation = Join-Path $refs 'yu-roguelike'
+$commit = git rev-parse HEAD
+& ./native/egaroucid_bridge/build.ps1 -UpstreamRoot $native
+& ./tools/build-windows.ps1 -UpstreamRoot $native -GenerationRoot $generation -SourceCommit $commit `
+    -OutputDirectory 'dist/Windows-日本語' -IncludeAvx2
+```
+
+Generic単体の配布は `-IncludeAvx2` を省きます。作成先には `ReversiEX/`、`ReversiEX-windows-x64.zip`、`SHA256SUMS.txt` が出ます。ZIPとフォルダーに含まれる各ファイルのハッシュは `ReversiEX/package-manifest.json` にあります。出力とビルド作業域はGit対象外です。
+
+## Windowsでの確認
+
+日本語入りのフォルダーに置いた実行ファイルを指定します。テストは実行先のプロセスだけにWindows標準ディレクトリのPATHと一時 `LOCALAPPDATA` を設定します。Pythonのテストランナーはビルド用PC側のハーネスです。このsmokeをPython未導入PCでも行う場合は、ZIPを展開し通常対局、両エンジンの6難易度、研究解析の停止、旧盤面・標準棋譜の入出力、日本語入力、ダンジョン生成、子プロセス終了を実画面で確認します。
+
+```powershell
+$env:PYTHONPATH = 'src'
+$env:REVERSI_EX_WINDOWS_PACKAGE = (Resolve-Path 'dist/Windows-日本語').Path
+$env:REVERSI_EX_SMOKE = Join-Path $env:REVERSI_EX_WINDOWS_PACKAGE 'ReversiEX/ReversiEX.exe'
+$env:REVERSI_EX_SMOKE_GAME = '1'
+$env:REVERSI_EX_SMOKE_GENERATION = '1'
+& ./.venv/Scripts/python.exe -B -m unittest discover -s tests -p 'test_runtime_windows.py' -v
+```
+
+ソースのsmokeは `REVERSI_EX_SMOKE=source` で別に実行できます。Generic強制のsmokeでは `REVERSI_EX_FORCE_GENERIC=1` を設定し、終了後に削除します。
+
+## RX08の実行記録
+
+Windows 11 x64（ビルド26300）、AMD Ryzen Z1 Extreme、GCC 14.2.0で確認しました。下記の出力は作業中の候補です。最終統合コミットの作成後は、上記の手順で作り直してハッシュを採取します。
+
+| アプリのコミット | 作成先 | 出力 | SHA-256 |
+| --- | --- | --- | --- |
+| `e92ee67b13784beecbfdc2a622ef8d3f531801ec` | `dist/RX08-日本語-generic` | `ReversiEX-windows-x64.zip`（93,880,161 bytes） | `e2a1b8d7b40fa0b9440fcee9ad86024d2dcbdd1e06de9f0f545439d42363cf8b` |
+| 同上 | 同上 | `ReversiEX/ReversiEX.exe` | `6ab9faee1c30bd08ed0f88b6c89965d9c0943f39a8255ed389d294a095b611a8` |
+| `efbe03f31c9ba4f3b92787763181e011316cca55` | `dist/RX08-日本語-dual` | `ReversiEX-windows-x64.zip`（94,817,556 bytes） | `eef801b6dc913f9e4cb475a7da4bc6e5e973171b17c25109b19a405bf5d89bdc` |
+| 同上 | 同上 | `ReversiEX/ReversiEX.exe` | `96bde6a4558400f4dd9af5a935daf7a965441dabf9e42323c410cddfcf6a09e6` |
+| 同上 | 同上 | `ReversiEX/package-manifest.json` | `acf8703d4e401e3107eb1242bf7a4216d094b736fbfe5deea6aabc17a4bc239c` |
+| 同上 | 同上 | `egaroucid-bridge-generic.exe` | `da285906d4aba4544c8817db473abf342f9e4fe1592383f735675ba68f41218c` |
+| 同上 | 同上 | `egaroucid-bridge-avx2.exe` | `c6d377f5e54b97b00c426866545f795c066a70a5e6c73a7196984b3dbd360d82` |
+
+- **実機・凍結版**。日本語の配置先と作業先、Windows標準ディレクトリだけのPATHで、Generic単体と両版入りZIPからの展開の各7テストに成功しました。黒の `d3` にEX Normalは `c5`、Egaroucid Very Hardは `c3` と応手しました。両版入りではAVX2の起動を検出し、Generic強制ではGenericで同じ応手を確認しました。研究のMASTER解析を停止し、再開した別の子プロセスがウィンドウ終了時に消えることを確認しました。通常画面のダンジョン生成と、埋込みV8の固定6ケースを実行しました。固定ケース出力のJSON SHA-256は `0e109238ed32f6b8e42a1de49970e8faf861e0d797a7e266235b6b54a9beaa10` です。
+- **実機・ソース起動**。同Windowsで6テストが成功し、配布ハッシュ照合の1件は対象外でした。ソース版の先行実行ではダンジョン作成後の保存が期限内に観測できない事象が1回あり、再実行で成功しました。原因は特定していません。
+- **対応ソースと回帰**。両版入りから取り出したソースをGCC 14.2.0で再コンパイルし、上記のパス置換を使ってGenericとAVX2の両方が出荷候補のSHA-256と一致しました。ネイティブブリッジ12件、アダプター17件、演出・音7件、フォント4件が成功しました。
+- **模擬**。非AVX2の選択・起動拒否はCPU判定を置換したテストで検証しました。音の発火時刻・ミュートはmixerを置換したテストで検証しました。
+- **未確認**。Python未導入の別Windows、非AVX2実機、ネットワーク切断状態での実行、実機での音の聴取は未確認です。手元のWindowsはPython導入済みです。Windows Sandboxの実行ファイル、Hyper-Vの管理コマンドとサービス、VirtualBox・VMware・QEMUの実行コマンドを調べましたが、利用できる別Windowsは見つかりませんでした。OS設定、インストール済み環境、利用者データは変更していません。

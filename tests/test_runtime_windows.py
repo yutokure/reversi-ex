@@ -1,17 +1,22 @@
 """Opt-in desktop smoke tests. Set REVERSI_EX_SMOKE to source or an exe path."""
 
 import ctypes
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
+from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 from time import monotonic, sleep
 
 SMOKE_TARGET = os.environ.get("REVERSI_EX_SMOKE")
+PACKAGE_ROOT = os.environ.get("REVERSI_EX_WINDOWS_PACKAGE")
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -23,10 +28,52 @@ if sys.platform == "win32":
     user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
     user32.IsWindowVisible.argtypes = (wintypes.HWND,)
     user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    user32.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    user32.SetProcessDpiAwarenessContext.argtypes = (wintypes.HANDLE,)
     kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
     kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [
+            ("size", wintypes.DWORD),
+            ("usage", wintypes.DWORD),
+            ("pid", wintypes.DWORD),
+            ("heap", ctypes.c_size_t),
+            ("module", wintypes.DWORD),
+            ("threads", wintypes.DWORD),
+            ("parent", wintypes.DWORD),
+            ("priority", wintypes.LONG),
+            ("flags", wintypes.DWORD),
+            ("name", wintypes.WCHAR * 260),
+        ]
+
+    kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    for next_process in (kernel32.Process32FirstW, kernel32.Process32NextW):
+        next_process.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessEntry))
+        next_process.restype = wintypes.BOOL
+
+
+def child_processes(pid):
+    handle = kernel32.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    entry = ProcessEntry(size=ctypes.sizeof(ProcessEntry))
+    try:
+        found = kernel32.Process32FirstW(handle, ctypes.byref(entry))
+        children = {}
+        while found:
+            if entry.parent == pid:
+                children[entry.pid] = entry.name
+            found = kernel32.Process32NextW(handle, ctypes.byref(entry))
+        if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(ctypes.get_last_error())
+        return children
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def visible_windows(pid):
@@ -44,6 +91,12 @@ def visible_windows(pid):
     return windows
 
 
+def window_owner(window):
+    owner = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+    return owner.value
+
+
 def post(window, message, key=0, location=0):
     if not user32.PostMessageW(window, message, key, location):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -57,7 +110,7 @@ def process_is_alive(pid):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         status = kernel32.WaitForSingleObject(handle, 0)
-        if status == -1:
+        if status == 0xFFFFFFFF:  # WAIT_FAILED
             raise ctypes.WinError(ctypes.get_last_error())
         return status == 258  # WAIT_TIMEOUT
     finally:
@@ -66,6 +119,57 @@ def process_is_alive(pid):
 
 @unittest.skipUnless(sys.platform == "win32" and SMOKE_TARGET, "opt-in Windows desktop smoke")
 class WindowsRuntimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # per-monitor v2, test process only
+
+    @contextmanager
+    def launch(self, *args):
+        source = SMOKE_TARGET == "source"
+        command = [sys.executable, "-m", "reversi_ex"] if source else [str(Path(SMOKE_TARGET).resolve(strict=True))]
+        with tempfile.TemporaryDirectory(prefix="reversi-smoke-") as root:
+            directory = Path(root, "日本語の作業場所")
+            directory.mkdir()
+            env = os.environ.copy()
+            for key in tuple(env):
+                if key.startswith(("PYTHON", "SDL_", "_PYI_")):
+                    env.pop(key)
+            env["LOCALAPPDATA"] = str(directory / "ユーザーデータ")
+            env["TEMP"] = env["TMP"] = str(directory)
+            if source:
+                env["PYTHONPATH"] = str(REPO / "src")
+            else:
+                self.assertFalse(str(Path(command[0])).isascii(), "Use a Japanese/non-ASCII install path")
+                windows = Path(env["SYSTEMROOT"])
+                env["PATH"] = os.pathsep.join((str(windows / "System32"), str(windows)))
+                for executable in ("python", "node", "gcc", "g++", "cl"):
+                    self.assertIsNone(shutil.which(executable, path=env["PATH"]))
+            process = subprocess.Popen(
+                [*command, *(str(directory / "probe.json") if arg == "{report}" else arg for arg in args)],
+                cwd=directory, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            try:
+                yield process, directory
+            finally:
+                if process.poll() is None:
+                    for pid in (process.pid, *child_processes(process.pid)):
+                        for window in visible_windows(pid):
+                            user32.PostMessageW(window, 0x0010, 0, 0)
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=3)
+
+    def wait_for(self, process, check, message):
+        deadline = monotonic() + 15
+        while process.poll() is None and monotonic() < deadline:
+            result = check()
+            if result:
+                return result
+            sleep(0.01)
+        self.fail(f"{message} (app PID {process.pid}, exit {process.poll()})")
+
     def wait_for_state(self, process, report, states):
         deadline = monotonic() + 15
         data = {}
@@ -81,57 +185,85 @@ class WindowsRuntimeTests(unittest.TestCase):
 
     def exercise(self, kind, *, mouse=False, close_pending=False):
         source = SMOKE_TARGET == "source"
-        command = [sys.executable, "-m", "reversi_ex"] if source else [str(Path(SMOKE_TARGET).resolve())]
-        env = os.environ.copy()
-        env.pop("PYTHONPATH", None)
-        env.pop("SDL_VIDEODRIVER", None)
-        if source:
-            env["PYTHONPATH"] = str(REPO / "src")
-        with tempfile.TemporaryDirectory() as directory:
-            report = Path(directory, "probe.json")
-            process = subprocess.Popen(
-                [*command, "--probe", kind, "--probe-report", str(report)],
-                cwd=directory, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            window = None
-            try:
-                ready = self.wait_for_state(process, report, {"ready"})
-                self.assertEqual(ready["video_driver"], "windows")
-                self.assertEqual(ready["frozen"], not source)
-                windows = visible_windows(ready["ui_pid"])
-                self.assertEqual(len(windows), 1)
-                window = windows[0]
-                if mouse:
-                    location = (290 << 16) | 155
-                    post(window, 0x0200, 0, location)  # WM_MOUSEMOVE
-                    post(window, 0x0201, 1, location)  # WM_LBUTTONDOWN
-                    post(window, 0x0202, 0, location)  # WM_LBUTTONUP
-                else:
-                    post(window, 0x0100, 0x0D, 0x001C0001)  # WM_KEYDOWN, Return
-                    post(window, 0x0101, 0x0D, 0xC01C0001)  # WM_KEYUP, Return
+        with self.launch("--probe", kind, "--probe-report", "{report}") as (process, directory):
+            report = directory / "probe.json"
+            ready = self.wait_for_state(process, report, {"ready"})
+            self.assertEqual(ready["video_driver"], "windows")
+            self.assertEqual(ready["frozen"], not source)
+            windows = visible_windows(ready["ui_pid"])
+            self.assertEqual(len(windows), 1)
+            window = windows[0]
+            if mouse:
+                self.click(window, 155, 290, canvas=(724, 376))
+            else:
+                self.key(window, 0x0D, 0x1C)
 
-                states = {"running"} if close_pending else {"finished", "failed"}
-                reply = self.wait_for_state(process, report, states)
-                self.assertNotEqual(reply["ui_pid"], reply["worker_pid"])
-                if close_pending:
-                    self.assertTrue(process_is_alive(reply["worker_pid"]))
-                else:
-                    self.assertEqual(reply["state"], "finished", reply)
-                post(window, 0x0010)  # WM_CLOSE
-                self.assertEqual(process.wait(timeout=8), 0)
-                self.assertFalse(process_is_alive(reply["worker_pid"]))
-                self.assertFalse(process_is_alive(reply["ui_pid"]))
-                print(f"Desktop {kind} ({reply['state']}), UI {reply['ui_pid']}, worker {reply['worker_pid']}")
-                return reply.get("result")
-            finally:
-                if process.poll() is None:
-                    if window is not None:
-                        user32.PostMessageW(window, 0x0010, 0, 0)
-                    try:
-                        process.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=3)
+            states = {"running"} if close_pending else {"finished", "failed"}
+            reply = self.wait_for_state(process, report, states)
+            self.assertNotEqual(reply["ui_pid"], reply["worker_pid"])
+            if close_pending:
+                self.assertTrue(process_is_alive(reply["worker_pid"]))
+            else:
+                self.assertEqual(reply["state"], "finished", reply)
+            self.close_app(process, window, (reply["worker_pid"], reply["ui_pid"]))
+            print(f"Desktop {kind} ({reply['state']}), UI {reply['ui_pid']}, worker {reply['worker_pid']}")
+            return reply.get("result")
+
+    def close_app(self, process, window, pids):
+        owner = window_owner(window)
+        watched = {owner, *pids, *child_processes(owner)}
+        post(window, 0x0010)  # WM_CLOSE
+        self.assertEqual(process.wait(timeout=8), 0)
+        for pid in watched:
+            self.assertFalse(process_is_alive(pid), f"PID {pid} remained after closing the window")
+
+    @staticmethod
+    def key(window, code, scan):
+        location = (scan << 16) | 1
+        post(window, 0x0100, code, location)  # WM_KEYDOWN
+        post(window, 0x0101, code, location | 0xC0000000)  # WM_KEYUP
+
+    @staticmethod
+    def click(window, x, y, *, canvas=(1280, 800)):
+        rect = wintypes.RECT()
+        if not user32.GetClientRect(window, ctypes.byref(rect)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        scale = min(rect.right / canvas[0], rect.bottom / canvas[1])
+        width, height = (int(side * scale) for side in canvas)
+        client_x = (rect.right - width) // 2 + round(x * scale)
+        client_y = (rect.bottom - height) // 2 + round(y * scale)
+        location = (client_y << 16) | client_x
+        post(window, 0x0200, 0, location)  # WM_MOUSEMOVE
+        post(window, 0x0201, 1, location)  # WM_LBUTTONDOWN
+        post(window, 0x0202, 0, location)  # WM_LBUTTONUP
+
+    def window(self, process):
+        def find_window():
+            # Windows venv python.exe can launch a separate CPython process.
+            return visible_windows(process.pid) or [
+                window for pid in child_processes(process.pid) for window in visible_windows(pid)
+            ]
+
+        windows = self.wait_for(process, find_window, "No visible Windows app window")
+        self.assertEqual(len(windows), 1)
+        return windows[0]
+
+    def save_match(self, process, directory, window, predicate):
+        path = directory / "ユーザーデータ" / "ReversiEX" / "match.json"
+        next_save = 0.0
+
+        def check():
+            nonlocal next_save
+            if monotonic() >= next_save:
+                self.click(window, 910, 43)
+                next_save = monotonic() + 0.2
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, PermissionError, json.JSONDecodeError):
+                return None
+            return record if predicate(record) else None
+
+        return self.wait_for(process, check, "Match did not save the expected moves or mode")
 
     def test_close_during_work_then_relaunch_and_complete(self):
         self.exercise("spawn", close_pending=True)
@@ -142,4 +274,123 @@ class WindowsRuntimeTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("REVERSI_EX_SMOKE_GENERATION"), "opt-in generation integration")
     def test_explicit_generation_probe(self):
-        self.assertIsInstance(self.exercise("generation"), dict)
+        result = self.exercise("generation")
+        self.assertEqual(len(result["cases"]), 6)
+        digest = hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.assertEqual(digest, "0e109238ed32f6b8e42a1de49970e8faf861e0d797a7e266235b6b54a9beaa10")
+        print(f"Generation six-case JSON SHA-256 {digest}")
+
+    @unittest.skipUnless(os.environ.get("REVERSI_EX_SMOKE_GAME"), "opt-in full desktop game")
+    def test_real_match_with_each_engine(self):
+        for engine in ("ex", "egaroucid"):
+            with self.subTest(engine=engine), self.launch() as (process, directory):
+                window = self.window(process)
+                ui_pid = window_owner(window)
+                self.click(window, 300, 200)  # Play from home
+                if engine == "egaroucid":
+                    self.click(window, 770, 505)  # White profile
+                    self.click(window, 760, 296)  # Egaroucid
+                    self.click(window, 634, 405)  # Very Hard, official book enabled
+                    self.click(window, 780, 573)  # Use profile
+                self.click(window, 930, 662)  # Start
+                self.save_match(process, directory, window, lambda item: item["mode"] == "normal")
+                self.key(window, 0x4C, 0x26)  # L, focus first legal move
+                self.key(window, 0x0D, 0x1C)  # Return, play black
+                children = {}
+
+                def has_reply(item):
+                    children.update(child_processes(ui_pid))
+                    return len([event for event in item["events"] if event["type"] == "move"]) >= 2
+
+                record = self.save_match(process, directory, window, has_reply)
+                profile = record["initial_settings"]["white"]
+                self.assertEqual(profile["engine_id"], engine)
+                if engine == "egaroucid":
+                    self.assertTrue(profile["book_enabled"])
+                    self.assertTrue(any(name.startswith("egaroucid-bridge-") for name in children.values()), children)
+                    if variant := os.environ.get("REVERSI_EX_SMOKE_NATIVE_VARIANT"):
+                        self.assertIn(f"egaroucid-bridge-{variant}.exe", children.values())
+                moves = [(event["color"], event["move"]["coordinate"]) for event in record["events"][:2]]
+                self.assertEqual([color for color, _ in moves], ["black", "white"])
+                self.close_app(process, window, (*children, ui_pid))
+                print(f"Desktop match {engine}, moves {moves}, child processes {children}")
+
+    @unittest.skipUnless(os.environ.get("REVERSI_EX_SMOKE_GAME"), "opt-in full desktop game")
+    def test_real_dungeon(self):
+        with self.launch() as (process, directory):
+            window = self.window(process)
+            self.click(window, 300, 200)
+            self.click(window, 970, 189)  # Dungeon mode
+            self.click(window, 930, 662)
+            record = self.save_match(process, directory, window, lambda item: item["mode"] == "dungeon")
+            self.assertTrue(record["dungeon_source"]["generator_id"])
+            self.assertIsInstance(record["dungeon_source"]["seed"], int)
+            ui_pid = window_owner(window)
+            self.close_app(process, window, (*child_processes(ui_pid), ui_pid))
+            print(f"Desktop dungeon generated {record['dungeon_source']}")
+
+    @unittest.skipUnless(os.environ.get("REVERSI_EX_SMOKE_GAME"), "opt-in full desktop game")
+    def test_stop_and_close_native_study(self):
+        with self.launch() as (process, _):
+            window = self.window(process)
+            ui_pid = window_owner(window)
+            self.click(window, 300, 320)  # Study from home, auto-analyzes with Egaroucid MASTER
+            variant = os.environ.get("REVERSI_EX_SMOKE_NATIVE_VARIANT")
+
+            def native_running():
+                return {pid: name for pid, name in child_processes(ui_pid).items()
+                        if name.startswith("egaroucid-bridge-") and process_is_alive(pid)
+                        and (variant is None or name == f"egaroucid-bridge-{variant}.exe")}
+
+            active = self.wait_for(process, native_running, "No native analysis child")
+            self.key(window, 0x1B, 0x01)  # Esc, stop analysis in the study workspace
+            self.wait_for(process, lambda: not any(process_is_alive(pid) for pid in active), "Native child did not stop")
+            self.click(window, 1128, 332)  # Analyze the position again
+            resumed = self.wait_for(process, native_running, "Native analysis did not restart")
+            self.assertTrue(active.keys().isdisjoint(resumed))
+            self.close_app(process, window, (*resumed, ui_pid))
+            print(f"Desktop native stop {active}, close during restarted analysis {resumed}")
+
+
+@unittest.skipUnless(PACKAGE_ROOT, "opt-in Windows distribution integrity")
+class WindowsPackageTests(unittest.TestCase):
+    def test_zip_and_folder_match_their_manifest(self):
+        output = Path(PACKAGE_ROOT)
+        folder = output / "ReversiEX"
+        data = json.loads((folder / "package-manifest.json").read_text(encoding="utf-8"))
+        expected = data["files"]
+        native = "_internal/native/egaroucid_bridge"
+        lock = json.loads((folder / native / "asset-lock.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["egaroucid_commit"], lock["upstream"]["commit"])
+        self.assertEqual({f"{native}/build/{name}": digest for name, digest in lock["assets"].items()},
+                         {name: digest for name, digest in expected.items() if name.startswith(f"{native}/build/resources/")})
+        self.assertIn(f"{native}/build/egaroucid-bridge-generic.exe", expected)
+        self.assertIn("sources/bridge/build/upstream-src/engine/common.hpp", expected)
+        self.assertIn("sources/egaroucid-upstream.zip", expected)
+        with zipfile.ZipFile(folder / "sources/reversi-ex.zip") as app:
+            self.assertEqual(app.comment.decode("ascii"), data["app_commit"])
+        native_build = json.loads((folder / "sources/bridge/build-manifest.json").read_text(encoding="utf-8-sig"))
+        for name, digest in native_build["binaries"].items():
+            packaged = f"{native}/build/{name}"
+            if packaged in expected:
+                self.assertEqual(expected[packaged], digest, name)
+
+        sums = [line.split("  ", 1) for line in (output / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()]
+        self.assertCountEqual([name for _, name in sums], [
+            "ReversiEX-windows-x64.zip", "ReversiEX/ReversiEX.exe", "ReversiEX/package-manifest.json",
+        ])
+        for digest, name in sums:
+            with (output / name).open("rb") as handle:
+                self.assertEqual(hashlib.file_digest(handle, "sha256").hexdigest(), digest, name)
+            if name == "ReversiEX/package-manifest.json":
+                expected["package-manifest.json"] = digest
+        self.assertEqual({path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file()},
+                         set(expected))
+        with zipfile.ZipFile(output / "ReversiEX-windows-x64.zip") as archive:
+            self.assertCountEqual([info.filename for info in archive.infolist() if not info.is_dir()],
+                                  [f"ReversiEX/{name}" for name in expected])
+            for name, digest in expected.items():
+                with (folder / name).open("rb") as handle:
+                    self.assertEqual(hashlib.file_digest(handle, "sha256").hexdigest(), digest, name)
+                with archive.open(f"ReversiEX/{name}") as handle:
+                    self.assertEqual(hashlib.file_digest(handle, "sha256").hexdigest(), digest, name)
