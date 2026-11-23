@@ -18,7 +18,7 @@ from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
 from reversi_ex.domain.board import Cell, Position, Victory
 from reversi_ex.domain.rules import apply_move, legal_moves, resolve_turn
 
-from test_native_bridge import BRIDGE, INITIAL, SLOW
+from test_native_bridge import AVX2_BRIDGE, BRIDGE, BUILD, INITIAL, SLOW, WHITE
 
 
 def position(board=INITIAL, *, side=Cell.BLACK, victory=Victory.MOST):
@@ -66,6 +66,9 @@ ROOT_ONLY = COMPLETED | {"all_candidates": False, "candidates": [ROOT]}
 
 
 class AdapterTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"REVERSI_EX_FORCE_GENERIC": "1"}))
+
     @contextmanager
     def bridge(self, *events, hello=READY, delay=0, stay_open=False, book_error=False, verify=False):
         """Run a supervised subprocess that returns a controlled transcript."""
@@ -177,6 +180,28 @@ if stay_open:
                         result = native.search_native(position(), profile(DifficultyId.MASTER),
                                                       bridge_path=root / "test.exe")
                     self.assertEqual((result.status, result.asset_id, result.candidates), (status, None, ()))
+
+    def test_startup_checks_base_assets_book_and_cpu_identity_and_reaps(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            lock, _ = self.pinned_files(root)
+            path = root / native._AVX2_EXE
+            ready = READY | {"cpu_target": "AVX2"}
+            with patch.object(native, "_ASSET_LOCK_PATH", lock):
+                with self.bridge(hello=ready, verify=True):
+                    self.assertIsNone(native.check_native_startup(path))
+                with self.bridge(verify=True):
+                    self.assertEqual(native.check_native_startup(path), "protocol_error")
+                book, _ = native._BOOK_ASSETS[0]
+                (root / book).write_bytes(b"wrong content")
+                with self.bridge(hello=ready, verify=True):
+                    self.assertEqual(native.check_native_startup(path), "book_initialization_failed")
+                with self.bridge(STARTED, COMPLETED, DONE, hello=ready, verify=True):
+                    self.assertEqual(native.search_native(position(), profile(), bridge_path=path).status, "complete")
+                eval_data, _ = native._BASE_ASSETS[1]
+                (root / eval_data).unlink()
+                with self.bridge(hello=ready, verify=True):
+                    self.assertEqual(native.check_native_startup(path), "eval_initialization_failed")
 
     def test_capability_and_profile_errors_do_not_launch(self):
         cases = (
@@ -330,8 +355,88 @@ if stay_open:
             native._candidate(payload, board, profile(DifficultyId.EASY))
 
 
-@unittest.skipUnless(os.environ.get("REVERSI_EX_NATIVE_BRIDGE_TEST") == "1", "needs the pinned Generic build")
+class NativeSelectionTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(native, "_NATIVE_DIR", root))
+        self.enterContext(patch.dict(os.environ, {"REVERSI_EX_FORCE_GENERIC": "0"}))
+        self.build = root / "build"
+        self.build.mkdir()
+        self.generic = self.build / native._GENERIC_EXE
+        self.avx2 = self.build / native._AVX2_EXE
+        self.generic.touch()
+
+    def test_auto_selects_only_an_available_and_supported_avx2_build(self):
+        with patch.object(native, "_supports_avx2", return_value=True) as supports:
+            self.assertEqual(native.select_native_bridge(), self.generic)
+            supports.assert_not_called()
+            self.avx2.touch()
+            self.assertEqual(native.select_native_bridge(), self.avx2)
+            supports.assert_called_once_with(self.build)
+            supports.reset_mock()
+            with patch.dict(os.environ, {"REVERSI_EX_FORCE_GENERIC": "1"}):
+                self.assertEqual(native.select_native_bridge(), self.generic)
+            supports.assert_not_called()
+
+    def test_simulated_unsupported_cpu_uses_generic_and_cannot_launch_avx2(self):
+        self.avx2.touch()
+        with patch.object(native, "_supports_avx2", return_value=False), patch.object(native.subprocess, "Popen") as launch:
+            self.assertEqual(native.select_native_bridge(), self.generic)
+            self.assertEqual(native.native_capability(position(), profile(), bridge_path=self.avx2), "cpu_unsupported")
+            result = native.search_native(position(), profile(), bridge_path=self.avx2)
+            self.assertEqual((result.status, result.candidates), ("cpu_unsupported", ()))
+            launch.assert_not_called()
+
+    def test_probe_requires_exact_success_and_fails_closed(self):
+        self.avx2.touch()
+        self.addCleanup(native._supports_avx2.cache_clear)
+        good = b"egaroucid-avx2-supported\r\n"
+        probes = ((0, good, True), (1, good, False), (0, b'{"event":"ready"}\r\n', False))
+        with (
+            patch.object(native.sys, "platform", "win32"),
+            patch.object(native.subprocess, "CREATE_NO_WINDOW", 0, create=True),
+            patch.object(native.subprocess, "run") as run,
+        ):
+            for code, stdout, supported in probes:
+                with self.subTest(code=code, stdout=stdout):
+                    native._supports_avx2.cache_clear()
+                    run.return_value = subprocess.CompletedProcess([], code, stdout)
+                    self.assertEqual(native.select_native_bridge(), self.avx2 if supported else self.generic)
+                    self.assertEqual(run.call_args.args[0], [self.generic, "--supports-avx2"])
+            for error in (FileNotFoundError(), subprocess.TimeoutExpired("probe", 1)):
+                with self.subTest(error=type(error)):
+                    native._supports_avx2.cache_clear()
+                    run.side_effect = error
+                    self.assertEqual(native.select_native_bridge(), self.generic)
+
+
+@unittest.skipUnless(os.environ.get("REVERSI_EX_NATIVE_BRIDGE_TEST") == "1", "needs the pinned bridge builds")
 class PinnedBridgeTest(unittest.TestCase):
+    def test_real_automatic_and_forced_generic_startup_and_candidates(self):
+        supported = native._supports_avx2(BUILD)
+        outcomes = []
+        for force, expected in (("0", AVX2_BRIDGE if supported else BRIDGE), ("1", BRIDGE)):
+            with self.subTest(force=force), patch.dict(os.environ, {"REVERSI_EX_FORCE_GENERIC": force}):
+                self.assertEqual(native.select_native_bridge(), expected)
+                with patch.object(native, "_start_bridge", wraps=native._start_bridge) as start:
+                    self.assertIsNone(native.check_native_startup())
+                    searches = (
+                        (position(WHITE, side=Cell.WHITE), profile(DifficultyId.HARD, budget_ms=4000)),
+                        (position(), profile(DifficultyId.VERY_HARD, budget_ms=4000)),
+                    )
+                    results = []
+                    for board, setting in searches:
+                        result = native.search_native(board, setting)
+                        self.assertEqual((result.status, result.all_candidates), ("complete", True))
+                        self.assertIsNotNone(result.asset_id)
+                        results.append((result.asset_id, result.score, {
+                            item.move: (item.score, item.source) for item in result.candidates
+                        }))
+                    outcomes.append(results)
+                    self.assertEqual([call.args for call in start.call_args_list], [(expected,)] * 3)
+        auto, generic = outcomes
+        self.assertEqual(auto, generic)
+
     def test_real_six_profiles_and_book_provenance(self):
         board = position()
         legal = {move.coordinate for move in legal_moves(board)}

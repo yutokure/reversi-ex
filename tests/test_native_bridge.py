@@ -13,11 +13,15 @@ from threading import Thread
 from time import monotonic
 import unittest
 
+from reversi_ex.ai import native
+
 
 BRIDGE_DIR = Path(__file__).resolve().parents[1] / "native" / "egaroucid_bridge"
 BUILD = BRIDGE_DIR / "build"
 BRIDGE = BUILD / "egaroucid-bridge-generic.exe"
 CONSOLE = BUILD / "egaroucid-console-generic.exe"
+AVX2_BRIDGE = BUILD / "egaroucid-bridge-avx2.exe"
+AVX2_CONSOLE = BUILD / "egaroucid-console-avx2.exe"
 INITIAL = "." * 27 + "WB......BW" + "." * 27
 WHITE_TRANSCRIPT = ("f5", "f6", "e6", "f4", "g6", "d7", "c3")
 WHITE = "..................B........BWW.....BBW......WBB....W............"
@@ -28,10 +32,10 @@ MIXED_BOOK = "...........................WB......WB......WB..................."
 class BridgeProbe:
     """Exercise the local subprocess protocol without introducing an application worker."""
 
-    def __init__(self):
+    def __init__(self, executable):
         self.messages = Queue()
         self.child = subprocess.Popen(
-            [BRIDGE], cwd=BUILD, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            [executable], cwd=BUILD, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             text=True, encoding="utf-8",
         )
         self.reader = Thread(target=self.read_stdout, daemon=True)
@@ -77,9 +81,9 @@ class BridgeProbe:
         return self.child.wait(timeout=5)
 
 
-def console(commands, *options):
+def console(executable, commands, *options):
     run = subprocess.run(
-        [CONSOLE, "-t", "1", *options], input="\n".join([*commands, "quit", ""]),
+        [executable, "-t", "1", *options], input="\n".join([*commands, "quit", ""]),
         cwd=BUILD, encoding="utf-8", capture_output=True, timeout=15, check=True,
     )
     if "[ERROR]" in run.stderr:
@@ -87,9 +91,9 @@ def console(commands, *options):
     return run.stdout.strip()
 
 
-def gtp(commands):
+def gtp(executable, commands):
     stdout = console(
-        [f"{index} {command}" for index, command in enumerate(commands, start=1)],
+        executable, [f"{index} {command}" for index, command in enumerate(commands, start=1)],
         "-gtp", "-nobook",
     )
     replies = {}
@@ -100,6 +104,18 @@ def gtp(commands):
         elif block != "=":  # Unnumbered quit.
             raise AssertionError(f"Unexpected GTP reply: {block!r}")
     return [replies[index] for index in range(1, len(commands) + 1)]
+
+
+def console_hints(executable, commands, *options):
+    # Console's first row is a header. Use its move and score columns.
+    scores = {}
+    for row in console(executable, commands, "-q", "-m", "3", *options).splitlines()[1:]:
+        columns = row.split("|")
+        move, value = columns[3].strip(), int(columns[4])
+        if move in scores:
+            raise AssertionError(f"Duplicate Console hint for {move}")
+        scores[move] = value
+    return scores
 
 
 def gtp_board(response):
@@ -114,33 +130,42 @@ def file_sha(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-@unittest.skipUnless(os.environ.get("REVERSI_EX_NATIVE_BRIDGE_TEST") == "1", "needs the pinned Generic build")
+@unittest.skipUnless(os.environ.get("REVERSI_EX_NATIVE_BRIDGE_TEST") == "1", "needs the pinned bridge builds")
 class NativeBridgeTest(unittest.TestCase):
+    bridge = BRIDGE
+    console = CONSOLE
+    cpu_target = "Generic"
+
     @classmethod
     def setUpClass(cls):
         manifest = json.loads((BUILD / "build-manifest.json").read_text(encoding="utf-8-sig"))
         cls.lock = json.loads((BRIDGE_DIR / "asset-lock.json").read_text(encoding="utf-8"))
         if manifest["upstream_commit"] != cls.lock["upstream"]["commit"]:
             raise AssertionError("Rebuild against the pinned Egaroucid commit")
-        if manifest["cpu_target"] != "Windows x86-64 Generic" or manifest["assets"] != cls.lock["assets"]:
-            raise AssertionError("Rebuild with the pinned Generic build recipe")
+        if manifest["assets"] != cls.lock["assets"]:
+            raise AssertionError("Rebuild with the pinned assets")
+        for cpu, flags in (("Generic", ["-DHAS_NO_AVX2"]), ("AVX2", ["-mavx2", "-mbmi", "-mbmi2", "-mpopcnt"])):
+            build = manifest["variants"][cpu.lower()]
+            if build["cpu_target"] != f"Windows x86-64 {cpu}" or not set(flags) <= set(build["flags"]):
+                raise AssertionError(f"Rebuild with the pinned {cpu} target flags")
         checks = {
             BRIDGE_DIR / "bridge.cpp": manifest["bridge_source_sha256"],
             BRIDGE_DIR / "build.ps1": manifest["bridge_recipe_sha256"],
             BUILD / "upstream-src/engine/common.hpp": manifest["bridge_engine_common_sha256"],
             BRIDGE_DIR / "console_reference.cpp": manifest["console_adapter_sha256"],
-            BRIDGE: manifest["binaries"][BRIDGE.name],
-            CONSOLE: manifest["binaries"][CONSOLE.name],
+            **{path: manifest["binaries"][path.name] for path in (BRIDGE, CONSOLE, AVX2_BRIDGE, AVX2_CONSOLE)},
             **{BUILD / asset: digest for asset, digest in cls.lock["assets"].items()},
         }
         for path, expected in checks.items():
             if file_sha(path) != expected:
                 raise AssertionError(f"Rebuild with the current source and pinned assets: {path}")
+        if cls.cpu_target == "AVX2" and not native._supports_avx2(BUILD):
+            raise unittest.SkipTest("AVX2 target instructions or OS state are unavailable")
 
     def assert_ready(self, probe):
         self.assertEqual(probe.receive(), {
             "event": "ready", "protocol": 2, "engine_id": "egaroucid",
-            "engine_version": self.lock["upstream"]["commit"], "cpu_target": "Generic",
+            "engine_version": self.lock["upstream"]["commit"], "cpu_target": self.cpu_target,
             "levels": [1, 3, 6, 10, 18], "time_iterative": True,
         })
 
@@ -173,7 +198,7 @@ class NativeBridgeTest(unittest.TestCase):
 
     def test_fixed_console_position_search_and_book(self):
         play = [f"play {('black', 'white')[index % 2]} {move}" for index, move in enumerate(WHITE_TRANSCRIPT)]
-        replies = gtp([
+        replies = gtp(self.console, [
             "gogui-rules_legal_moves", *play, "showboard",
             "gogui-rules_legal_moves", "gogui-rules_side_to_move",
         ])
@@ -181,7 +206,7 @@ class NativeBridgeTest(unittest.TestCase):
         white_state, white_legal, white_turn = replies[-3:]
         self.assertEqual(gtp_board(white_state), WHITE)
         self.assertEqual(white_turn, "white")
-        with BridgeProbe() as probe:
+        with BridgeProbe(self.bridge) as probe:
             self.assert_ready(probe)
             for board, turn, expected in ((INITIAL, "B", first), (WHITE, "W", white_legal)):
                 probe.send(op="inspect", job_id=turn, board=board, turn=turn)
@@ -198,8 +223,13 @@ class NativeBridgeTest(unittest.TestCase):
                                      set(white_legal.lower().split()))
                     self.assertEqual({(item["depth"], item["mpc_percent"]) for item in comparison["candidates"]},
                                      {(level, 100)})
+                    if level == 1:
+                        self.assertEqual(
+                            {item["move"]: item["score"]["value"] for item in comparison["candidates"]},
+                            console_hints(self.console, [f"setboard {WHITE} W", "hint 64"], "-nobook", "-l", "1"),
+                        )
                     expected_move, expected_value = console(
-                        [f"setboard {WHITE} W", "go"],
+                        self.console, [f"setboard {WHITE} W", "go"],
                         "-q", "-showvalue", "-m", "3", "-nobook", "-l", str(level),
                     ).split()
                     self.assertEqual(result["move"], expected_move)
@@ -209,14 +239,14 @@ class NativeBridgeTest(unittest.TestCase):
                         "perspective": "side_to_move", "source": "search", "bound": "unreported",
                         "value": int(expected_value),
                     })
-                    after, side = gtp([*play, f"play white {result['move']}", "showboard",
+                    after, side = gtp(self.console, [*play, f"play white {result['move']}", "showboard",
                                        "gogui-rules_side_to_move"])[-2:]
                     self.assertEqual(result["after_board"], gtp_board(after))
                     self.assertEqual((result["after_turn"], side), ("B", "black"))
 
             [book] = self.search(probe, "book", INITIAL, "B", 18)
             expected_move, expected_value = console(
-                ["go"], "-q", "-showvalue", "-m", "3", "-l", "18",
+                self.console, ["go"], "-q", "-showvalue", "-m", "3", "-l", "18",
             ).split()
             # The reference may choose any symmetric opening book move.
             self.assertIn(expected_move, first.lower().split())
@@ -225,6 +255,10 @@ class NativeBridgeTest(unittest.TestCase):
             self.assertEqual(book["score"]["source"], "book")
             self.assertEqual((book["depth"], book["mpc_percent"]), (None, None))
             self.assertTrue(all(item["score"]["source"] == "book" for item in book["candidates"]))
+            self.assertEqual(
+                {item["move"]: item["score"]["value"] for item in book["candidates"]},
+                console_hints(self.console, ["hint 4"], "-l", "18"),
+            )
             self.assertTrue(any(len(item["pv"]) > 1 for item in book["candidates"]))
             [master_book] = self.search(probe, "master-book", INITIAL, "B", None)
             self.assertEqual(master_book["score"], book["score"])
@@ -244,7 +278,7 @@ class NativeBridgeTest(unittest.TestCase):
             ({"board": ".B" + "W" * 62}, "pass_required"),
             ({"board": "B" * 63 + "."}, "terminal_position"),
         ]
-        with BridgeProbe() as probe:
+        with BridgeProbe(self.bridge) as probe:
             self.assert_ready(probe)
             probe.child.stdin.write("{malformed\n")
             probe.child.stdin.flush()
@@ -260,13 +294,13 @@ class NativeBridgeTest(unittest.TestCase):
             self.assertEqual(probe.shutdown(), 0)
 
     def test_book_accuracy_zero_compares_outside_matches(self):
-        with BridgeProbe() as probe:
+        with BridgeProbe(self.bridge) as probe:
             self.assert_ready(probe)
             shallow, result = self.search(probe, "mixed", MIXED_BOOK, "B", 18, budget_ms=9000)
             self.assertTrue(shallow["preliminary"])
             self.assertFalse(result["preliminary"])
             expected_move, expected_value = console(
-                [f"setboard {MIXED_BOOK} B", "go"], "-q", "-showvalue", "-m", "3", "-l", "18",
+                self.console, [f"setboard {MIXED_BOOK} B", "go"], "-q", "-showvalue", "-m", "3", "-l", "18",
             ).split()
             self.assertEqual((result["move"], result["score"]["value"]), (expected_move, int(expected_value)))
             self.assertEqual(result["score"]["source"], "book")
@@ -275,7 +309,7 @@ class NativeBridgeTest(unittest.TestCase):
             self.assertEqual({(item["depth"], item["mpc_percent"]) for item in outside}, {(18, 74)})
 
     def test_level18_deadline_preserves_a_shallow_comparison(self):
-        with BridgeProbe() as probe:
+        with BridgeProbe(self.bridge) as probe:
             self.assert_ready(probe)
             stages = self.search(probe, "capped", SLOW, "W", 18, budget_ms=250, status="timeout")
             self.assertTrue(stages[0]["preliminary"])
@@ -292,7 +326,7 @@ class NativeBridgeTest(unittest.TestCase):
             for code, add_assets in stages:
                 with self.subTest(code=code):
                     run = subprocess.run(
-                        [BRIDGE], cwd=directory, input="", capture_output=True,
+                        [self.bridge], cwd=directory, input="", capture_output=True,
                         encoding="utf-8", timeout=10, check=False,
                     )
                     self.assertNotEqual(run.returncode, 0)
@@ -302,7 +336,7 @@ class NativeBridgeTest(unittest.TestCase):
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(BUILD / asset, destination)
             run = subprocess.run(
-                [BRIDGE], cwd=directory, input='{"op":"prepare","job_id":"book","book":true}\n',
+                [self.bridge], cwd=directory, input='{"op":"prepare","job_id":"book","book":true}\n',
                 capture_output=True, encoding="utf-8", timeout=10, check=True,
             )
             ready, missing = [json.loads(line) for line in run.stdout.splitlines()]
@@ -310,7 +344,7 @@ class NativeBridgeTest(unittest.TestCase):
             self.assertEqual(missing, {"event": "error", "job_id": "book", "code": "book_initialization_failed"})
 
     def test_master_deadline_cooperative_cancel_and_tt_isolation(self):
-        with BridgeProbe() as probe:
+        with BridgeProbe(self.bridge) as probe:
             self.assert_ready(probe)
             baseline = self.search(probe, "baseline", SLOW, "W", 3)[-1]
             iterations = self.search(probe, "deadline", SLOW, "W", None, budget_ms=700, status="timeout")
@@ -338,6 +372,12 @@ class NativeBridgeTest(unittest.TestCase):
             recovered = self.search(probe, "after", SLOW, "W", 3)[-1]
             self.assertEqual(recovered, baseline | {"job_id": "after"})
             self.assertEqual(probe.shutdown(), 0)
+
+
+class Avx2NativeBridgeTest(NativeBridgeTest):
+    bridge = AVX2_BRIDGE
+    console = AVX2_CONSOLE
+    cpu_target = "AVX2"
 
 
 if __name__ == "__main__":

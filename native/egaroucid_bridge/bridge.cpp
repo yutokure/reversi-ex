@@ -9,11 +9,19 @@
 #include <string_view>
 #include <thread>
 
+#ifdef HAS_NO_AVX2
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 #include "console/lib/json.hpp"
 #include "engine/engine_all.hpp"
 
-#ifndef HAS_NO_AVX2
-#error This build is the Windows x64 Generic bridge.
+#if !defined(_WIN64) || !defined(__x86_64__)
+#error The bridge targets Windows x86-64.
+#endif
+#if !defined(HAS_NO_AVX2) && !(defined(__AVX2__) && defined(__BMI__) && defined(__BMI2__) && defined(__POPCNT__))
+#error The SIMD bridge requires the AVX2, BMI, BMI2, and POPCNT compiler flags.
 #endif
 
 namespace {
@@ -23,6 +31,22 @@ using namespace std::chrono_literals;
 constexpr int levels[] = {1, 3, 6, 10, 18};
 constexpr int max_pv_length = 12;
 constexpr char engine_version[] = "0c1b84ef12829b68b6d178deb35e2630e7ab5a18";
+#ifdef HAS_NO_AVX2
+constexpr char cpu_target[] = "Generic";
+
+bool supports_avx2() {
+    // Windows checks usable AVX2, including OS support for the AVX register state.
+    // GCC's -mavx2 also allows the earlier SSE extensions listed here.
+    return IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)
+        && __builtin_cpu_supports("avx2")
+        && __builtin_cpu_supports("sse3") && __builtin_cpu_supports("ssse3")
+        && __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("sse4.2")
+        && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2")
+        && __builtin_cpu_supports("popcnt");
+}
+#else
+constexpr char cpu_target[] = "AVX2";
+#endif
 std::mutex output_mutex;
 
 void send(const json& message) {
@@ -414,6 +438,15 @@ bool supported_level(const json& level) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef HAS_NO_AVX2
+    if (argc == 2 && std::string_view(argv[1]) == "--supports-avx2") {
+        if (!supports_avx2()) {
+            return 1;
+        }
+        std::cout << "egaroucid-avx2-supported\n";
+        return 0;
+    }
+#endif
     std::string line;
     if (argc == 2 && std::string_view(argv[1]) == "--verify-assets") {
         send({{"event", "verify_assets"}, {"protocol", 2}, {"engine_version", engine_version}});
@@ -431,7 +464,7 @@ int main(int argc, char** argv) {
     }
     send({{"event", "ready"}, {"protocol", 2}, {"engine_id", "egaroucid"},
           {"engine_version", engine_version},
-          {"cpu_target", "Generic"}, {"levels", levels}, {"time_iterative", true}});
+          {"cpu_target", cpu_target}, {"levels", levels}, {"time_iterative", true}});
     bool book_loaded = false;
     bool searched = false;
     std::unique_ptr<Job> job;

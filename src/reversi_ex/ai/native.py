@@ -1,8 +1,9 @@
-"""Run one search through the pinned Egaroucid Generic JSON Lines bridge."""
+"""Select and run the pinned Egaroucid JSON Lines bridge."""
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from hashlib import sha256
 import json
 import os
@@ -18,13 +19,16 @@ from uuid import uuid4
 
 from ..domain.board import Cell, Coordinate, Position, Victory
 from ..domain.rules import IllegalMove, apply_move, legal_moves, resolve_turn
-from .profiles import EngineId, EngineProfile
+from .profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
 from .result import Candidate, EngineResult
 
 
 _NATIVE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[3])) / "native" / "egaroucid_bridge"
-_BRIDGE_PATH = _NATIVE_DIR / "build" / "egaroucid-bridge-generic.exe"
 _ASSET_LOCK_PATH = _NATIVE_DIR / "asset-lock.json"
+_GENERIC_EXE = "egaroucid-bridge-generic.exe"
+_AVX2_EXE = "egaroucid-bridge-avx2.exe"
+_FORCE_GENERIC = "REVERSI_EX_FORCE_GENERIC"
+_CPU_PROBE_TIMEOUT = 1.0
 _VERIFY_ASSETS = "--verify-assets"
 _BASE_ASSETS = (
     ("resources/hash/hash25.eghs", "hash_initialization_failed"),
@@ -89,7 +93,34 @@ def _status(position: Position, status: str) -> EngineResult:
     )
 
 
+@lru_cache(maxsize=4)
+def _supports_avx2(directory: Path) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        probe = subprocess.run(
+            [directory / _GENERIC_EXE, "--supports-avx2"], cwd=directory, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=_CPU_PROBE_TIMEOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    # An older Generic bridge can exit successfully after greeting and seeing EOF.
+    return probe.returncode == 0 and probe.stdout.strip() == b"egaroucid-avx2-supported"
+
+
+def select_native_bridge() -> Path:
+    """Find the bridge in the source or frozen layout, with Generic as the baseline."""
+    directory = _NATIVE_DIR / "build"
+    optimized = directory / _AVX2_EXE
+    if os.environ.get(_FORCE_GENERIC) != "1" and optimized.is_file() and _supports_avx2(directory):
+        return optimized
+    return directory / _GENERIC_EXE
+
+
 def _start_bridge(path: Path) -> subprocess.Popen[bytes]:
+    if path.name.lower() == _AVX2_EXE and path.is_file() and not _supports_avx2(path.parent):
+        raise _BridgeFailure("cpu_unsupported")
     try:
         return subprocess.Popen(
             [path, _VERIFY_ASSETS], cwd=path.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -265,12 +296,7 @@ def _send(child: subprocess.Popen[bytes], payload: dict) -> None:
         raise _exit_failure(child) from exc
 
 
-def _reap(child: subprocess.Popen[bytes], job_id: str | None, done: bool) -> None:
-    if job_id is not None and not done and child.poll() is None:
-        try:
-            _send(child, {"op": "cancel", "job_id": job_id})
-        except _BridgeFailure:
-            pass
+def _reap(child: subprocess.Popen[bytes]) -> None:
     assert child.stdin is not None
     try:
         child.stdin.close()
@@ -283,7 +309,22 @@ def _reap(child: subprocess.Popen[bytes], job_id: str | None, done: bool) -> Non
         child.wait()
 
 
-def _validate_ready(message: dict, profile: EngineProfile) -> None:
+@contextmanager
+def _bridge_process(path: Path) -> Iterator[tuple[subprocess.Popen[bytes], SimpleQueue[tuple[float, bytes]]]]:
+    with _start_bridge(path) as child:
+        assert child.stdout is not None
+        inbox = SimpleQueue()
+        reader = Thread(target=_read_stdout, args=(child.stdout, inbox), daemon=True)
+        try:
+            reader.start()
+            yield child, inbox
+        finally:
+            _reap(child)
+            if reader.ident is not None:
+                reader.join()
+
+
+def _validate_ready(message: dict, profile: EngineProfile, cpu_target: str) -> None:
     if message.get("event") == "error" and "job_id" in message and message["job_id"] is None:
         code = message.get("code")
         if code in _INITIALIZATION_ERRORS:
@@ -294,7 +335,7 @@ def _validate_ready(message: dict, profile: EngineProfile) -> None:
         or type(message.get("protocol")) is not int
         or message["protocol"] != 2
         or message.get("engine_id") != EngineId.EGAROUCID
-        or message.get("cpu_target") != "Generic"
+        or message.get("cpu_target") != cpu_target
         or not isinstance(levels, list)
         or any(type(level) is not int for level in levels)
         or type(message.get("time_iterative")) is not bool
@@ -311,11 +352,12 @@ def _validate_ready(message: dict, profile: EngineProfile) -> None:
 
 def _initialize_bridge(
     child: subprocess.Popen[bytes], inbox: SimpleQueue[tuple[float, bytes]], deadline: float,
-    cancelled: Callable[[], bool], profile: EngineProfile, root: Path,
+    cancelled: Callable[[], bool], profile: EngineProfile, path: Path,
 ) -> dict[str, str] | None:
+    cpu_target = "AVX2" if path.name.lower() == _AVX2_EXE else "Generic"
     message = _receive(child, inbox, deadline, cancelled, "startup_timeout")
     if message.get("event") != "verify_assets":
-        _validate_ready(message, profile)
+        _validate_ready(message, profile, cpu_target)
         if _VERIFY_ASSETS in child.args:
             raise _BridgeFailure("protocol_error")
         # A directly injected JSON Lines test child can use the base protocol.
@@ -325,11 +367,30 @@ def _initialize_bridge(
     if message.get("engine_version") != profile.engine_version:
         raise _BridgeFailure("engine_version_mismatch")
     assets = _asset_lock(profile.engine_version)
-    with _verified_assets(root, assets, _BASE_ASSETS,
+    with _verified_assets(path.parent, assets, _BASE_ASSETS,
                           lambda: _check_deadline(cancelled, deadline, "startup_timeout")):
         _send(child, {"op": "initialize"})
-        _validate_ready(_receive(child, inbox, deadline, cancelled, "startup_timeout"), profile)
+        _validate_ready(_receive(child, inbox, deadline, cancelled, "startup_timeout"), profile, cpu_target)
     return assets
+
+
+def check_native_startup(bridge_path: str | Path | None = None) -> str | None:
+    """Check the selected target, engine initialization, and packaged assets without searching."""
+    path = _path(bridge_path)
+    profile = resolve_profile(EngineId.EGAROUCID, DifficultyId.VERY_EASY)
+    deadline = monotonic() + _STARTUP_TIMEOUT
+    cancelled = lambda: False
+    try:
+        with _bridge_process(path) as (child, inbox):
+            assets = _initialize_bridge(child, inbox, deadline, cancelled, profile, path)
+            if assets is None:
+                raise _BridgeFailure("protocol_error")
+            with _verified_assets(path.parent, assets, _BOOK_ASSETS,
+                                  lambda: _check_deadline(cancelled, deadline, "startup_timeout")):
+                pass
+    except _BridgeFailure as exc:
+        return exc.status
+    return None
 
 
 def _check_job(message: dict, job_id: str) -> None:
@@ -517,14 +578,10 @@ def _run_search(
     job_id = None
     try:
         startup_started = monotonic()
-        with _start_bridge(path) as child:
-            assert child.stdout is not None
-            inbox = SimpleQueue()
-            reader = Thread(target=_read_stdout, args=(child.stdout, inbox), daemon=True)
+        with _bridge_process(path) as (child, inbox):
             try:
-                reader.start()
                 assets = _initialize_bridge(child, inbox, startup_started + _STARTUP_TIMEOUT,
-                                            cancelled, profile, path.parent)
+                                            cancelled, profile, path)
 
                 # The one-time engine startup has a separate watchdog. Charge
                 # all job work, including Python preflight and optional book load.
@@ -585,9 +642,11 @@ def _run_search(
                     _check_progress(latest, current)
                     latest = replace(current, asset_id=asset_id)
             finally:
-                _reap(child, job_id, done)
-                if reader.ident is not None:
-                    reader.join()
+                if job_id is not None and not done and child.poll() is None:
+                    try:
+                        _send(child, {"op": "cancel", "job_id": job_id})
+                    except _BridgeFailure:
+                        pass
     except _BridgeFailure as exc:
         if cancelled():
             return _status(original, "cancelled")
@@ -637,7 +696,7 @@ def _search_reason(position: Position, profile: EngineProfile, scoring_id: str |
 
 
 def _path(bridge_path: str | Path | None) -> Path:
-    return Path(bridge_path).absolute() if bridge_path is not None else _BRIDGE_PATH
+    return Path(bridge_path).absolute() if bridge_path is not None else select_native_bridge()
 
 
 def native_capability(
@@ -658,7 +717,12 @@ def native_capability(
     reason = _search_reason(position, profile, scoring_id)
     if reason is not None:
         return reason
-    return None if _path(bridge_path).is_file() else "bridge_missing"
+    path = _path(bridge_path)
+    if not path.is_file():
+        return "bridge_missing"
+    if path.name.lower() == _AVX2_EXE and not _supports_avx2(path.parent):
+        return "cpu_unsupported"
+    return None
 
 
 def search_native(

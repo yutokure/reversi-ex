@@ -6,11 +6,13 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
+from logging import getLogger
 from pathlib import Path
 from secrets import randbits
 
 import pygame
 
+from reversi_ex.ai.native import check_native_startup, select_native_bridge
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
 from reversi_ex.ai.runtime import SearchReply, SearchRequest, SearchRuntime
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
@@ -81,13 +83,6 @@ def data_directory() -> Path:
     if root := os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_DATA_HOME"):
         return Path(root) / "ReversiEX"
     return Path.home() / ".local" / "share" / "ReversiEX"
-
-
-def _frozen_bridge() -> Path | None:
-    root = getattr(sys, "_MEIPASS", None)
-    if root is None:
-        return None
-    return Path(root) / "native" / "egaroucid_bridge" / "build" / "egaroucid-bridge-generic.exe"
 
 
 _ARROWS = {pygame.K_LEFT: (-1, 0), pygame.K_RIGHT: (1, 0), pygame.K_UP: (0, -1), pygame.K_DOWN: (0, 1)}
@@ -1453,7 +1448,10 @@ def run_game() -> int:
         os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")
     pygame.display.init()
     pygame.font.init()
-    runtime = SearchRuntime(bridge_path=_frozen_bridge())
+    bridge = select_native_bridge()
+    if status := check_native_startup(bridge):
+        getLogger(__name__).warning("Egaroucid startup check failed for %s (%s)", bridge.name, status)
+    runtime = SearchRuntime(bridge_path=bridge)
     dungeon = DungeonRuntime()
     try:
         window = pygame.display.set_mode(CANVAS_SIZE, pygame.RESIZABLE)

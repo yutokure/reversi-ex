@@ -1,6 +1,6 @@
-# RX10 Egaroucid ブリッジ
+# Egaroucid ブリッジ
 
-固定版 `console_v7.8.2` (`0c1b84ef12829b68b6d178deb35e2630e7ab5a18`) の評価、book、探索を Windows x64 Generic の子プロセスから使う。照合用の Console は固定版のヘッダーから別にビルドする。Console のアダプターは Windows の日本語パスで資産を開けるよう、モジュールのパス取得を作業ディレクトリ基準にしている。
+固定版 `console_v7.8.2` (`0c1b84ef12829b68b6d178deb35e2630e7ab5a18`) の評価、book、探索を Windows x64 の Generic または AVX2 子プロセスから使う。照合用の Console は各ターゲットについて固定版のヘッダーからビルドする。Console のアダプターは Windows の日本語パスで資産を開けるよう、モジュールのパス取得を作業ディレクトリ基準にしている。
 
 ## ビルドと実機テスト
 
@@ -15,13 +15,27 @@ $env:REVERSI_EX_NATIVE_BRIDGE_TEST = '1'
 & ./.venv/Scripts/python.exe -B -m unittest discover -s tests -p 'test_egaroucid_adapter.py' -v
 ```
 
-ビルドは参照先コミットと `src/` の差分を確認し、評価、終盤手順評価、book、hash25 の SHA-256 を [資産ロック](asset-lock.json) と照合する。書込先は Git 対象外の `build/`。二つの EXE、参照元から複製したエンジンヘッダー、約73 MBの資産、`build-manifest.json` が入る。生成した manifest はコンパイラ、CPU ターゲット、ビルド手順とソース、適用後のヘッダー、資産と EXE の SHA-256 を記録する。両 EXE の作業ディレクトリは `build/`。エンジンとブリッジのソースは GPL-3.0-or-later。配布時には対応ソースと通知を揃え、評価・book 資産の再配布条件を確認する。 [固定版ソース](https://github.com/Nyanyan/Egaroucid/tree/0c1b84ef12829b68b6d178deb35e2630e7ab5a18)
+ビルドは参照先コミットと `src/` の差分を確認し、評価、終盤手順評価、book、hash25 の SHA-256 を [資産ロック](asset-lock.json) と照合する。Git 対象外の `build/` に次のファイルを生成する。
 
-Windows の凍結版はブリッジ、資産、`asset-lock.json` を同梱する。ブリッジをビルドした後に `& ./tools/build-windows.ps1` でパッケージを作り直す。統合時に `protocol_error` が出たら、ローカルビルドと `dist/ReversiEX/_internal/native/egaroucid_bridge/build/egaroucid-bridge-generic.exe` の `Get-FileHash` を比較する。現行の Python アダプターは資産照合の起動ハンドシェイクを要求する。
+- `egaroucid-bridge-generic.exe` と `egaroucid-bridge-avx2.exe`
+- 照合用の `egaroucid-console-generic.exe` と `egaroucid-console-avx2.exe`
+- 共有の `resources/`、ブリッジ用の `upstream-src/engine/`、ビルド記録の `build-manifest.json`
+
+manifest の `variants` はターゲット別のフラグを記録する。`binaries` は4つの EXE の SHA-256 を記録し、コンパイラ、参照コミット、レシピ、ソース、変更後のヘッダーおよび資産の照合情報も同じ manifest に含める。固定版コミットの時刻を `SOURCE_DATE_EPOCH` に使い、リンク時の PE タイムスタンプを固定する。
+
+Windows の凍結版用には `native/egaroucid_bridge/build/` に両ブリッジと `resources/`、その一階層上に `asset-lock.json` を置く。ブリッジと照合用 Console の作業ディレクトリは `build/`。エンジンとブリッジのソースは GPL-3.0-or-later。配布時には対応ソースと通知を揃え、評価・book 資産の再配布条件を確認する。 [固定版ソース](https://github.com/Nyanyan/Egaroucid/tree/0c1b84ef12829b68b6d178deb35e2630e7ab5a18)
+
+## CPU 選択と起動時の自己点検
+
+Generic は `-march=x86-64 -DHAS_NO_AVX2`。AVX2 は同じ x86-64 基準に `-mavx2 -mbmi -mbmi2 -mpopcnt` を加える。固定版の SIMD ではビット走査に BMI、ビット散布・抽出に BMI2、石数の計算に POPCNT を使う。 [固定版の設定](https://github.com/Nyanyan/Egaroucid/blob/0c1b84ef12829b68b6d178deb35e2630e7ab5a18/src/engine/setting.hpp) [固定版の SIMD ビット演算](https://github.com/Nyanyan/Egaroucid/blob/0c1b84ef12829b68b6d178deb35e2630e7ab5a18/src/engine/bit_simd.hpp)
+
+アプリは AVX2 版があり、Generic の `--supports-avx2` が成功した場合に AVX2 を選ぶ。この検査は Windows の AVX2 利用可否と GCC が認識した AVX2、SSE3／SSSE3／SSE4.1／SSE4.2、BMI／BMI2、POPCNT を確認する。検査で確認できない場合は Generic を選ぶ。起動するシェルで `$env:REVERSI_EX_FORCE_GENERIC = '1'` にすると Generic を明示的に選べる。 [Windows API](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocessorfeaturepresent) [GCC の CPU 機能検出](https://gcc.gnu.org/onlinedocs/gcc/x86-Built-in-Functions.html)
+
+選択後にそのブリッジを起動し、固定版と CPU ターゲットの通知、評価・hash の照合と初期化、book の SHA-256 を確認して子を回収する。探索時にも通常の資産照合を行い、book を使う要求で book を読み込む。初期化エラーは起動時の診断と利用時の状態コードに反映される。
 
 ## JSON Lines v2
 
-stdin と stdout は UTF-8。1 行ごとに 1 JSON オブジェクトを送り、通知は即時 flush する。診断は stderr。起動時に eval と hash25 を読み込み、固定 SHA、Generic、レベル一覧と時間探索の対応を `ready` で通知する。book は `prepare` を要求したジョブだけが読み込む。初期化と book のエラーには個別の `code` がある。
+stdin と stdout は UTF-8。1 行ごとに 1 JSON オブジェクトを送り、通知は即時 flush する。診断は stderr。起動時に eval と hash25 を読み込み、固定 SHA、CPU ターゲット（`Generic` または `AVX2`）、レベル一覧と時間探索の対応を `ready` で通知する。book は `prepare` を要求したジョブだけが読み込む。初期化と book のエラーには個別の `code` がある。
 
 Python は `--verify-assets` を渡して起動し、`verify_assets` を受けてから eval、終盤手順評価、hash25 を資産ロックと照合する。`initialize` から `ready` まで Windows 上で読み込み中のファイルの書き込みと置換を防ぐ。book 有効時は `prepare` から `prepared` まで同様に照合し、探索の残予算を使う。ハッシュ照合はプロセス内でファイル識別子・サイズ・時刻が一致する間再利用する。探索結果の `asset_id` は照合・読込済みの相対パスと SHA-256 の辞書をキー順のコンパクト JSON にし、その SHA-256 に `sha256:` を付けた値。book 有効時だけ book が辞書に入る。資産照合の失敗は hash・eval・book ごとの初期化エラーを返す。引数なしの直接ブリッジ起動は従来どおり `ready` から始まる。
 
