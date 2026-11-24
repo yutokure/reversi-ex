@@ -13,7 +13,7 @@ from typing import Literal
 import pygame
 
 from reversi_ex.ai.native import check_native_installation
-from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile
+from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile, set_ex_experiment
 from reversi_ex.ai.runtime import SearchReply, SearchRequest, SearchRuntime, capability_reason
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
 from reversi_ex.application.dungeon import DungeonReply, DungeonRequest, DungeonRuntime
@@ -377,13 +377,13 @@ class GameUI:
     def heading(self) -> str:
         t = self.skin.language
         if self.in_study:
-            return t("局面研究", "Position study")
+            return t("局面研究", "Study")
         if self.display.result is not None:
             return t("対局結果", "Match result")
         if not self.session.at_latest:
-            return t("棋譜を閲覧中", "Reviewing the record")
+            return t("棋譜を閲覧中", "Move history")
         color = color_label(self.skin, self.display.position.side_to_move)
-        return t(f"{color}の手番", f"{color} to move")
+        return t(f"{color}の手番", f"{color} turn")
 
     def owner(self, color: Color) -> str:
         t = self.skin.language
@@ -817,6 +817,11 @@ class GameUI:
         profile, target = self.picker
         if profile.difficulty_id is DifficultyId.MASTER and budget_ms in master_ms_options(profile.engine_id):
             self.picker = replace(profile, budget_ms=budget_ms), target
+
+    def pick_ex_experiment(self, enabled: bool) -> None:
+        if self.picker is not None:
+            profile, target = self.picker
+            self.picker = set_ex_experiment(profile, enabled), target
 
     def _profile_position(self) -> Position | None:
         dialog = self.settings

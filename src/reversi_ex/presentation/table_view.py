@@ -4,7 +4,7 @@ from collections.abc import Iterable
 
 import pygame
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile
+from reversi_ex.ai.profiles import EX_EXPERIMENTAL_VERSION, DifficultyId, EngineId, EngineProfile
 from reversi_ex.ai.result import EngineResult
 from reversi_ex.domain import Cell, Color, Position, count_discs
 
@@ -15,7 +15,7 @@ from .widgets import Skin, panel
 BOARD_AREA = pygame.Rect(92, 114, 576, 550)
 WIDE_BOARD_AREA = pygame.Rect(210, 170, 860, 494)
 MINIMAP_AREA = pygame.Rect(43, 679, 75, 43)
-WIDE_MINIMAP_AREA = pygame.Rect(63, 644, 90, 69)
+WIDE_MINIMAP_AREA = pygame.Rect(63, 614, 90, 69)
 SIDE = (723, 100, 505, 618)
 SIDE_LEFT = 744
 SIDE_RIGHT = 1207
@@ -28,7 +28,8 @@ def color_label(skin: Skin, color: Color) -> str:
 
 
 def profile_label(profile: EngineProfile) -> str:
-    return f"{ENGINE_LABELS[profile.engine_id]}  /  {DIFFICULTY_LABELS[profile.difficulty_id]}"
+    engine = "EX v5" if profile.engine_version == EX_EXPERIMENTAL_VERSION else ENGINE_LABELS[profile.engine_id]
+    return f"{engine}  /  {DIFFICULTY_LABELS[profile.difficulty_id]}"
 
 
 def outcome_label(skin: Skin, score: int) -> str:
@@ -89,9 +90,13 @@ def draw_compact_scores(surface: pygame.Surface, skin: Skin, position: Position,
             pygame.draw.rect(surface, palette.ACCENT, rect, width=1, border_radius=14)
         draw_stone(surface, color, 10, (x + 17, 119))
         number = str(count)
-        label_width = 96 - skin.font(19, True).size(number)[0]
-        skin.text(surface, color_label(skin, color), (x + 31, 118), size=14, align="midleft", width=label_width)
-        skin.text(surface, number, (x + 133, 118), size=19, bold=True, align="midright")
+        number_size = 17 if count >= 1000 else 19
+        label_width = 96 - skin.font(number_size, True).size(number)[0]
+        label = color_label(skin, color)
+        if skin.font(14, False).size(label)[0] > label_width and skin.language_id == "en":
+            label = label[0]
+        skin.text(surface, label, (x + 31, 118), size=14, align="midleft", width=label_width)
+        skin.text(surface, number, (x + 133, 118), size=number_size, bold=True, align="midright")
 
 
 def draw_recent(

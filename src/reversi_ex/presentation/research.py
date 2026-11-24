@@ -9,7 +9,9 @@ from typing import Literal
 
 import pygame
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile
+from reversi_ex.ai.profiles import (
+    EX_EXPERIMENTAL_VERSION, DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile, set_ex_experiment,
+)
 from reversi_ex.ai.result import Candidate, EngineResult
 from reversi_ex.ai.runtime import SearchRuntime, capability_reason
 from reversi_ex.analysis import StudyAnalysis
@@ -30,7 +32,7 @@ from reversi_ex.study.standard import (
 from . import palette
 from .board_view import BoardGeometry, draw_board, square_name
 from .editor_fields import EditorField, position_text_input
-from .profile_controls import draw_profile_choices, profile_description
+from .profile_controls import draw_ex_experiment, draw_profile_choices, profile_description
 from .research_graph import draw_graph, move_numbers
 from .research_library import ResearchLibraryView
 from .table_view import DIFFICULTY_LABELS, ENGINE_LABELS, color_label, evaluation_label, outcome_label
@@ -61,6 +63,8 @@ _TERMS = {
     "ex_pt_v3_least": ("EX v3 少数勝利", "EX v3 fewest-discs"),
     "ex_pt_v4_most": ("EX v4 多数勝利", "EX v4 most-discs"),
     "ex_pt_v4_least": ("EX v4 少数勝利", "EX v4 fewest-discs"),
+    "ex_pt_v5_most": ("EX v5 多数勝利", "EX v5 most-discs"),
+    "ex_pt_v5_least": ("EX v5 少数勝利", "EX v5 fewest-discs"),
     "rules": ("ルール", "Rules"), "book": ("定石帳", "Book"), "search": ("探索", "Search"),
     "tt": ("置換表", "Transposition table"),
     "partial": ("完了済みの途中結果", "Completed checkpoint"),
@@ -782,7 +786,7 @@ class ResearchPanel:
         alternate = resolve_profile(EngineId.EGAROUCID, profile.difficulty_id)
         scoring = self.document.analysis_config.scoring_id
         reason = capability_reason(node.position, alternate, scoring if scoring == "actual_discs" else None)
-        bounds = pygame.Rect(310, 139, 660, 522)
+        bounds = pygame.Rect(310, 101, 660, 598)
         dialog_panel(surface, skin, bounds, identifier="research-profile")
         area = bounds.inflate(-44, -36)
         title = _take_row(area, skin.font(23, True).get_linesize(), gap=12)
@@ -813,11 +817,19 @@ class ResearchPanel:
             self._button_row(surface, skin, row, (
                 ("book", t("定石帳を使う", "Use opening book"), self._toggle_book),
             ), selected="book" if profile.book_enabled else None)
+        if profile.engine_id is EngineId.EX and profile.difficulty_id in (DifficultyId.VERY_HARD, DifficultyId.MASTER):
+            draw_ex_experiment(
+                surface, skin, _take_row(area, 38), profile,
+                lambda enabled: self._set_profile(set_ex_experiment(profile, enabled)), key_prefix="research-picker-",
+            )
         result, _ = self._candidate_data()
         asset = (result.asset_id if result is not None else None)
         if asset is None and result is not None and profile.engine_id is EngineId.EX:
             asset = "builtin"
-        identity = t(f"エンジン {profile.engine_version}", f"Engine {profile.engine_version}")
+        version = profile.engine_version
+        if result is not None and result.backend:
+            version += f" · {result.backend}"
+        identity = t(f"エンジン {version}", f"Engine {version}")
         skin.paragraph(surface, f"{identity}\n{_asset_label(skin, asset)}", _take_row(area, 65), size=13)
         skin.button(surface, "research-profile-close", t("完了", "Done"),
                     (bounds.right - 155, bounds.bottom - 53, 133, 35),
@@ -837,8 +849,9 @@ class ResearchPanel:
         switch = (profile.engine_id is EngineId.EGAROUCID and reply is not None
                   and reply.status not in ("complete", "partial", "cancelled", "preempted")
                   and (reply.result is None or reply.result.score is None))
+        engine = "EX v5" if profile.engine_version == EX_EXPERIMENTAL_VERSION else ENGINE_LABELS[profile.engine_id]
         self._button_row(surface, skin, first, (
-            ("engine", t("EXに変更", "Use EX") if switch else ENGINE_LABELS[profile.engine_id],
+            ("engine", t("EXに変更", "Use EX") if switch else engine,
              self.switch_analysis_to_ex if switch else self._activate_profile),
             ("difficulty", _difficulty(skin, profile.difficulty_id), self._activate_profile),
             ("current", t("局面停止", "Stop now") if self.analysis.current_pending else t("局面解析", "Analyze"),

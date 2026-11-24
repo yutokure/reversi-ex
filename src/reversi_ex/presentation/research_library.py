@@ -61,7 +61,7 @@ class ResearchLibraryView:
         width = (area.width - 5) // 2
         skin.button(
             surface, "research-library-view", t("研究一覧", "Saved studies") if self._details
-            else t("研究の情報を編集", "Edit study details"),
+            else t("研究の情報を編集", "Study details"),
             (area.x, area.y + 33, width, 28), lambda: self._toggle_details(finish_edit),
         )
         skin.button(surface, "research-library-save", t("研究を保存", "Save study"),
@@ -152,7 +152,7 @@ class ResearchLibraryView:
             )
             skin.text(surface, _row_details(entry, skin), (area.x + 4, y + 26), size=13,
                       color=palette.TEXT_MUTED, width=area.width - 8)
-        skin.button(surface, "research-library-prev", t("前", "Previous"), (area.x, area.y + 328, 85, 28),
+        skin.button(surface, "research-library-prev", t("前", "Back"), (area.x, area.y + 328, 85, 28),
                     lambda: self._change_page(-1), enabled=self._page > 0)
         skin.button(surface, "research-library-next", t("次", "Next"), (area.right - 85, area.y + 328, 85, 28),
                     lambda: self._change_page(1), enabled=start + per_page < count)

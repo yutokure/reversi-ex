@@ -387,7 +387,7 @@ class HomeLibrary:
         elif entry.kind == "study":
             buttons.append(("files", t("入出力", "File tools"), lambda: game.open_home_study(entry.key, files=True), True))
         else:
-            buttons.append(("study", t("局面を研究", "Study"), lambda: game.study_library_board(entry.key), True))
+            buttons.append(("study-board", t("局面を研究", "Study"), lambda: game.study_library_board(entry.key), True))
         buttons.append(("export", t("盤面を書出", "Export"), lambda: self._export_board(skin),
                         self._position is not None))
         if entry.kind != "match":

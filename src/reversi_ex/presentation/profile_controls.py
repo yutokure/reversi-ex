@@ -4,7 +4,9 @@ from collections.abc import Callable
 
 import pygame
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, resolve_profile
+from reversi_ex.ai.profiles import (
+    EX_EXPERIMENTAL_VERSION, DifficultyId, EngineId, EngineProfile, resolve_profile, supports_ex_experiment,
+)
 
 from .table_view import DIFFICULTY_LABELS, ENGINE_LABELS
 from .widgets import Skin, distribute
@@ -44,3 +46,18 @@ def profile_description(skin: Skin, profile: EngineProfile) -> str:
                   else t("標準盤向けの専用評価を使います。", "Uses an evaluation tuned for standard boards."))
     budget = f"{profile.budget_ms / 1000:g}"
     return f"{scope} {detail} " + t(f"思考上限 {budget}秒。", f"Time limit {budget}s.")
+
+
+def draw_ex_experiment(
+    surface: pygame.Surface, skin: Skin, area: pygame.Rect, profile: EngineProfile,
+    change: Callable[[bool], None], *, key_prefix: str = "",
+) -> None:
+    if not supports_ex_experiment(profile):
+        return
+    t = skin.language
+    enabled = profile.engine_version == EX_EXPERIMENTAL_VERSION
+    labels = (t("EX 標準", "Standard EX"), t("EX v5 実験版", "Experimental EX v5"))
+    for trial, label, bounds in zip((False, True), labels, distribute(area, 2)):
+        skin.button(surface, key_prefix + ("ex-experiment" if trial else "ex-standard"), label, bounds,
+                    lambda trial=trial: change(trial), selected=trial is enabled, text_size=15,
+                    tooltip=t("学習評価と新しい探索を試す", "Try learned evaluation and new search") if trial else None)

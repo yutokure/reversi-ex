@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pygame
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
+from reversi_ex.ai.profiles import EX_EXPERIMENTAL_VERSION, DifficultyId, EngineId, resolve_profile
 from reversi_ex.ai.runtime import SearchRuntime
 from reversi_ex.application.game import MatchPhase
 from reversi_ex.domain import Mode, Victory, initial_position
@@ -99,6 +99,34 @@ class HomeUITests(unittest.TestCase):
         start.assert_not_called()
         select.assert_not_called()
 
+    def test_quick_play_and_experimental_profile_save_and_study_selection(self):
+        self.click("home-quick")
+        self.assertIs(self.game.session.mode, Mode.NORMAL)
+        self.assertEqual(self.game.session.settings.white.profile, resolve_profile(EngineId.EX, DifficultyId.NORMAL))
+        self.click("new")
+        self.click("profile-2")
+        self.click("difficulty-very_hard")
+        self.click("ex-experiment")
+        self.click("choose-profile")
+        self.click("confirm-setup")
+        chosen = self.game.session.settings.white.profile
+        self.assertEqual((chosen.engine_version, chosen.budget_ms), (EX_EXPERIMENTAL_VERSION, 2400))
+        self.click("save")
+
+        self.game = GameUI(self.runtime, self.directory, start_home=True)
+        self.click("home-continue")
+        self.assertEqual(self.game.session.settings.white.profile, chosen)
+        self.click("home")
+        self.click("home-study")
+        self.click("research-difficulty")
+        self.click("research-picker-engine-ex")
+        self.click("research-picker-difficulty-master")
+        self.click("research-picker-ex-experiment")
+        self.click("research-profile-close")
+        research = self.game.study.analysis_profile
+        self.assertEqual((research.engine_version, research.budget_ms), (EX_EXPERIMENTAL_VERSION, 6000))
+        self.assertEqual(self.game.session.settings.white.profile, chosen)
+
     def test_saved_game_continues_and_can_open_as_a_study(self):
         self.click("home-play")
         self.click("human-2")
@@ -160,7 +188,11 @@ class HomeUITests(unittest.TestCase):
         self.assertEqual(set(self.buttons()), {"home-library-delete-confirm", "home-library-delete-cancel"})
         self.key(pygame.K_ESCAPE)
         self.assertEqual(boards.load(board.record_id), board)
-        self.click("home-library-study")
+        keys = self.buttons()
+        self.assertEqual(len(keys), len(self.game.skin.buttons))
+        self.assertIn("home-library-study-board", keys)
+        self.game.skin.focus = "home-library-study-board"
+        self.key(pygame.K_RETURN)
         self.assertEqual(self.game.study.initial_position, position)
         self.assertEqual(self.game.study.name, board.name)
         self.click("home")
