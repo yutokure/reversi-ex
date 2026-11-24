@@ -13,7 +13,8 @@ param(
     [Parameter(Mandatory)] [System.Collections.IDictionary] $NativeAssets,
     [Parameter(Mandatory)] [System.Collections.IDictionary] $FontAssets,
     [System.Collections.IDictionary] $ExVerification,
-    [System.Collections.IDictionary] $ExCoreBuild
+    [System.Collections.IDictionary] $ExCoreBuild,
+    [System.Collections.IDictionary] $ExAvx2Verification
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,7 +62,16 @@ foreach ($path in $packageInputs.Keys) {
 foreach ($name in $NativeBinaries.Keys) { $expected["$native/$name"] = $NativeBinaries[$name] }
 foreach ($name in $NativeAssets.Keys) { $expected["$native/$name"] = $NativeAssets[$name] }
 foreach ($name in $FontAssets.Keys) { $expected["_internal/assets/fonts/$name"] = $FontAssets[$name].sha256 }
-if ($null -ne $ExCoreBuild) { $expected["_internal/$($ExCoreBuild.binary)"] = $ExCoreBuild.binary_sha256 }
+if ($null -ne $ExCoreBuild) {
+    $expected["_internal/$($ExCoreBuild.binary)"] = $ExCoreBuild.binary_sha256
+    foreach ($variant in $ExCoreBuild.variants.Values) {
+        $expected["_internal/$($variant.binary)"] = $variant.binary_sha256
+    }
+    foreach ($source in $ExCoreBuild.sources.Keys) {
+        $digest = (Get-FileHash -LiteralPath (Join-Path $App $source) -Algorithm SHA256).Hash
+        if ($digest -ne $ExCoreBuild.sources[$source]) { throw "EX core input changed: $source." }
+    }
+}
 
 $generation = 'vendor/yu_roguelike_generation'
 $pack = Join-Path $App $generation
@@ -101,6 +111,7 @@ $manifest = [ordered]@{
 }
 if ($null -ne $ExVerification) { $manifest.ex_verification = $ExVerification }
 if ($null -ne $ExCoreBuild) { $manifest.ex_core = $ExCoreBuild }
+if ($null -ne $ExAvx2Verification) { $manifest.ex_avx2_verification = $ExAvx2Verification }
 foreach ($file in Get-ChildItem -LiteralPath $Runtime -Recurse -File -Force | Sort-Object FullName) {
     $relative = [IO.Path]::GetRelativePath($Runtime, $file.FullName).Replace('\', '/')
     $manifest.files[$relative] = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()

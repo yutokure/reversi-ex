@@ -164,36 +164,63 @@ $buildArgs = @(
 )
 $exCoreBuild = $null
 $exCorePath = 'native/ex_core'
-$exCoreSource = Join-Path $app "$exCorePath/ex_core.cpp"
-if (Test-Path -LiteralPath $exCoreSource) {
+$exCoreSource = "$exCorePath/ex_core.cpp"
+if (Test-Path -LiteralPath (Join-Path $app $exCoreSource)) {
     $exCoreTarget = & g++ -dumpmachine
     if ($LASTEXITCODE -ne 0 -or $exCoreTarget -ne 'x86_64-w64-mingw32') {
         throw 'Building the EX core requires the x86-64 MinGW-w64 compiler.'
     }
     $exCoreCompiler = & g++ --version | Select-Object -First 1
     if ($LASTEXITCODE -ne 0) { throw 'Could not determine the EX core compiler version.' }
-    $exCoreFlags = @('-std=c++20', '-O3', '-march=x86-64', '-shared', '-static', '-Wl,--no-insert-timestamp')
-    $exCoreName = 'reversi_ex_core.dll'
-    $exCoreBinary = Join-Path $app "$exCorePath/$exCoreName"
+    $exCoreBaseFlags = @('-std=c++20', '-O3', '-march=x86-64', '-shared', '-static', '-Wl,--no-insert-timestamp')
+    $exCoreSources = [ordered]@{}
+    foreach ($source in Get-ChildItem -LiteralPath (Join-Path $app $exCorePath) -File -Recurse | Sort-Object FullName) {
+        if ($source.Extension -in @('.cpp', '.cc', '.cxx', '.h', '.hpp', '.inl')) {
+            $relative = [IO.Path]::GetRelativePath($app, $source.FullName).Replace('\', '/')
+            $exCoreSources[$relative] = Get-Sha256 $source.FullName
+        }
+    }
+    $exCoreVariants = [ordered]@{}
+    $exCoreTargets = @('generic')
+    # Older snapshots support the exact Generic ABI and may still be packaged.
+    if ($IncludeAvx2 -and (Test-Path -LiteralPath (Join-Path $app "$exCorePath/midgame.inl"))) {
+        $exCoreTargets += 'avx2'
+    }
     Push-Location -LiteralPath (Join-Path $app $exCorePath)
     try {
-        & g++ @exCoreFlags 'ex_core.cpp' '-o' $exCoreName
-        if ($LASTEXITCODE -ne 0) { throw 'Generic EX core build failed.' }
+        foreach ($targetName in $exCoreTargets) {
+            $exCoreFlags = $exCoreBaseFlags
+            $exCoreName = 'reversi_ex_core.dll'
+            if ($targetName -eq 'avx2') {
+                $exCoreFlags += '-mavx2'
+                $exCoreName = 'reversi_ex_core_avx2.dll'
+            }
+            & g++ @exCoreFlags 'ex_core.cpp' '-o' $exCoreName
+            if ($LASTEXITCODE -ne 0) { throw "EX core $targetName build failed." }
+            $relative = "$exCorePath/$exCoreName"
+            $exCoreBinary = Join-Path $app $relative
+            $exCoreVariants[$targetName] = [ordered]@{
+                flags = $exCoreFlags
+                binary = $relative
+                binary_sha256 = Get-Sha256 $exCoreBinary
+            }
+            # Load the static-linked DLL via ctypes without PyInstaller rewriting its bytes.
+            $buildArgs += @('--add-data', "${exCoreBinary}:$exCorePath")
+        }
     } finally {
         Pop-Location
     }
     $exCoreBuild = [ordered]@{
         compiler = $exCoreCompiler
         compiler_target = $exCoreTarget
-        flags = $exCoreFlags
-        source = "$exCorePath/ex_core.cpp"
-        source_sha256 = Get-Sha256 $exCoreSource
-        binary = "$exCorePath/$exCoreName"
-        binary_sha256 = Get-Sha256 $exCoreBinary
+        flags = $exCoreVariants.generic.flags
+        source = $exCoreSource
+        source_sha256 = $exCoreSources[$exCoreSource]
+        binary = $exCoreVariants.generic.binary
+        binary_sha256 = $exCoreVariants.generic.binary_sha256
+        sources = $exCoreSources
+        variants = $exCoreVariants
     }
-    # The EX core links its MinGW runtimes statically and loads through ctypes.
-    # Collect it as data to preserve the verified build bytes.
-    $buildArgs += @('--add-data', "${exCoreBinary}:$exCorePath")
 }
 $nativeBinaries = [ordered]@{}
 foreach ($variant in $variants) {
@@ -250,27 +277,54 @@ try {
     $env:PYINSTALLER_CONFIG_DIR = $previousCache
 }
 
+function Invoke-ExVerification([string] $variant) {
+    $sourceReport = Join-Path $work "source-ex-$variant.json"
+    $frozenReport = Join-Path $work "frozen-ex-$variant.json"
+    & $python -I -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from reversi_ex.ai.verification import write_ex_verification; write_ex_verification(Path(sys.argv[2]))' (Join-Path $app 'src') $sourceReport
+    if ($LASTEXITCODE -ne 0) { throw "EX $variant verification failed against the source snapshot." }
+    $probe = Start-Process -FilePath (Join-Path $runtime 'ReversiEX.exe') -PassThru `
+        -ArgumentList ('--verify-ex "' + $frozenReport + '"')
+    if (-not $probe.WaitForExit(30000)) {
+        $probe.Kill($true)
+        throw "Frozen EX $variant verification timed out."
+    }
+    if ($probe.ExitCode -ne 0) { throw "Frozen EX $variant verification failed." }
+    Assert-Sha256 $frozenReport (Get-Sha256 $sourceReport)
+    $report = Read-Json $frozenReport
+    if ($null -ne $exCoreBuild -and $report.native_core.backend -notlike "ex-native-$variant-*") {
+        throw "The installed EX $variant core was not exercised during verification."
+    }
+    $report
+}
+
 $exVerification = $null
+$exAvx2Verification = $null
 if (Test-Path -LiteralPath (Join-Path $app 'src/reversi_ex/ai/verification.py')) {
-    $sourceReport = Join-Path $work 'source-ex.json'
-    $frozenReport = Join-Path $work 'frozen-ex.json'
     $previousExCore = $env:REVERSI_EX_NATIVE_CORE
+    $previousForceGeneric = $env:REVERSI_EX_FORCE_GENERIC
     try {
         $env:REVERSI_EX_NATIVE_CORE = $null
-        & $python -I -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from reversi_ex.ai.verification import write_ex_verification; write_ex_verification(Path(sys.argv[2]))' (Join-Path $app 'src') $sourceReport
-        if ($LASTEXITCODE -ne 0) { throw 'EX verification failed against the source snapshot.' }
-
-        $probe = Start-Process -FilePath (Join-Path $runtime 'ReversiEX.exe') -PassThru `
-            -ArgumentList ('--verify-ex "' + $frozenReport + '"')
-        if (-not $probe.WaitForExit(30000)) {
-            $probe.Kill($true)
-            throw 'Frozen EX verification timed out.'
+        $env:REVERSI_EX_FORCE_GENERIC = '1'
+        $exVerification = Invoke-ExVerification 'generic'
+        if ($null -ne $exCoreBuild -and $exCoreBuild.variants.Contains('avx2')) {
+            $avx2 = & $python -I -c 'from ctypes import windll; print(int(bool(windll.kernel32.IsProcessorFeaturePresent(40))))'
+            if ($LASTEXITCODE -ne 0 -or $avx2 -notmatch '^[01]$') { throw 'EX AVX2 capability check failed.' }
+            if ($avx2 -eq '1') {
+                $env:REVERSI_EX_FORCE_GENERIC = $null
+                $optimized = Invoke-ExVerification 'avx2'
+                $genericResult = ConvertTo-Json -InputObject $exVerification -Compress -Depth 24
+                $avx2Result = ConvertTo-Json -InputObject $optimized -Compress -Depth 24
+                if ($genericResult -cne ($avx2Result -creplace 'ex-native-avx2-', 'ex-native-generic-')) {
+                    throw 'EX AVX2 verification disagrees with Generic.'
+                }
+                $exAvx2Verification = [ordered]@{ status = 'verified'; report = $optimized }
+            } else {
+                $exAvx2Verification = [ordered]@{ status = 'host_unsupported' }
+            }
         }
-        if ($probe.ExitCode -ne 0) { throw 'Frozen EX verification failed.' }
-        Assert-Sha256 $frozenReport (Get-Sha256 $sourceReport)
-        $exVerification = Read-Json $frozenReport
     } finally {
         $env:REVERSI_EX_NATIVE_CORE = $previousExCore
+        $env:REVERSI_EX_FORCE_GENERIC = $previousForceGeneric
     }
 }
 
@@ -278,7 +332,7 @@ if (Test-Path -LiteralPath (Join-Path $app 'src/reversi_ex/ai/verification.py'))
     -SourceCommit $commit -App $app -Upstream $upstream -NativeCommit $nativeCommit `
     -GenerationCommit $generationCommit -Environment $environment -Dependencies $dependencies `
     -NativeBinaries $nativeBinaries -NativeAssets $nativeLock.assets -FontAssets $fontLock.files `
-    -ExVerification $exVerification -ExCoreBuild $exCoreBuild
+    -ExVerification $exVerification -ExCoreBuild $exCoreBuild -ExAvx2Verification $exAvx2Verification
 
 [IO.Directory]::CreateDirectory((Split-Path -Parent $output)) | Out-Null
 # Directory.Move fails if a parallel invocation already published this target.
