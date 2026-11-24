@@ -8,6 +8,7 @@ from hashlib import sha256
 from importlib import import_module, util
 import json
 from math import log, sqrt
+from os import environ
 from pathlib import Path
 import platform
 from statistics import mean, median
@@ -21,7 +22,7 @@ try:
 except ImportError:
     resource = None
 
-from reversi_ex.ai import native, search
+from reversi_ex.ai import native, profiles as candidate_profiles, search
 from reversi_ex.ai.bitboard import _GEOMETRIES, _GEOMETRY_LOCK
 from reversi_ex.ai.profiles import resolve_profile
 from reversi_ex.ai.result import CandidateRange
@@ -34,7 +35,8 @@ from reversi_ex.storage.legacy_board import parse_legacy_board
 
 BASELINE_COMMIT = "aa21c58a5c8400e0c0bfbc55d1e3dc40d9dc2884"
 V3_BASELINE_COMMIT = "357adda9761c682a9c930e4b254d8c5e294a0d00"
-BASELINE_COMMITS = {"legacy": BASELINE_COMMIT, "v3": V3_BASELINE_COMMIT}
+PR3_BASELINE_COMMIT = "e46ca5dbd03b69000bd31b55f52166fadb710a46"
+BASELINE_COMMITS = {"legacy": BASELINE_COMMIT, "v3": V3_BASELINE_COMMIT, "pr3": PR3_BASELINE_COMMIT}
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "exai"
 LEVELS = ("hard", "very_hard", "master")
@@ -56,6 +58,14 @@ class SearchControls:
     experiment: object | None = None
     fixed_depth: int | None = None
     node_limit: int | None = None
+    native_v6: bool = False
+    baseline_evaluation: int | None = None
+    baseline_experiment: bool = False
+
+
+def _candidate_profile(level, *, native_v6=False):
+    profile = resolve_profile("ex", level)
+    return candidate_profiles.set_native_ex(profile) if native_v6 else profile
 
 
 def emit(kind, **data):
@@ -164,12 +174,14 @@ class Baseline:
     def __init__(self, checkout, commit=BASELINE_COMMIT):
         checkout = checkout.resolve()
         self.commit = commit
-        self.modern = commit == V3_BASELINE_COMMIT
+        self.modern = commit in (V3_BASELINE_COMMIT, PR3_BASELINE_COMMIT)
         directory = checkout / "src" / "reversi_ex"
         filenames = ["__init__.py", "ai/search.py", "ai/result.py", "ai/profiles.py",
                      "domain/__init__.py", "domain/board.py", "domain/modes.py", "domain/rules.py"]
         if self.modern:
             filenames.extend(("ai/bitboard.py", "ai/evaluation.py", "ai/runtime.py", "ai/worker.py"))
+        if commit == PR3_BASELINE_COMMIT:
+            filenames.extend(("ai/_learned_v4.py", "ai/ex_core.py"))
         for filename in filenames:
             contents = check_output(["git", "-C", str(ROOT), "show", f"{commit}:src/reversi_ex/{filename}"])
             if (directory / filename).read_bytes() != contents:
@@ -280,22 +292,46 @@ class PreparedNative:
 
 
 @contextmanager
-def node_budget(module, limit):
+def search_limits(module, limit, *, native_v6=False, align_iterations=False):
     reached = False
-    if limit is None:
+    if limit is None and not align_iterations:
         yield lambda: reached
         return
-    original = module._Search.check_stop
+    python_limit = nullcontext()
+    if limit is not None:
+        original = module._Search.check_stop
 
-    def check_stop(instance):
-        nonlocal reached
-        original(instance)
-        if instance.nodes >= limit:
-            reached = True
-            raise module._SearchStopped("timeout")
+        def check_stop(instance):
+            nonlocal reached
+            original(instance)
+            if instance.nodes >= limit:
+                reached = True
+                raise module._SearchStopped("timeout")
 
-    with patch.object(module._Search, "check_stop", check_stop):
-        yield lambda: reached
+        python_limit = patch.object(module._Search, "check_stop", check_stop)
+
+    with python_limit:
+        if not native_v6:
+            yield lambda: reached
+            return
+
+        from reversi_ex.ai.ex_core import NativeExCore
+
+        native_search = NativeExCore.search_midgame
+
+        def capped_native(*args, **kwargs):
+            nonlocal reached
+            if limit is not None:
+                kwargs["node_limit"] = limit
+            if align_iterations:
+                # Python's fixed-depth entry searches every depth up to the cap.
+                kwargs["fixed"] = False
+            reply = native_search(*args, **kwargs)
+            reached = reply == "node_limit"
+            return reply
+
+        with patch.object(NativeExCore, "search_midgame", capped_native):
+            yield lambda: reached
 
 
 def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purpose=CandidateRange.BEST_MOVE,
@@ -303,7 +339,8 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
             controls=SearchControls(), baseline_evaluator=None):
     checkpoint_ms = []
     depth = depth or controls.fixed_depth
-    if controls.node_limit is not None:
+    native_candidate = side == "new" and controls.native_v6
+    if controls.node_limit is not None and not native_candidate:
         depth = depth or 128
     metrics = module = None
 
@@ -317,6 +354,8 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
     if side == "old":
         board = baseline.convert(position)
         profile = baseline.profile.resolve_profile("ex", level)
+        if controls.baseline_experiment:
+            profile = baseline.profile.set_ex_experiment(profile, True)
         module = baseline.search
         searcher = module.search_ex
         kwargs = {"cancelled": cancel, "on_checkpoint": checkpoint}
@@ -325,14 +364,14 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
                 baseline.bitboard._GEOMETRIES.clear()
             metrics = module.SearchMetrics() if diagnostics or controls.node_limit is not None else None
             kwargs.update(candidate_range=purpose.value, metrics=metrics, fixed_depth=depth,
-                          evaluation_version=baseline_evaluator)
+                          evaluation_version=controls.baseline_evaluation or baseline_evaluator)
             if depth is not None:
                 profile = replace(profile, budget_ms=FIXED_BUDGET_MS)
         elif depth is not None:
             profile = replace(profile, level=depth, budget_ms=FIXED_BUDGET_MS)
     elif side == "new":
         board = position
-        profile = resolve_profile("ex", level)
+        profile = _candidate_profile(level, native_v6=controls.native_v6)
         searcher = search.search_ex
         module = search
         metrics = search.SearchMetrics() if diagnostics or controls.node_limit is not None else None
@@ -346,6 +385,8 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
         if depth is not None:
             profile = replace(profile, budget_ms=FIXED_BUDGET_MS)
             kwargs["fixed_depth"] = depth
+        elif controls.node_limit is not None:
+            profile = replace(profile, budget_ms=FIXED_BUDGET_MS)
     elif side == "native" and egaroucid is not None:
         board = position
         profile = egaroucid.profile
@@ -357,7 +398,8 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
     if budget_override is not None:
         profile = replace(profile, budget_ms=budget_override)
     with (egaroucid.cpu_check() if side == "native" else nullcontext(),
-          node_budget(module, controls.node_limit) as limit_reached):
+          search_limits(module, controls.node_limit, native_v6=native_candidate,
+                        align_iterations=native_candidate and depth is not None) as limit_reached):
         cpu_started = process_time()
         started = perf_counter()
         result = searcher(board, profile, **kwargs)
@@ -376,6 +418,7 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
         "candidate_range": str(getattr(result, "candidate_range", None) or
                                (CandidateRange.ALL_CANDIDATES if side == "old" else "native")),
         "fallback": result.source == "fallback",
+        "backend_fallback": getattr(result, "backend", None) == "ex-python-fallback",
         "asset_id": getattr(result, "asset_id", None),
         "backend": getattr(result, "backend", None),
         "process_cpu_ms": process_cpu_ms if side != "native" else None,
@@ -387,6 +430,8 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
     }
     if metrics is not None:
         measurement.update(asdict(metrics))
+        if native_candidate and not measurement["backend_fallback"]:
+            measurement["node_count_scope"] = "completed_checkpoint"
         measurement["nps"] = round(1000 * metrics.nodes / elapsed_ms) if elapsed_ms > 0 else None
     return result, measurement
 
@@ -470,6 +515,13 @@ def fixed_performance(item, position, baseline, label, controls):
         ("old", tuple(CandidateRange) if baseline.modern else (CandidateRange.ALL_CANDIDATES,)),
         ("new", tuple(CandidateRange)),
     ) for purpose in purposes)
+
+    def normalized_scale(result, scale):
+        if controls.native_v6 and getattr(result, "asset_id", None) == "ex-v6-native-v3-1":
+            # The v3 native port has the same arithmetic under a new scoring ID.
+            return scale.replace("ex_pt_v6_", "ex_pt_v3_", 1)
+        return scale
+
     expected = {}
     for side, purpose in runs:
         samples = []
@@ -491,12 +543,20 @@ def fixed_performance(item, position, baseline, label, controls):
         data["nps"] = round(1000 * data["nodes"] / time_median) if data.get("nodes") and time_median > 0 else None
         same_value = None
         if result.depth == depth:
-            observed = result.score, result.scoring_id
+            observed = result.score, normalized_scale(result, result.scoring_id)
+            values = {
+                candidate.move: (
+                    candidate.score, normalized_scale(result, getattr(candidate, "scoring_id", None) or result.scoring_id),
+                )
+                for candidate in result.candidates
+            }
             if side == "old":
-                expected[purpose] = observed
+                expected[purpose] = observed, values
             earlier = expected.get(purpose, expected.get(CandidateRange.ALL_CANDIDATES))
-            if earlier is not None and earlier[1] == observed[1]:
-                same_value = observed == earlier
+            if earlier is not None and earlier[0][1] == observed[1]:
+                same_value = observed == earlier[0]
+                if purpose is CandidateRange.ALL_CANDIDATES:
+                    data["same_candidates"] = values == earlier[1]
         emit("fixed", **label, side=side, level="very_hard", requested_depth=depth,
              samples_ms=samples, median_ms=time_median, same_value=same_value, **data)
 
@@ -518,7 +578,8 @@ def performance(cases, baseline, *, timed, fixed, levels, controls):
 
 def game(position, players, baseline, egaroucid, stop_at, *, budget_ms=None, controls=SearchControls()):
     counters = {
-        player: {"fallback": 0, "timeout": 0, "overrun": 0, "peak_overrun_ms": 0.0}
+        player: {"fallback": 0, "backend_fallback": 0, "timeout": 0, "overrun": 0, "peak_overrun_ms": 0.0,
+                 "backends": {}}
         for player in players.values()
     }
     placements = 0
@@ -534,7 +595,7 @@ def game(position, players, baseline, egaroucid, stop_at, *, budget_ms=None, con
         player_controls = controls
         if side == "new" and level not in ("very_hard", "master"):
             # Product experiments only apply to these upper EX profiles.
-            player_controls = replace(controls, evaluation_version=None, experiment=None)
+            player_controls = replace(controls, evaluation_version=None, experiment=None, native_v6=False)
         if side == "native":
             # A previous timed job can close its process while retaining a good reply.
             # As in the supervisor, rewarm before beginning the next thought budget.
@@ -548,6 +609,9 @@ def game(position, players, baseline, egaroucid, stop_at, *, budget_ms=None, con
             return None, counters, placements, f"search_exception:{type(exc).__name__}:{exc}"
         stats = counters[player]
         stats["fallback"] += data["fallback"]
+        stats["backend_fallback"] += data["backend_fallback"]
+        backend = data["backend"] or ("egaroucid-bridge" if side == "native" else "ex-python")
+        stats["backends"][backend] = stats["backends"].get(backend, 0) + 1
         stats["timeout"] += data["status"] == "timeout"
         stats["overrun"] += data["budget_overrun_ms"] > 0
         stats["peak_overrun_ms"] = max(stats["peak_overrun_ms"], data["budget_overrun_ms"])
@@ -580,7 +644,7 @@ def paired_games(cases, baseline, egaroucid, options, controls, run_id):
     completed_games = read_json(checkpoint) if checkpoint is not None and checkpoint.exists() else {}
     for (group, victory), pair_starts in starts.items():
         matches = [(a, b, None) for a, b in PAIR_COMPARISONS]
-        if group == "standard":
+        if group in ("standard", "standard-mid") and victory == "most":
             matches += [(a, b, budget) for a, b in NATIVE_COMPARISONS for budget in (None, 400)]
         if options.equal_ms is not None:
             matches.extend((a, b, options.equal_ms) for a, b, budget in tuple(matches) if budget is None)
@@ -588,6 +652,9 @@ def paired_games(cases, baseline, egaroucid, options, controls, run_id):
         for challenger, opponent_player, equal_ms in dict.fromkeys(matches):
             comparison = f"{challenger}/{opponent_player}"
             if options.comparison and comparison not in options.comparison:
+                continue
+            if ((options.settings == "product" and equal_ms is not None)
+                    or (options.settings == "equal" and equal_ms is None)):
                 continue
             setting = "product" if equal_ms is None else f"equal_{equal_ms}ms"
             metadata = {"group": group, "rule": victory, "comparison": comparison, "setting": setting}
@@ -656,15 +723,15 @@ def paired_games(cases, baseline, egaroucid, options, controls, run_id):
                  superior=bool(interval and interval[0] > 0.5))
 
 
-def runtime_latency(cases, levels, samples, *, experimental=False):
+def runtime_latency(cases, levels, samples, *, experimental=False, native_v6=False):
     """Measure the actual product supervisor, including cold and repeat requests."""
     from reversi_ex.ai.runtime import SearchKind, SearchRequest, SearchRuntime
 
     for item, position in cases:
-        if item["stage"] not in ("mid", "late"):
+        if item["stage"] not in ("initial", "game", "mid", "late"):
             continue
         for level in levels:
-            profile = resolve_profile("ex", level)
+            profile = _candidate_profile(level, native_v6=native_v6)
             if experimental:
                 from reversi_ex.ai.profiles import set_ex_experiment
 
@@ -693,6 +760,8 @@ def runtime_latency(cases, levels, samples, *, experimental=False):
                          depth=result.depth if result is not None else None,
                          engine_version=profile.engine_version,
                          backend=getattr(result, "backend", None),
+                         asset_id=getattr(result, "asset_id", None),
+                         backend_fallback=getattr(result, "backend", None) == "ex-python-fallback",
                          fallback=result is not None and result.source == "fallback")
             finally:
                 runtime.close()
@@ -716,7 +785,10 @@ def main():
                                                "latency"))
     parser.add_argument("--baseline", type=Path, default=Path("/tmp/reversi-ex-baseline"))
     parser.add_argument("--baseline-commit", choices=(*BASELINE_COMMITS, *BASELINE_COMMITS.values()), default="legacy",
-                        help="Choose the historical legacy EXAI comparator or the frozen EX v3 comparator.")
+                        help="Choose the historical, main EX v3, or pinned PR #3 comparator.")
+    parser.add_argument("--baseline-evaluation-version", choices=(2, 3, 4, 5), type=int)
+    parser.add_argument("--baseline-experiment", action="store_true", help="Use the pinned PR #3 v5 profile.")
+    parser.add_argument("--native-v6", action="store_true", help="Select the native v6 Very Hard and Master profile.")
     parser.add_argument("--split", choices=("tuning", "holdout", "reserve", "regression"), default="holdout")
     parser.add_argument("--group", action="append", default=[])
     parser.add_argument("--rule", action="append", choices=tuple(Victory), default=[])
@@ -725,7 +797,7 @@ def main():
     parser.add_argument("--level", action="append", choices=LEVELS)
     parser.add_argument("--evaluation-version", choices=(2, 3, 4, 5), type=int)
     parser.add_argument("--fixed-depth", type=int)
-    parser.add_argument("--node-limit", type=int, help="Stop after this many visited EX nodes (v3 comparison only).")
+    parser.add_argument("--node-limit", type=int, help="Stop after this many visited EX nodes (modern baselines only).")
     parser.add_argument("--adaptive-ordering", action="store_true")
     parser.add_argument("--depth-preferred-tt", action="store_true")
     parser.add_argument("--table-mib", type=int, choices=range(129), metavar="0–128")
@@ -738,7 +810,9 @@ def main():
     parser.add_argument("--pair-count", type=int, default=PAIR_COUNT)
     parser.add_argument("--game-seconds", type=float, default=GAME_LIMIT_SECONDS,
                         help="Wall limit per game comparison, including interrupted pairs.")
-    parser.add_argument("--game-stage", choices=("game", "mid", "late"), default="game")
+    parser.add_argument("--game-stage", choices=("initial", "game", "mid", "late"), default="game")
+    parser.add_argument("--settings", choices=("both", "product", "equal"), default="both",
+                        help="Choose which budget settings the paired-game run should execute.")
     parser.add_argument("--equal-ms", type=int, help="Also play each selected comparison at this per-move budget.")
     parser.add_argument("--checkpoint", type=Path, help="Persist completed game outcomes and resume matching runs.")
     parser.add_argument("--latency-samples", type=int, default=2)
@@ -754,13 +828,25 @@ def main():
                         help="Use an explicit Linux AVX2 bridge after checking the host CPU flags.")
     options = parser.parse_args()
     baseline_commit = BASELINE_COMMITS.get(options.baseline_commit, options.baseline_commit)
+    if options.baseline_experiment and baseline_commit != PR3_BASELINE_COMMIT:
+        parser.error("The v5 baseline experiment requires --baseline-commit pr3.")
+    if options.baseline_evaluation_version is not None and baseline_commit == BASELINE_COMMIT:
+        parser.error("An explicit baseline evaluator requires the main or PR #3 baseline.")
+    if options.baseline_evaluation_version in (4, 5) and baseline_commit != PR3_BASELINE_COMMIT:
+        parser.error("The v4 and v5 baseline evaluators require --baseline-commit pr3.")
+    if options.native_v6 and not hasattr(candidate_profiles, "set_native_ex"):
+        parser.error("The candidate sources do not provide a native v6 profile.")
+    if options.native_v6 and options.experimental_profile:
+        parser.error("Select one runtime profile.")
+    if options.native_v6 and options.fixed_depth is not None and options.node_limit is not None:
+        parser.error("The v6 node comparison uses completed iterative checkpoints; omit --fixed-depth.")
     if options.fixed_depth is not None and not 1 <= options.fixed_depth <= 128:
         parser.error("Fixed depth must be between 1 and 128.")
     if options.node_limit is not None and (
-        options.node_limit <= 0 or baseline_commit != V3_BASELINE_COMMIT
+        options.node_limit <= 0 or baseline_commit not in (V3_BASELINE_COMMIT, PR3_BASELINE_COMMIT)
         or options.operation not in ("quality", "performance") or options.fixed_only or options.native_exact
     ):
-        parser.error("A positive node limit requires a v3 performance or quality comparison.")
+        parser.error("A positive node limit requires a modern performance or quality comparison.")
     if not 1 <= options.pair_count <= 1000 or not 0 < options.game_seconds < float("inf"):
         parser.error("Specify 1–1000 game pairs and a finite positive comparison time.")
     if (options.equal_ms is not None and options.equal_ms <= 0) or not 1 <= options.latency_samples <= 100:
@@ -774,12 +860,19 @@ def main():
         "native_exact": options.native_exact,
     }
     experimental = any(value for key, value in search_flags.items() if key != "table_bytes") or options.table_mib is not None
+    if options.native_v6 and (experimental or options.evaluation_version not in (None, 3)):
+        parser.error("Native v6 uses its own search and v3 arithmetic.")
+    if options.native_v6 and options.operation == "tuning":
+        parser.error("Use performance or quality for the native v6 candidate.")
     if options.operation == "latency" and (experimental or options.evaluation_version or options.fixed_depth):
         parser.error("Product runtime latency uses the application configuration and no experimental overrides.")
     if options.experimental_profile and options.operation != "latency":
         parser.error("Use --experimental-profile only with runtime latency.")
     experiment = search.SearchExperiment(**search_flags) if experimental else None
-    controls = SearchControls(options.evaluation_version, experiment, options.fixed_depth, options.node_limit)
+    controls = SearchControls(
+        options.evaluation_version, experiment, options.fixed_depth, options.node_limit, options.native_v6,
+        options.baseline_evaluation_version, options.baseline_experiment,
+    )
     if not 0 < options.native_setup_seconds < float("inf"):
         parser.error("Native startup watchdog must be a positive finite duration.")
     if options.linux_native_avx2:
@@ -792,7 +885,14 @@ def main():
                  if line.partition(":")[0].strip() == "flags"] if cpu_info.is_file() else []
         if not flags or not all(required <= cpu_flags for cpu_flags in flags):
             parser.error("Linux CPU flags do not verify the required AVX2 features.")
-    cases = load_cases(options.split, options.group, options.rule)
+    if options.game_stage == "initial" and options.operation in ("games", "latency"):
+        item = {"id": "initial-standard-most", "stage": "initial", "group": "standard",
+                "mode": "normal", "victory": "most"}
+        cases = ([(item, initial_position())]
+                 if (not options.group or "standard" in options.group) and (not options.rule or Victory.MOST in options.rule)
+                 else [])
+    else:
+        cases = load_cases(options.split, options.group, options.rule)
     if options.case:
         cases = [(data, position) for data, position in cases if data["id"] in options.case]
     if not cases:
@@ -819,10 +919,16 @@ def main():
         sha256(options.bridge.read_bytes()).hexdigest()
         if options.bridge is not None and options.bridge.is_file() else None
     )
+    core_override = environ.get("REVERSI_EX_NATIVE_CORE")
+    core_directory = ROOT / "native" / "ex_core"
+    core_name = "reversi_ex_core.dll" if sys.platform == "win32" else "libreversi_ex_core.so"
+    core_file = Path(core_override) if core_override else core_directory / core_name
+    ex_core_sha = sha256(core_file.read_bytes()).hexdigest() if core_file.is_file() else None
     emit("environment", platform=platform.platform(), cpu=cpu_model, python=platform.python_version(),
          baseline=baseline.commit if baseline is not None else None, sources_sha256=source_id,
          candidate=check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip(),
          search_module=str(Path(search.__file__).resolve()), search_controls=asdict(controls),
+         ex_core_sha256=ex_core_sha,
          split=options.split, native_asset_id=egaroucid.asset_id if egaroucid else None,
          native_prepare_ms=round(egaroucid.prepare_ms, 3) if egaroucid else None,
          native_setup_seconds=options.native_setup_seconds if egaroucid else None,
@@ -843,13 +949,14 @@ def main():
                     controls=controls)
         elif options.operation == "latency":
             runtime_latency(cases, options.level or LEVELS, options.latency_samples,
-                            experimental=options.experimental_profile)
+                            experimental=options.experimental_profile, native_v6=options.native_v6)
         else:
             run_id = {
                 "baseline": baseline.commit, "head_sources": source_id, "split": options.split,
                 "controls": asdict(controls), "stage": options.game_stage,
                 "fixtures": [(item["id"], position.position_hash) for item, position in cases],
                 "native_asset_id": egaroucid.asset_id if egaroucid is not None else None,
+                "ex_core_sha256": ex_core_sha,
                 "native_binary_sha256": native_binary_id, "cpu": cpu_model, "platform": platform.platform(),
             }
             paired_games(cases, baseline, egaroucid, options, controls, run_id)
