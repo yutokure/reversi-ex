@@ -1612,7 +1612,10 @@ class GameUI:
             self.notice = t("研究を読み込みました。", "Study loaded.") if self.in_study else t("対局を読み込みました。", "Match loaded.")
 
     def handle(self, event: pygame.event.Event, viewport: Viewport) -> None:
-        if event.type == pygame.WINDOWFOCUSLOST or (event.type == pygame.KEYUP and event.key == pygame.K_SPACE):
+        if event.type == pygame.WINDOWFOCUSLOST:
+            self.skin.cancel_press()
+            self._space_held = False
+        elif event.type == pygame.KEYUP and event.key == pygame.K_SPACE:
             self._space_held = False
         if self.in_editor and self.settings is None and not self.preferences_open:
             self.editor.handle_event(event, viewport)
@@ -1623,7 +1626,11 @@ class GameUI:
         if self.in_study and not modal and self.research.handle(event, viewport):
             return
         if event.type == pygame.MOUSEBUTTONUP and event.button == self._pan_button:
+            self.skin.cancel_press()
             self._pan_button = self._pan_point = None
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if not self.skin.press(viewport.logical(event.pos)) and not (modal or self.in_home):
+                self._handle_camera_input(event, viewport)
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             point = viewport.logical(event.pos)
             if not self.skin.click(point) and not (modal or self.in_home):
@@ -1697,6 +1704,8 @@ class GameUI:
                 self.toggle_pause()
         elif key in (pygame.K_RETURN, pygame.K_KP_ENTER) and self.skin.activate_focused():
             return
+        elif key in _ARROWS and self.skin.focus_direction(_ARROWS[key]):
+            return
         elif workspace:
             if key in _ARROWS:
                 self._move_focus(_ARROWS[key])
@@ -1728,9 +1737,13 @@ def draw_game(surface: pygame.Surface, game: GameUI, pointer: tuple[int, int], n
     if game.in_home:
         draw_home(surface, game, pointer)
     draw_workspace(surface, game, pointer, now)
-    dialog = game.match_study_dialog
-    if dialog is None:
-        return
+    if game.match_study_dialog is not None:
+        _draw_match_study_dialog(surface, game)
+    game.skin.finish(surface)
+
+
+def _draw_match_study_dialog(surface: pygame.Surface, game: GameUI) -> None:
+    assert (dialog := game.match_study_dialog) is not None
     skin = game.skin
     t = skin.language
     dialog_panel(surface, skin, (270, 145, 740, 510))
