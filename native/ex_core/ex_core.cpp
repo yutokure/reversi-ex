@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <system_error>
+#include <thread>
 
 #if defined(_WIN32)
 #define REX_EXPORT extern "C" __declspec(dllexport)
@@ -352,13 +354,15 @@ REX_EXPORT void rex_core_destroy_cancel(void* token) noexcept {
     delete static_cast<std::atomic_bool*>(token);
 }
 
-REX_EXPORT int rex_core_search(int width, int height, const Byte* walls, const Byte* stones, int side,
-                               int least, std::uint64_t budget_us, std::uint64_t max_nodes,
-                               int max_depth, int fixed_depth, int all_candidates, int preferred_square,
-                               void* token, MidgameCheckpoint callback, void* user) noexcept {
+REX_EXPORT int rex_core_search_policy(int width, int height, const Byte* walls, const Byte* stones, int side,
+                                      int least, std::uint64_t budget_us, std::uint64_t max_nodes,
+                                      int max_depth, int fixed_depth, int all_candidates, int policy_flags,
+                                      int preferred_square, void* token, MidgameCheckpoint callback,
+                                      void* user) noexcept {
     if (!callback || least < 0 || least > 1 || fixed_depth < 0 || fixed_depth > 1 ||
         all_candidates < 0 || all_candidates > 1 || max_depth < 1 || max_depth > max_midgame_depth ||
-        budget_us == 0 || budget_us > 60'000'000 || preferred_square < no_square) {
+        budget_us == 0 || budget_us > 60'000'000 || preferred_square < no_square ||
+        (policy_flags & ~midgame_policy_mask) != 0) {
         return invalid_input;
     }
     MidgameControl control{Clock::now() + std::chrono::microseconds(budget_us), max_nodes,
@@ -367,8 +371,17 @@ REX_EXPORT int rex_core_search(int width, int height, const Byte* walls, const B
     return with_board(width, height, walls, stones, side, [&](auto& board) {
         if (preferred_square >= board.squares) return invalid_input;
         return run_midgame(board, width, height, walls, side - 1, least != 0, control, max_depth,
-                           fixed_depth != 0, all_candidates != 0, preferred_square, callback, user);
+                           fixed_depth != 0, all_candidates != 0, policy_flags, preferred_square, callback, user);
     });
+}
+
+REX_EXPORT int rex_core_search(int width, int height, const Byte* walls, const Byte* stones, int side,
+                               int least, std::uint64_t budget_us, std::uint64_t max_nodes,
+                               int max_depth, int fixed_depth, int all_candidates, int preferred_square,
+                               void* token, MidgameCheckpoint callback, void* user) noexcept {
+    return rex_core_search_policy(width, height, walls, stones, side, least, budget_us, max_nodes,
+                                  max_depth, fixed_depth, all_candidates, 0, preferred_square, token,
+                                  callback, user);
 }
 
 REX_EXPORT int rex_core_legal(int width, int height, const Byte* walls, const Byte* stones,
