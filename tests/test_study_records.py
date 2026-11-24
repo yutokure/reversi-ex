@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from reversi_ex.ai.profiles import resolve_profile
+from reversi_ex.ai.profiles import ex_evaluation_asset, resolve_profile, set_ex_experiment
 from reversi_ex.ai.runtime import RULES_ID
 from reversi_ex.ai.search import search_ex
 from reversi_ex.analysis.series import candidate_evaluation, legal_candidates
@@ -199,6 +199,26 @@ class StudyRecordsTest(unittest.TestCase):
         exact_line, heuristic = (candidate_evaluation(migrated, candidate) for candidate in migrated.candidates)
         self.assertEqual((exact_line.score, exact_line.unit, exact_line.completeness), (6, "discs", "estimated"))
         self.assertEqual((heuristic.score, heuristic.value_kind, heuristic.scoring_id), (114, "ex_points", "ex_pt_v2_most"))
+
+    def test_learned_ex_study_retains_version_scale_asset_and_backend(self):
+        document = StudyDocument(initial_position())
+        selected = document.selected_node
+        standard = resolve_profile("ex", "very_hard")
+        trial = set_ex_experiment(standard, True)
+        entries = tuple(
+            NodeEvaluation(selected.node_id, selected.position.position_hash, profile, None, RULES_ID,
+                           ex_evaluation_asset(profile), search_ex(selected.position, profile, fixed_depth=1))
+            for profile in (standard, trial)
+        )
+        path = self.path.with_suffix(".analysis.json")
+        save_study_analysis(path, document, entries)
+        regular, experimental = load_study_analysis(path, document)
+        self.assertEqual((regular, experimental), entries)
+        self.assertNotEqual(regular.key, experimental.key)
+        self.assertEqual((regular.result.scoring_id, experimental.result.scoring_id),
+                         ("ex_pt_v3_most", "ex_pt_v5_most"))
+        self.assertEqual(experimental.result.backend, "ex-python")
+        self.assertEqual(experimental.result.asset_id, ex_evaluation_asset(trial))
 
     def test_legacy_mixed_zero_is_a_draw_only_when_the_saved_pv_proves_it(self):
         profile = resolve_profile("ex", "very_easy")
