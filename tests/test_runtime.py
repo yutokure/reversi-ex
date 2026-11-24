@@ -85,6 +85,14 @@ def ex_hangs_mid_frame(request, _resolution, _deadline, _stopped, connection):
     sleep(30)
 
 
+def ex_native_process_exit(request, resolution, deadline, stopped, connection):
+    from reversi_ex.ai.ex_core import _CORE_DISABLED
+
+    if not _CORE_DISABLED:
+        os._exit(17)
+    search_runtime._ex_worker(request, resolution, deadline, stopped, connection)
+
+
 def ex_interrupt_final_send(request, resolution, deadline, stopped, connection, *, marker, stall):
     class InterruptedConnection:
         def send(self, message):
@@ -101,6 +109,29 @@ def ex_interrupt_final_send(request, resolution, deadline, stopped, connection, 
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_unexpected_native_exit_restarts_within_the_python_backend(self):
+        board = initial_position(width=4, height=4)
+        profile = replace(resolve_profile("ex", "very_hard"), level=2)
+        with patch.object(search_runtime, "_ex_worker", ex_native_process_exit):
+            runtime = SearchRuntime()
+            try:
+                for expected in ("failed", "complete"):
+                    request = SearchRequest(SearchKind.GAME, "native-crash", 0, 0, board, profile, 0, board.side_to_move)
+                    self.assertTrue(runtime.submit(request))
+                    deadline = monotonic() + 4
+                    while (reply := runtime.poll(request)) is None and monotonic() < deadline:
+                        sleep(.005)
+                    self.assertIsNotNone(reply)
+                    self.assertEqual(reply.status, expected)
+                    if expected == "failed":
+                        self.assertIn("next search will use Python", reply.error)
+                    else:
+                        self.assertEqual(reply.result.backend, "ex-python-fallback")
+                        self.assertIn(reply.result.candidates[0].move, {move.coordinate for move in legal_moves(board)})
+            finally:
+                runtime.close()
+                self.assertTrue(runtime.wait_closed(3))
+
     @unittest.skipUnless(os.name == "posix", "POSIX connection framing")
     def test_ex_watchdog_reaps_a_worker_stuck_in_a_partial_frame(self):
         board = initial_position()

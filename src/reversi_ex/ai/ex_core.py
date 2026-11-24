@@ -26,6 +26,7 @@ _EXACT_STATUS: tuple[ExactStatus, ...] = ("complete", "timeout", "node_limit", "
 _MIDGAME_ABI = 1
 _MIDGAME_PV = 128
 _MIDGAME_STATUS = ("complete", "timeout", "node_limit", "ineligible", "invalid_input", "cancelled", "no_memory")
+_CORE_DISABLED = False
 
 
 class _ExactReply(Structure):
@@ -247,16 +248,17 @@ class NativeExCore:
         try:
             if cancelled is not None and cancelled():
                 return "cancelled"
-            remaining_us = int((deadline - monotonic()) * 1_000_000)
-            if remaining_us <= 0:
-                return "timeout"
             if monitor is not None:
                 monitor.start()
             preferred_index = -1 if preferred is None else position.topology.index_at(preferred)
             run = self._policy if policy else self._search
             option = (policy,) if policy else ()
+            board = self._board(position, None)
+            remaining_us = int((deadline - monotonic()) * 1_000_000)
+            if remaining_us <= 0:
+                return "timeout"
             status = run(
-                *self._board(position, None), position.victory is Victory.LEAST,
+                *board, position.victory is Victory.LEAST,
                 remaining_us, node_limit, depth_limit, fixed, all_candidates, *option, preferred_index, context,
                 receive, None,
             )
@@ -349,6 +351,8 @@ def _load_core(path: Path) -> NativeExCore:
 
 def available_core() -> NativeExCore | None:
     """Reuse a loaded compatible core and allow missing copies to be repaired."""
+    if _CORE_DISABLED:
+        return None
     override = environ.get("REVERSI_EX_NATIVE_CORE")
     if override:
         path = Path(override)
@@ -369,3 +373,9 @@ def available_core() -> NativeExCore | None:
         return _load_core(path.resolve(strict=True))
     except OSError:
         return None
+
+
+def disable_core_for_worker() -> None:
+    """Keep a replacement worker in the Python backend after a native process exit."""
+    global _CORE_DISABLED
+    _CORE_DISABLED = True

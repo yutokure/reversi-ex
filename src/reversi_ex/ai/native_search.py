@@ -6,6 +6,8 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from ..domain import Coordinate, Position, Victory
+from ..domain.board import opponent
+from .bitboard import BitBoard
 from .ex_core import MidgameSnapshot, available_core
 from .profiles import EX_NATIVE_ASSET
 from .result import EX_POINT_LIMIT, CandidateRange, EngineResult, ExCandidate
@@ -21,6 +23,68 @@ def _discs(utility: int, position: Position) -> int:
     if utility:
         utility -= _WIN_VALUE if utility > 0 else -_WIN_VALUE
     return -utility if position.victory is Victory.LEAST else utility
+
+
+class _CheckpointVerifier:
+    def __init__(self, position: Position, check_stop: Callable[[], None]) -> None:
+        self.position = position
+        self.check_stop = check_stop
+        self.board = BitBoard(position, check_stop=check_stop)
+        self.mover = position.side_to_move
+        self.moves = self.board.legal(self.mover)
+        self.passed = None
+        if not self.moves:
+            other = opponent(self.mover)
+            self.moves = self.board.legal(other)
+            if self.moves:
+                self.passed, self.mover = self.mover, other
+
+    def verify(self, snapshot: MidgameSnapshot) -> None:
+        board = self.board
+        if snapshot.passed is not self.passed or snapshot.legal_count != self.moves.bit_count():
+            raise OSError("Native EX checkpoint has the wrong root moves or pass.")
+        if not snapshot.candidates:
+            if _discs(snapshot.utility, self.position) != self._margin(self.mover):
+                raise OSError("Native EX returned the wrong terminal margin.")
+            return
+        previous = None
+        for line in snapshot.candidates:
+            self.check_stop()
+            bit = 1 << self.position.topology.index_at(line.move)
+            if (not bit & self.moves or previous is not None and line.utility > previous
+                    or (line.solved and not line.terminal)
+                    or (line.terminal != (abs(line.utility) > EX_POINT_LIMIT) and line.utility != 0)
+                    or snapshot.solved and not line.solved):
+                raise OSError("Native EX returned an invalid ranked candidate.")
+            previous = line.utility
+            if len(line.pv) == 1 and not (line.terminal and line.pv_complete):
+                continue
+            side = self.mover
+            undos = []
+            try:
+                for move in line.pv:
+                    self.check_stop()
+                    bit = 1 << self.position.topology.index_at(move)
+                    flips = board.flips(side, bit)
+                    if not flips and not board.legal(side):
+                        side = opponent(side)
+                        flips = board.flips(side, bit)
+                    if not flips:
+                        raise OSError("Native EX returned an illegal principal variation.")
+                    undos.append(board.make(side, bit, flips))
+                    side = opponent(side)
+                if line.terminal and line.pv_complete and (
+                    board.legal(side) or board.legal(opponent(side))
+                    or _discs(line.utility, self.position) != self._margin(self.mover)
+                ):
+                    raise OSError("Native EX's complete variation does not prove its terminal margin.")
+            finally:
+                for undo in reversed(undos):
+                    board.unmake(undo)
+
+    def _margin(self, side) -> int:
+        own, other = self.board.discs(side)
+        return own.bit_count() - other.bit_count()
 
 
 def _result(
@@ -79,12 +143,24 @@ def search_native_ex(
         return None
     backend = f"ex-native-{core.variant}-v2"
     last: EngineResult | None = None
+    verifier: _CheckpointVerifier | None = None
+
+    def check_stop() -> None:
+        if cancelled is not None and cancelled():
+            raise InterruptedError
+        if monotonic() >= deadline:
+            raise TimeoutError
 
     def receive(completed: float, snapshot: MidgameSnapshot) -> None:
-        nonlocal last
+        nonlocal last, verifier
+        if last is not None and snapshot.depth <= last.depth:
+            raise OSError("Native EX repeated or reversed a checkpoint depth.")
+        check_stop()
+        if verifier is None:
+            verifier = _CheckpointVerifier(position, check_stop)
+        verifier.verify(snapshot)
         result = _result(snapshot, position, scope, requested_scoring, backend)
-        if monotonic() >= deadline or (last is not None and snapshot.depth <= last.depth):
-            return
+        check_stop()
         last = result
         if metrics is not None:
             metrics.nodes = snapshot.nodes
@@ -99,6 +175,10 @@ def search_native_ex(
             position, deadline=deadline, depth_limit=depth_limit, all_candidates=scope is CandidateRange.ALL_CANDIDATES,
             on_snapshot=receive, fixed=fixed, cancelled=cancelled, node_limit=node_limit, preferred=preferred, policy=policy,
         )
+    except InterruptedError:
+        return replace(last, status="partial") if last is not None and retain_completed_on_cancel else None
+    except TimeoutError:
+        return replace(last, status="timeout") if last is not None and last.status != "incomplete" else last
     except (OSError, ValueError):
         return replace(last, status="partial") if last is not None else None
     if last is None:

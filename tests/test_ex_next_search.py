@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from reversi_ex.ai.profiles import resolve_profile
+from reversi_ex.ai.profiles import python_ex_profile, resolve_profile
 from reversi_ex.ai.result import CandidateRange
 from reversi_ex.ai.search import SearchExperiment, SearchMetrics, _Entry, _Search, _Table, search_ex
 from reversi_ex.domain import Cell, Victory, apply_move, initial_position, resolve_turn
@@ -18,7 +18,7 @@ class NextSearchTests(unittest.TestCase):
     def test_ground_truth_survives_ordering_with_and_without_a_collision_prone_table(self):
         fixture = Path(__file__).parent / "fixtures" / "exai" / "standard-9-empty.json"
         rows = loads(fixture.read_text())["rows"]
-        profile = replace(resolve_profile("ex", "very_hard"), budget_ms=5000)
+        profile = replace(python_ex_profile(resolve_profile("ex", "very_hard")), budget_ms=5000)
         for victory in Victory:
             position = parse_legacy_board("\n".join(rows), side_to_move=Cell.WHITE, victory=victory)
             utilities = exact_moves(position)
@@ -42,7 +42,7 @@ class NextSearchTests(unittest.TestCase):
 
     def test_fixed_depth_values_agree_on_irregular_rectangular_positions(self):
         board = ".BW...\n.BB...\n.BBB.#\n..W..W\n..WW.B\n.##..B\n.##.##"
-        profile = replace(resolve_profile("ex", "very_hard"), budget_ms=5000)
+        profile = replace(python_ex_profile(resolve_profile("ex", "very_hard")), budget_ms=5000)
         for victory in Victory:
             position = parse_legacy_board(board, side_to_move=Cell.WHITE, victory=victory)
             expected = search_ex(position, profile, fixed_depth=5, table_limit=0)
@@ -77,7 +77,7 @@ class NextSearchTests(unittest.TestCase):
 
     def test_aspiration_failures_retry_at_the_same_depth_before_publication(self):
         position = initial_position()
-        profile = resolve_profile("ex", "very_hard")
+        profile = python_ex_profile(resolve_profile("ex", "very_hard"))
         kwargs = {"fixed_depth": 4, "candidate_range": CandidateRange.BEST_MOVE}
         expected = search_ex(position, profile, **kwargs)
         original = _Search.root
@@ -109,7 +109,7 @@ class NextSearchTests(unittest.TestCase):
 
     def test_aspiration_timeout_during_research_keeps_last_completed_depth(self):
         position = initial_position()
-        profile = resolve_profile("ex", "very_hard")
+        profile = python_ex_profile(resolve_profile("ex", "very_hard"))
         original = _Search.root
         clock = 0.0
 
@@ -137,7 +137,7 @@ class NextSearchTests(unittest.TestCase):
 
     def test_time_based_depth_option_can_cross_very_hard_cap_before_deadline(self):
         position = initial_position()
-        profile = resolve_profile("ex", "very_hard")
+        profile = python_ex_profile(resolve_profile("ex", "very_hard"))
         original = _Search.root
         clock = 0.0
 
@@ -156,7 +156,7 @@ class NextSearchTests(unittest.TestCase):
 
     def test_dedicated_endgame_handles_passes_and_inactive_empty_regions(self):
         terrain = "#BW.#BW.##W..#".ljust(64, "#") + ("\n" + "#" * 64) * 63
-        profile = resolve_profile("ex", "very_hard")
+        profile = python_ex_profile(resolve_profile("ex", "very_hard"))
         for victory in Victory:
             for turn in (Cell.BLACK, Cell.WHITE):
                 position = parse_legacy_board(terrain, victory=victory, side_to_move=turn)
@@ -195,7 +195,7 @@ class NextSearchTests(unittest.TestCase):
             for limit in (0, 1, None):
                 with self.subTest(victory=victory, limit=limit):
                     result = search_ex(
-                        position, resolve_profile("ex", "very_hard"),
+                        position, python_ex_profile(resolve_profile("ex", "very_hard")),
                         scoring_id="actual_discs", table_limit=limit,
                         experiment=SearchExperiment(endgame_solver=True),
                     )
@@ -207,7 +207,7 @@ class NextSearchTests(unittest.TestCase):
     def test_anchor_stability_can_cut_wdl_scouts_with_disconnected_regions(self):
         rows = ["#BW." * 5 + "#WB." * 4, "#" * 64, "#B" * 31, "#" * 64]
         text = "\n".join(row.ljust(64, "#") for row in rows)
-        profile = resolve_profile("ex", "very_hard")
+        profile = python_ex_profile(resolve_profile("ex", "very_hard"))
         for victory in Victory:
             with self.subTest(victory=victory):
                 board = parse_legacy_board(text, victory=victory)
@@ -222,7 +222,7 @@ class NextSearchTests(unittest.TestCase):
 
     def test_wide_root_ordering_keeps_all_candidates_and_does_not_change_fixed_depth_values(self):
         text = "\n".join(["BW.#" * 16, "#" * 64] * 8)
-        profile = resolve_profile("ex", "very_hard")
+        profile = python_ex_profile(resolve_profile("ex", "very_hard"))
         option = SearchExperiment(wide_root_ordering=True, late_move_reductions=True)
         for victory in Victory:
             board = parse_legacy_board(text, victory=victory)
@@ -247,7 +247,7 @@ class NextSearchTests(unittest.TestCase):
         fixture = Path(__file__).parent / "fixtures" / "exai" / "tuning.json"
         record = next(case for case in loads(fixture.read_text()) if case["id"] == "tuning-standard-mid-most-mid-1")
         position = parse_legacy_board("\n".join(record["rows"]), side_to_move=Cell[record["turn"].upper()])
-        profile = resolve_profile("ex", "very_hard")
+        profile = python_ex_profile(resolve_profile("ex", "very_hard"))
         purpose = CandidateRange.BEST_MOVE
         experiment = SearchExperiment(late_move_reductions=True)
         metrics = SearchMetrics()

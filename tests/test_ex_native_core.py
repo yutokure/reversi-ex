@@ -15,14 +15,17 @@ import unittest
 from unittest.mock import Mock, patch
 
 from reversi_ex.ai.bitboard import BitBoard
-from reversi_ex.ai.ex_core import NativeExCore
+from reversi_ex.ai.ex_core import MidgameLine, MidgameSnapshot, NativeExCore
 from reversi_ex.ai.profiles import ex_evaluation_asset, python_ex_profile, resolve_profile, set_ex_experiment
 from reversi_ex.ai.result import CandidateRange
-from reversi_ex.ai.runtime import SearchKind, SearchRequest, SearchRuntime
+from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime, _NativeOrder
 from reversi_ex.ai.search import SearchExperiment, SearchMetrics, search_ex
+from reversi_ex.application.configuration import AiSeatConfig, MatchSettings
+from reversi_ex.application.game import GameSession
 from reversi_ex.domain import (
     Cell, Mode, Position, Victory, apply_move, count_discs, initial_position, legal_moves, resolve_turn,
 )
+from reversi_ex.storage.match_records import load_match, save_match
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -108,6 +111,85 @@ class GenericNativeCoreTests(unittest.TestCase):
             result = search_ex(initial_position(), resolve_profile("ex", "very_hard"), fixed_depth=1)
         self.assertEqual((result.backend, result.scoring_id, result.asset_id),
                          ("ex-python-fallback", "ex_pt_v3_most", "ex-v3-geometry-1"))
+
+    def test_illegal_native_variations_are_never_published_as_completed(self):
+        board = initial_position()
+        first = legal_moves(board)[0].coordinate
+        occupied = (3, 3)
+        forged = MidgameLine(occupied, 8195, (occupied,), True, True, True)
+        valid = MidgameLine(first, 3, (first,), False, False, True)
+        illegal_pv = replace(valid, pv=(first, occupied))
+
+        def run_candidate(line):
+            def search(_position, *, on_snapshot, **_settings):
+                if line is illegal_pv:
+                    on_snapshot(monotonic(), MidgameSnapshot(1, None, 4, False, 3, (valid,), 4, 0, 0))
+                on_snapshot(monotonic(), MidgameSnapshot(
+                    len(line.pv), None, 4, line.solved, line.utility, (line,), 9, 0, 0,
+                ))
+                return "complete"
+
+            core = Mock(variant="generic", has_midgame=True, search_midgame=search)
+            with patch("reversi_ex.ai.native_search.available_core", return_value=core):
+                return search_ex(board, resolve_profile("ex", "very_hard"), fixed_depth=2,
+                                 candidate_range=CandidateRange.BEST_MOVE)
+
+        self.assertEqual(run_candidate(forged).backend, "ex-python-fallback")
+        retained = run_candidate(illegal_pv)
+        self.assertEqual((retained.status, retained.depth, retained.candidates[0].pv), ("partial", 1, (first,)))
+
+    def test_cancel_monitor_startup_counts_against_absolute_deadline(self):
+        def delay_start(_thread):
+            sleep(.030)
+
+        with (patch("reversi_ex.ai.ex_core.Thread.start", autospec=True, side_effect=delay_start),
+              patch.object(self.core, "_search", wraps=self.core._search) as search):
+            status = self.core.search_midgame(
+                initial_position(), deadline=monotonic() + .020, depth_limit=2, all_candidates=False,
+                on_snapshot=lambda *_: self.fail("Expired search published a checkpoint."), cancelled=lambda: False,
+            )
+        self.assertEqual(status, "timeout")
+        search.assert_not_called()
+
+    def test_native_move_hints_reuse_only_the_same_match_and_settings(self):
+        position = initial_position()
+        profile = resolve_profile("ex", "very_hard")
+        request = SearchRequest(SearchKind.GAME, "owner", 0, 0, position, profile, 0, Cell.BLACK)
+        with patch.dict(os.environ, {"REVERSI_EX_NATIVE_CORE": str(self.library)}):
+            result = search_ex(position, profile, fixed_depth=3, candidate_range=CandidateRange.BEST_MOVE)
+        first, second = result.candidates[0].pv[:2]
+        next_position, _ = apply_move(position, first)
+        following = replace(request, position=next_position, color=next_position.side_to_move, position_revision=1)
+        orders = _NativeOrder()
+        orders.update(SearchReply(request, result.status, result))
+        self.assertEqual(orders.preferred(request), first)
+        self.assertEqual(orders.preferred(following), second)
+        for invalid in (dict(document_id="other"), dict(settings_revision=1), dict(kind=SearchKind.ANALYSIS),
+                        dict(profile=replace(profile, budget_ms=2200)), dict(scoring_id="actual_discs")):
+            self.assertIsNone(orders.preferred(replace(following, **invalid)))
+
+    def test_native_result_provenance_survives_match_save_and_replay(self):
+        profile = replace(resolve_profile("ex", "master"), level=3)
+        settings = MatchSettings(black=AiSeatConfig(profile), white=None)
+        game = GameSession.start(settings=settings, animate=False)
+        with patch.dict(os.environ, {"REVERSI_EX_NATIVE_CORE": str(self.library)}):
+            runtime = SearchRuntime()
+            try:
+                deadline = monotonic() + 4
+                while not game.events and monotonic() < deadline:
+                    game.update(runtime)
+                    sleep(0.005)
+            finally:
+                runtime.close()
+                self.assertTrue(runtime.wait_closed(4))
+        move = game.latest.last_move
+        self.assertIsNotNone(move)
+        self.assertEqual((move.search.engine_version, move.search.backend, move.search.asset_id),
+                         (profile.engine_version, f"ex-native-{self.core.variant}-v2", ex_evaluation_asset(profile)))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "match.json"
+            save_match(path, game)
+            self.assertEqual(load_match(path).latest.last_move, move)
 
     def test_native_midgame_cancels_between_completed_checkpoints(self):
         cancelled = Event()

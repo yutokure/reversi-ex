@@ -15,7 +15,10 @@ from uuid import uuid4
 from reversi_ex.domain import Cell, Color, Coordinate, MatchResult, Position, TurnResolution, Victory, apply_move, resolve_turn
 
 from . import native
-from .profiles import EX_ENGINE_VERSIONS, EX_NATIVE_VERSION, DifficultyId, EngineId, EngineProfile, resolve_profile
+from .profiles import (
+    EX_ENGINE_VERSIONS, EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION, DifficultyId, EngineId, EngineProfile,
+    resolve_profile,
+)
 from .result import CandidateRange, EngineResult
 
 RULES_ID = "reversi-ex-v1"
@@ -273,9 +276,13 @@ def _ex_worker(request, resolution, deadline, stopped, connection) -> None:
         _NATIVE_ORDER.update(reply)
 
 
-def _ex_worker_loop(connection: Connection, ready, stopped, run_request) -> None:
+def _ex_worker_loop(connection: Connection, ready, stopped, run_request, python_only: bool) -> None:
     """Serve one job at a time with bounded geometry and native move-order hints."""
     from . import search  # Load before reporting readiness.
+    if python_only:
+        from .ex_core import disable_core_for_worker
+
+        disable_core_for_worker()
 
     with connection:
         ready.set()
@@ -288,7 +295,7 @@ def _ex_worker_loop(connection: Connection, ready, stopped, run_request) -> None
 
 
 class _ExProcess:
-    def __init__(self) -> None:
+    def __init__(self, python_only: bool) -> None:
         context = get_context("spawn")
         self.connection, child = context.Pipe()
         self.ready = context.Event()
@@ -296,7 +303,7 @@ class _ExProcess:
         self.messages: SimpleQueue[tuple[float | None, SearchReply] | None] = SimpleQueue()
         self._reader = Thread(target=self._read, name="reversi-ex-replies", daemon=True)
         self.process = context.Process(
-            target=_ex_worker_loop, args=(child, self.ready, self.stopped, _ex_worker),
+            target=_ex_worker_loop, args=(child, self.ready, self.stopped, _ex_worker, python_only),
         )
         try:
             with child:
@@ -341,6 +348,7 @@ class SearchRuntime:
         self._bridge_path = bridge_path
         self._native = native.NativeBridge(bridge_path)
         self._ex_process: _ExProcess | None = None
+        self._ex_python_only = False
         self._condition = Condition()
         self._pending: dict[str, _Job] = {}
         self._replies: dict[str, SearchReply] = {}
@@ -683,7 +691,7 @@ class SearchRuntime:
             if self._ex_process is None or not self._ex_process.process.is_alive():
                 self._close_ex()
                 startup_by = monotonic() + _EX_STARTUP_TIMEOUT
-                self._ex_process = _ExProcess()
+                self._ex_process = _ExProcess(self._ex_python_only)
                 worker = self._ex_process
                 while not worker.ready.wait(0.005):
                     if job.stopped.is_set():
@@ -734,9 +742,15 @@ class SearchRuntime:
         except (EOFError, OSError):
             if job.stopped.is_set():
                 return interrupted_reply()
-            if request.kind is SearchKind.GAME and checkpoint is not None:
+            native_failed = (not self._ex_python_only
+                             and request.profile.engine_version in (EX_NATIVE_VERSION, EX_EXPERIMENTAL_VERSION))
+            if native_failed:
+                self._ex_python_only = True
+            if (request.kind is SearchKind.GAME or native_failed) and checkpoint is not None:
                 return interrupted_reply("partial")
-            return SearchReply(request, "failed", error="EX worker exited without a reply.")
+            error = ("EX native worker exited without a reply. The next search will use Python."
+                     if native_failed else "EX worker exited without a reply.")
+            return SearchReply(request, "failed", error=error)
         finally:
             if not reusable:
                 self._close_ex()
