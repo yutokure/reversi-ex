@@ -50,9 +50,8 @@ def ex_iteration_reply(request, depth):
     ))
 
 
-def ex_completes_iteration_after_stop(request, _resolution, ready, stopped, connection):
+def ex_completes_iteration_after_stop(request, _resolution, _deadline, stopped, connection):
     with connection:
-        ready.set()
         if request.seed:
             connection.send((monotonic(), ex_iteration_reply(request, 1)))
         Path(request.document_id).touch()
@@ -62,10 +61,9 @@ def ex_completes_iteration_after_stop(request, _resolution, ready, stopped, conn
         connection.send((None, ex_iteration_reply(request, 2)))
 
 
-def ex_hangs_after_progress(request, _resolution, ready, _stopped, connection):
+def ex_hangs_after_progress(request, _resolution, _deadline, _stopped, connection):
     with connection:
         Path(request.document_id).write_text(str(os.getpid()), encoding="ascii")
-        ready.set()
         if request.seed:
             first = monotonic()
             connection.send((first, ex_iteration_reply(request, 1)))
@@ -80,14 +78,8 @@ def ex_hangs_after_progress(request, _resolution, ready, _stopped, connection):
         sleep(30)
 
 
-def ex_interrupt_final_send(request, resolution, ready, stopped, connection, *, marker, stall):
+def ex_interrupt_final_send(request, resolution, deadline, stopped, connection, *, marker, stall):
     class InterruptedConnection:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            connection.close()
-
         def send(self, message):
             completed_at, _ = message
             if completed_at is not None:
@@ -97,10 +89,42 @@ def ex_interrupt_final_send(request, resolution, ready, stopped, connection, *, 
                 if stall:
                     sleep(30)
 
-    search_runtime._ex_worker(request, resolution, ready, stopped, InterruptedConnection())
+    with connection:
+        search_runtime._ex_worker(request, resolution, deadline, stopped, InterruptedConnection())
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_ex_worker_reuses_process_and_recovers_from_exit(self):
+        board = initial_position()
+        profile = resolve_profile("ex", "very_easy")
+        game = SearchRequest(SearchKind.GAME, "game", 0, 0, board, profile, 0, board.side_to_move)
+        study = replace(game, kind=SearchKind.ANALYSIS, document_id="study", job_id="study-job")
+        runtime = SearchRuntime()
+
+        def run(request):
+            self.assertTrue(runtime.submit(request))
+            deadline = monotonic() + 3
+            while monotonic() < deadline:
+                reply = runtime.poll(request)
+                if reply is not None:
+                    self.assertEqual(reply.request, request)
+                    self.assertTrue(reply.result.candidates)
+                    return runtime._ex_process.process
+                sleep(0.005)
+            self.fail("No EX reply")
+
+        try:
+            first = run(game)
+            self.assertIs(run(study), first)
+            first.kill()
+            first.join(1)
+            replacement = run(game)
+            self.assertIsNot(replacement, first)
+            self.assertTrue(replacement.is_alive())
+        finally:
+            runtime.close()
+            self.assertTrue(runtime.wait_closed(3))
+
     def test_real_ex_game_checkpoint_is_applied_once_after_watchdog_or_lost_final_reply(self):
         for scenario, difficulty, budget_ms in (
             ("watchdog", "easy", 300),
