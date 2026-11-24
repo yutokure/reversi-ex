@@ -43,9 +43,11 @@ class EngineProfile:
 
 EX_ENGINE_VERSION = "ex-v3"
 EX_EXPERIMENTAL_VERSION = "ex-v5-experiment"
+EX_NATIVE_VERSION = "ex-v6-native"
+EX_NATIVE_ASSET = "ex-v6-native-v3-1"
 EX_PROFILE_VERSION = 2
 EX_GEOMETRY_WEIGHTS = "ex-v3-geometry-1"
-EX_ENGINE_VERSIONS = frozenset(("ex-v1", "ex-v2", EX_ENGINE_VERSION, EX_EXPERIMENTAL_VERSION))
+EX_ENGINE_VERSIONS = frozenset(("ex-v1", "ex-v2", EX_ENGINE_VERSION, EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION))
 _UPPER_EX_LEVELS = (DifficultyId.VERY_HARD, DifficultyId.MASTER)
 
 _LEGACY_EX_LIMITS = {
@@ -130,23 +132,34 @@ def ex_evaluation_version(profile: EngineProfile) -> int:
         return 1
     if profile.engine_version == EX_EXPERIMENTAL_VERSION:
         return 5
-    if profile.engine_version == EX_ENGINE_VERSION and profile.difficulty_id in _UPPER_EX_LEVELS:
+    if profile.engine_version in (EX_ENGINE_VERSION, EX_NATIVE_VERSION) and profile.difficulty_id in _UPPER_EX_LEVELS:
         return 3
     return 2
 
 
 def supports_ex_experiment(profile: EngineProfile) -> bool:
     return (profile.engine_id is EngineId.EX and profile.difficulty_id in _UPPER_EX_LEVELS
-            and profile.engine_version in (EX_ENGINE_VERSION, EX_EXPERIMENTAL_VERSION))
+            and profile.engine_version in (EX_ENGINE_VERSION, EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION))
 
 
 def set_ex_experiment(profile: EngineProfile, enabled: bool) -> EngineProfile:
     if not supports_ex_experiment(profile):
         return profile
-    return replace(profile, engine_version=EX_EXPERIMENTAL_VERSION if enabled else EX_ENGINE_VERSION)
+    standard = resolve_profile(EngineId.EX, profile.difficulty_id)
+    return replace(standard, budget_ms=profile.budget_ms,
+                   engine_version=EX_EXPERIMENTAL_VERSION if enabled else standard.engine_version)
+
+
+def set_native_ex(profile: EngineProfile) -> EngineProfile:
+    if not supports_ex_experiment(profile):
+        return profile
+    return replace(profile, engine_version=EX_NATIVE_VERSION, profile_version=3,
+                   search_mode="time_iterative", level=None)
 
 
 def ex_evaluation_asset(profile: EngineProfile) -> str | None:
+    if profile.engine_version == EX_NATIVE_VERSION:
+        return EX_NATIVE_ASSET
     version = ex_evaluation_version(profile)
     if version == 5:
         from .evaluation import verified_learned_asset

@@ -1,9 +1,13 @@
-// Reversi EX Generic board and exact-search core. ABI v1.
+// Reversi EX Generic board, exact-search and midgame-search core.
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
 
 #if defined(_WIN32)
 #define REX_EXPORT extern "C" __declspec(dllexport)
@@ -20,7 +24,7 @@ constexpr int max_pv = 2 * max_exact_empties + 1;
 constexpr int no_square = -1;
 constexpr int infinity = 4097;
 
-enum Status { complete, timeout, node_limit, ineligible, invalid_input };
+enum Status { complete, timeout, node_limit, ineligible, invalid_input, cancelled, no_memory };
 
 struct ExactReply {
     std::int32_t score;
@@ -177,6 +181,11 @@ public:
         return result & empty;
     }
 
+    Set advance(const Set& bits, std::size_t dir) const noexcept {
+        const Direction& ray = directions[dir];
+        return (bits & ray.paths[0]).shift(ray.delta);
+    }
+
     Set flips(int side, int square) const noexcept {
         Set result;
         if (!empty.has(square)) return result;
@@ -322,9 +331,45 @@ template <std::size_t Words>
 void copy_bits(const Bits<Words>& bits, int squares, Word* output) noexcept {
     for (int i = 0; i < (squares + 63) / 64; ++i) output[i] = bits.words[i];
 }
+
+#include "evaluation_v3.inl"
+#include "midgame.inl"
 } // namespace
 
 REX_EXPORT int rex_core_version() noexcept { return 1; }
+
+REX_EXPORT int rex_core_search_version() noexcept { return 1; }
+
+REX_EXPORT void* rex_core_create_cancel() noexcept {
+    return new (std::nothrow) std::atomic_bool{false};
+}
+
+REX_EXPORT void rex_core_request_cancel(void* token) noexcept {
+    if (token) static_cast<std::atomic_bool*>(token)->store(true, std::memory_order_relaxed);
+}
+
+REX_EXPORT void rex_core_destroy_cancel(void* token) noexcept {
+    delete static_cast<std::atomic_bool*>(token);
+}
+
+REX_EXPORT int rex_core_search(int width, int height, const Byte* walls, const Byte* stones, int side,
+                               int least, std::uint64_t budget_us, std::uint64_t max_nodes,
+                               int max_depth, int fixed_depth, int all_candidates, int preferred_square,
+                               void* token, MidgameCheckpoint callback, void* user) noexcept {
+    if (!callback || least < 0 || least > 1 || fixed_depth < 0 || fixed_depth > 1 ||
+        all_candidates < 0 || all_candidates > 1 || max_depth < 1 || max_depth > max_midgame_depth ||
+        budget_us == 0 || budget_us > 60'000'000 || preferred_square < no_square) {
+        return invalid_input;
+    }
+    MidgameControl control{Clock::now() + std::chrono::microseconds(budget_us), max_nodes,
+                           static_cast<const std::atomic_bool*>(token)};
+    if (control.stop()) return control.status;
+    return with_board(width, height, walls, stones, side, [&](auto& board) {
+        if (preferred_square >= board.squares) return invalid_input;
+        return run_midgame(board, width, height, walls, side - 1, least != 0, control, max_depth,
+                           fixed_depth != 0, all_candidates != 0, preferred_square, callback, user);
+    });
+}
 
 REX_EXPORT int rex_core_legal(int width, int height, const Byte* walls, const Byte* stones,
                               int side, Word* output) noexcept {

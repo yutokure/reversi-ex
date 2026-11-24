@@ -1,13 +1,17 @@
 """Explicitly loaded experimental Generic EX core for rule probes and exact search."""
 
-from collections.abc import Iterable
-from ctypes import CDLL, POINTER, Structure, byref, c_char_p, c_int, c_int32, c_uint32, c_uint64
+from collections.abc import Callable, Iterable
+from ctypes import (
+    CDLL, CFUNCTYPE, POINTER, Structure, byref, c_char_p, c_int, c_int32, c_uint32, c_uint64, c_void_p,
+)
 from dataclasses import dataclass
 from functools import lru_cache
 from math import isfinite
 from os import environ
 from pathlib import Path
 import sys
+from threading import Event, Thread
+from time import monotonic
 from typing import Literal
 
 from ..domain.board import Cell, Color, Coordinate, Position, Victory
@@ -19,6 +23,9 @@ _ABI = 1
 MAX_EXACT_EMPTIES = 24
 _MAX_PV = 49
 _EXACT_STATUS: tuple[ExactStatus, ...] = ("complete", "timeout", "node_limit", "ineligible")
+_MIDGAME_ABI = 1
+_MIDGAME_PV = 128
+_MIDGAME_STATUS = ("complete", "timeout", "node_limit", "ineligible", "invalid_input", "cancelled", "no_memory")
 
 
 class _ExactReply(Structure):
@@ -28,6 +35,48 @@ class _ExactReply(Structure):
         ("nodes", c_uint64),
         ("pv", c_int32 * _MAX_PV),
     ]
+
+
+class _MidgameLine(Structure):
+    _fields_ = [
+        ("square", c_int32), ("utility", c_int32), ("flags", c_uint32),
+        ("pv_length", c_uint32), ("pv", c_int32 * _MIDGAME_PV),
+    ]
+
+
+class _MidgameSnapshot(Structure):
+    _fields_ = [
+        ("depth", c_int32), ("passed", c_int32), ("legal_count", c_int32),
+        ("solved", c_int32), ("root_utility", c_int32), ("nodes", c_uint64),
+        ("candidate_count", c_uint32), ("candidates", POINTER(_MidgameLine)),
+        ("tt_hits", c_uint64), ("tt_cutoffs", c_uint64),
+    ]
+
+
+_Checkpoint = CFUNCTYPE(None, POINTER(_MidgameSnapshot), c_void_p)
+
+
+@dataclass(frozen=True, slots=True)
+class MidgameLine:
+    move: Coordinate
+    utility: int
+    pv: tuple[Coordinate, ...]
+    terminal: bool
+    solved: bool
+    pv_complete: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MidgameSnapshot:
+    depth: int
+    passed: Color | None
+    legal_count: int
+    solved: bool
+    utility: int
+    candidates: tuple[MidgameLine, ...]
+    nodes: int
+    tt_hits: int
+    tt_cutoffs: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +123,121 @@ class NativeExCore:
         except AttributeError as error:
             raise OSError("Generic EX core exports are missing.") from error
         self._library = dll
+        self.has_midgame = self._bind_midgame(board_args)
+
+    def _bind_midgame(self, board_args: tuple) -> bool:
+        try:
+            version = self._library.rex_core_search_version
+            version.argtypes = ()
+            version.restype = c_int
+            if version() != _MIDGAME_ABI:
+                return False
+            self._create_cancel = self._library.rex_core_create_cancel
+            self._cancel = self._library.rex_core_request_cancel
+            self._destroy_cancel = self._library.rex_core_destroy_cancel
+            self._search = self._library.rex_core_search
+        except AttributeError:
+            return False
+        self._create_cancel.argtypes = ()
+        self._create_cancel.restype = c_void_p
+        for operation in (self._cancel, self._destroy_cancel):
+            operation.argtypes = (c_void_p,)
+            operation.restype = None
+        self._search.argtypes = (
+            *board_args, c_int, c_uint64, c_uint64, c_int, c_int, c_int, c_int,
+            c_void_p, _Checkpoint, c_void_p,
+        )
+        self._search.restype = c_int
+        return True
+
+    def _snapshot(self, board: Position, raw: _MidgameSnapshot, all_candidates: bool) -> MidgameSnapshot:
+        size = len(board.stones)
+        topology = board.topology
+        maximum = raw.legal_count if all_candidates else min(1, raw.legal_count)
+        if (not 0 <= raw.legal_count <= size or raw.candidate_count != maximum
+                or not 0 <= raw.depth <= _MIDGAME_PV or raw.passed not in (0, int(board.side_to_move))
+                or raw.solved not in (0, 1) or raw.candidate_count and not raw.candidates):
+            raise OSError("Native EX midgame returned an invalid checkpoint.")
+        candidates = []
+        seen = set()
+        for index in range(raw.candidate_count):
+            line = raw.candidates[index]
+            if (not 1 <= line.pv_length <= min(raw.depth, _MIDGAME_PV) or line.flags & ~7
+                    or line.square != line.pv[0] or line.square in seen or abs(line.utility) > 8192 + size):
+                raise OSError("Native EX midgame returned an invalid candidate.")
+            seen.add(line.square)
+            try:
+                pv = tuple(topology.coordinates(square) for square in line.pv[:line.pv_length])
+            except ValueError as error:
+                raise OSError("Native EX midgame returned a PV outside the board.") from error
+            candidates.append(MidgameLine(
+                pv[0], line.utility, pv, bool(line.flags & 1), bool(line.flags & 2), bool(line.flags & 4),
+            ))
+        if candidates and raw.root_utility != candidates[0].utility:
+            raise OSError("Native EX midgame root and best candidate disagree.")
+        return MidgameSnapshot(
+            raw.depth, Cell(raw.passed) if raw.passed else None, raw.legal_count, bool(raw.solved),
+            raw.root_utility, tuple(candidates), raw.nodes, raw.tt_hits, raw.tt_cutoffs,
+        )
+
+    def search_midgame(
+        self, position: Position, *, deadline: float, depth_limit: int, all_candidates: bool,
+        on_snapshot: Callable[[float, MidgameSnapshot], None], cancelled: Callable[[], bool] | None = None,
+        fixed: bool = False, node_limit: int = 0, preferred: Coordinate | None = None,
+    ) -> str:
+        """Run an entire search in C++, with one callback per completed root depth."""
+        if not self.has_midgame:
+            return "ineligible"
+        if not (isfinite(deadline) and 1 <= depth_limit <= _MIDGAME_PV and 0 <= node_limit < 2 ** 64):
+            raise ValueError("Invalid native EX search limits.")
+        context = self._create_cancel()
+        if not context:
+            return "no_memory"
+        done = Event()
+        failure: list[BaseException] = []
+
+        def watch() -> None:
+            while not done.wait(.004):
+                if cancelled is not None and cancelled():
+                    self._cancel(context)
+                    return
+
+        @_Checkpoint
+        def receive(pointer, _unused) -> None:
+            if failure:
+                return
+            try:
+                captured = monotonic()
+                if captured < deadline:
+                    on_snapshot(captured, self._snapshot(position, pointer.contents, all_candidates))
+            except BaseException as error:
+                failure.append(error)
+                self._cancel(context)
+
+        monitor = Thread(target=watch, name="ex-native-cancel", daemon=True) if cancelled is not None else None
+        try:
+            if cancelled is not None and cancelled():
+                return "cancelled"
+            remaining_us = int((deadline - monotonic()) * 1_000_000)
+            if remaining_us <= 0:
+                return "timeout"
+            if monitor is not None:
+                monitor.start()
+            preferred_index = -1 if preferred is None else position.topology.index_at(preferred)
+            status = self._search(
+                *self._board(position, None), position.victory is Victory.LEAST,
+                remaining_us, node_limit, depth_limit, fixed, all_candidates, preferred_index, context, receive, None,
+            )
+            if failure:
+                raise failure[0]
+            if not 0 <= status < len(_MIDGAME_STATUS):
+                raise OSError("Native EX midgame returned an unsupported status.")
+            return _MIDGAME_STATUS[status]
+        finally:
+            done.set()
+            if monitor is not None and monitor.ident is not None:
+                monitor.join()
+            self._destroy_cancel(context)
 
     @staticmethod
     def _board(position: Position, side: Color | None) -> tuple[int, int, bytes, bytes, int]:

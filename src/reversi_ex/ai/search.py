@@ -11,7 +11,8 @@ from ..domain.rules import iter_legal_moves
 from .bitboard import BitBoard, Geometry
 from .evaluation import Evaluation
 from .profiles import (
-    EX_ENGINE_VERSION, EX_ENGINE_VERSIONS, EX_EXPERIMENTAL_VERSION, DifficultyId, EngineId, EngineProfile,
+    EX_ENGINE_VERSION, EX_ENGINE_VERSIONS, EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION,
+    DifficultyId, EngineId, EngineProfile,
     ex_evaluation_version, resolve_profile,
 )
 from .result import EX_POINT_LIMIT, Candidate, CandidateRange, EngineResult, ExCandidate
@@ -867,6 +868,7 @@ def search_ex(
     metrics: SearchMetrics | None = None,
     deadline: float | None = None,
     experiment: SearchExperiment | None = None,
+    native_preferred: Coordinate | None = None,
 ) -> EngineResult:
     """Search one position with a shared deadline and complete root checkpoints."""
     if profile.engine_id is not EngineId.EX:
@@ -876,15 +878,32 @@ def search_ex(
     if fixed_depth is not None and not 1 <= fixed_depth <= _MAX_DEPTH:
         raise ValueError(f"Fixed depth must be between 1 and {_MAX_DEPTH} placements.")
     candidate_range = CandidateRange(candidate_range)
+    started = monotonic()
+    own_deadline = started + profile.budget_ms / 1000
+    deadline = own_deadline if deadline is None else min(deadline, own_deadline)
+    native_profile = profile.engine_version == EX_NATIVE_VERSION
+    if native_profile and evaluation_version in (None, 3) and experiment is None and table_limit is None:
+        from .native_search import search_native_ex
+
+        result = search_native_ex(
+            position, deadline=deadline, depth_limit=fixed_depth or profile.level or _MAX_DEPTH,
+            scope=candidate_range, requested_scoring=scoring_id, fixed=fixed_depth is not None, cancelled=cancelled,
+            retain_completed_on_cancel=retain_completed_on_cancel, on_checkpoint=on_checkpoint,
+            metrics=metrics, preferred=native_preferred,
+        )
+        if result is not None:
+            return result
+    if native_profile:
+        standard = resolve_profile(EngineId.EX, profile.difficulty_id)
+        profile = replace(standard, budget_ms=profile.budget_ms, engine_version=EX_ENGINE_VERSION)
     experimental_profile = profile.engine_version == EX_EXPERIMENTAL_VERSION
     if experimental_profile and experiment is None:
         experiment = _EXPERIMENTAL_PRESET
     use_native = (experiment is not None and experiment.native_exact and fixed_depth is None
                   and candidate_range is CandidateRange.BEST_MOVE and scoring_id in (None, _DISC_SCORING))
-    python_backend = _PYTHON_BACKEND if experimental_profile or use_native else None
-    started = monotonic()
-    own_deadline = started + profile.budget_ms / 1000
-    deadline = own_deadline if deadline is None else min(deadline, own_deadline)
+    python_backend = "ex-python-fallback" if native_profile else (
+        _PYTHON_BACKEND if experimental_profile or use_native else None
+    )
     version = ex_evaluation_version(profile) if evaluation_version is None else evaluation_version
     requested = scoring_id or f"ex_pt_v{version}_{position.victory.value}"
     passed = first = last = search = legal_count = None
