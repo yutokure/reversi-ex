@@ -86,7 +86,7 @@ def draw_minimap(
         clip = surface.get_clip()
         surface.set_clip(clip.clip(minimap))
         try:
-            pygame.draw.circle(surface, "#F0A885", marker, 3)
+            pygame.draw.circle(surface, palette.LAST_MOVE, marker, 3)
         finally:
             surface.set_clip(clip)
     return minimap
@@ -163,6 +163,38 @@ def draw_wall(surface: pygame.Surface, bounds: pygame.Rect, color: str) -> None:
     surface.blit(_wall_image(bounds.width, color), bounds)
 
 
+def draw_square_cursor(surface: pygame.Surface, bounds: pygame.Rect, *,
+                       focused: bool = False, hovered: bool = False) -> None:
+    """Outline the pointer square and use corner brackets for keyboard focus."""
+    tile = bounds.width
+    if hovered:
+        inset = min(2, tile // 4)
+        pygame.draw.rect(surface, palette.ACCENT, bounds.inflate(-2 * inset, -2 * inset),
+                         width=1, border_radius=min(4, tile // 5))
+    if focused:
+        inset = min(4, tile // 5)
+        frame = bounds.inflate(-2 * inset, -2 * inset)
+        if tile <= 4:
+            pygame.draw.rect(surface, palette.FOCUS, frame, width=1)
+            return
+        length = max(1, min(frame.width // 2 - 1, tile // 4))
+        width = 2 if tile >= MIN_INTERACTION_TILE else 1
+        for x, dx in ((frame.left, 1), (frame.right - 1, -1)):
+            for y, dy in ((frame.top, 1), (frame.bottom - 1, -1)):
+                pygame.draw.lines(surface, palette.FOCUS, False,
+                                  ((x, y + dy * length), (x, y), (x + dx * length, y)), width)
+
+
+def _draw_last_marker(surface: pygame.Surface, bounds: pygame.Rect) -> None:
+    x, y = bounds.center
+    if bounds.width < 5:
+        pygame.draw.rect(surface, palette.LAST_MOVE, (x, y, 1, 1))
+        return
+    radius = max(1, min(9, bounds.width // 7))
+    for size, color in ((radius + 1, palette.BACKGROUND), (radius, palette.LAST_MOVE)):
+        pygame.draw.polygon(surface, color, ((x, y - size), (x + size, y), (x, y + size), (x - size, y)))
+
+
 @lru_cache(maxsize=8)
 def _grid_image(width: int, height: int, tile: int, parity: int) -> pygame.Surface:
     grid = pygame.Surface((width * tile, height * tile))
@@ -218,7 +250,7 @@ def _draw_coordinates(surface: pygame.Surface, skin: Skin, geometry: BoardGeomet
 def draw_board(
     surface: pygame.Surface, skin: Skin, geometry: BoardGeometry, position: Position, *,
     legal: frozenset[Coordinate] = frozenset(), last: Coordinate | None = None, focus: Coordinate | None = None,
-    animation: MoveAnimation | None = None, now_ms: int = 0,
+    animation: MoveAnimation | None = None, now_ms: int = 0, pointer: Coordinate | None = None,
 ) -> None:
     visible = geometry.visible_rect
     if not visible:
@@ -236,19 +268,19 @@ def draw_board(
     surface.set_clip(clip)
     try:
         draw_grid(surface, geometry, cells)
-        _draw_pieces(surface, skin, geometry, position, cells, legal, last, focus, animation, now_ms)
+        hover = geometry.square_at(skin.pointer if pointer is None else pointer)
+        _draw_pieces(surface, geometry, position, cells, legal, last, focus, hover, animation, now_ms)
         pygame.draw.rect(surface, palette.BOARD_EDGE, visible, width=1)
     finally:
         surface.set_clip(old_clip)
 
 
 def _draw_pieces(
-    surface: pygame.Surface, skin: Skin, geometry: BoardGeometry, position: Position, cells: pygame.Rect,
-    legal: frozenset[Coordinate], last: Coordinate | None, focus: Coordinate | None,
+    surface: pygame.Surface, geometry: BoardGeometry, position: Position, cells: pygame.Rect,
+    legal: frozenset[Coordinate], last: Coordinate | None, focus: Coordinate | None, hover: Coordinate | None,
     animation: MoveAnimation | None, now_ms: int,
 ) -> None:
     tile = geometry.tile
-    hover = geometry.square_at(skin.pointer)
     flipped = frozenset(animation.event.move.flipped_indices) if animation else frozenset()
     elapsed = now_ms - animation.opened_ms if animation else 0
     radius = max(1, round(tile * 0.38))
@@ -274,11 +306,10 @@ def _draw_pieces(
                     stone_radius = max(1, round(radius * (1.12 - 0.12 * progress)))
                 draw_board_stone(surface, cell, tile, stone_radius, center, compression=compression)
             elif square in legal:
-                pygame.draw.circle(surface, palette.ACCENT if square == hover else "#548E99",
+                pygame.draw.circle(surface, palette.LEGAL_MOVE,
                                    center, max(1, min(5, tile // 6)))
             if square == last:
-                pygame.draw.circle(surface, palette.ACCENT, bounds.center, max(1, tile // 8), width=min(2, max(1, tile // 12)))
-            if square == focus or (square == hover and square in legal):
-                inset = min(5, tile // 4)
-                pygame.draw.rect(surface, palette.ACCENT, bounds.inflate(-inset, -inset),
-                                 width=1 if tile < MIN_INTERACTION_TILE else 2, border_radius=min(6, tile // 4))
+                _draw_last_marker(surface, bounds)
+            hovered = square == hover and square in legal
+            if square == focus or hovered:
+                draw_square_cursor(surface, bounds, focused=square == focus, hovered=hovered)

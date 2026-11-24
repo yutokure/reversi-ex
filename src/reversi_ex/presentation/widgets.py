@@ -316,6 +316,13 @@ class Skin:
         pygame.draw.rect(surface, fill, rect, border_radius=CONTROL_RADIUS)
         pygame.draw.rect(surface, stroke if enabled else palette.SEPARATOR, rect,
                          width=2 if pressed else 1, border_radius=CONTROL_RADIUS)
+        if danger and enabled and rect.width >= 28 and rect.height >= 24:
+            x, y = rect.right - 5, rect.top + 5
+            pygame.draw.polygon(surface, palette.DANGER, ((x, y), (x - 7, y), (x, y + 7)))
+        elif not enabled and rect.width >= 28 and rect.height >= 24:
+            y = rect.bottom - 3
+            for x in (rect.centerx - 8, rect.centerx, rect.centerx + 8):
+                pygame.draw.line(surface, palette.BORDER, (x - 2, y), (x + 2, y))
         if selected and enabled:
             marker_width = rect.width - 16 if tab else min(22, rect.width - 12)
             if marker_width > 0:

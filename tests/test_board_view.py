@@ -203,3 +203,21 @@ class BoardDrawingTests(unittest.TestCase):
         self.present()
         shaded.assert_not_called()
         self.assertEqual(self.surface.get_at(camera.geometry.bounds(square).center), pygame.Color("#111923"))
+
+    def test_legal_last_pointer_and_keyboard_have_distinct_marks(self):
+        initial = initial_position(Mode.NORMAL)
+        last = legal_moves(initial)[0].coordinate
+        position, _ = apply_move(initial, last)
+        legal = frozenset(move.coordinate for move in legal_moves(position))
+        focus, hover = sorted(legal)[:2]
+        geometry = BoardGeometry.fit(position.topology, pygame.Rect(52, 48, 384, 384))
+        focus_bounds = geometry.bounds(focus)
+        hover_bounds = geometry.bounds(hover)
+        draw_board(self.surface, self.skin, geometry, position, legal=legal, last=last, focus=focus,
+                   pointer=hover_bounds.center)
+        self.present()
+        self.assertEqual(self.surface.get_at(geometry.bounds(last).center), pygame.Color(palette.LAST_MOVE))
+        self.assertEqual(self.surface.get_at(focus_bounds.center), pygame.Color(palette.LEGAL_MOVE))
+        self.assertEqual(self.surface.get_at((focus_bounds.left + 4, focus_bounds.top + 4)), pygame.Color(palette.FOCUS))
+        self.assertNotEqual(self.surface.get_at((focus_bounds.centerx, focus_bounds.top + 4)), pygame.Color(palette.FOCUS))
+        self.assertEqual(self.surface.get_at((hover_bounds.centerx, hover_bounds.top + 2)), pygame.Color(palette.ACCENT))
