@@ -37,20 +37,23 @@ def _learned_v4() -> tuple[str, dict[Victory, dict[str, tuple[int, ...]]]]:
     """Open and validate the opt-in asset once in each worker."""
     try:
         from ._learned_v4 import PAYLOAD, SHA256
-    except ImportError as exc:
-        raise ValueError("The learned EX v4 evaluation asset is missing.") from exc
+    except (ImportError, SyntaxError) as exc:
+        raise ValueError("The learned EX evaluation asset could not be loaded.") from exc
+    if type(PAYLOAD) is not bytes or type(SHA256) is not str:
+        raise ValueError("The learned EX evaluation asset has an invalid format.")
     digest = sha256(PAYLOAD).hexdigest()
     if digest != SHA256:
         raise ValueError("The learned EX v4 evaluation asset failed its SHA-256 check.")
     asset = json.loads(PAYLOAD)
     schema = {rule.value: list(features) for rule, features in V4_FEATURE_NAMES.items()}
-    if asset.get("version") != 5 or asset.get("feature_schema") != schema:
+    if (not isinstance(asset, dict) or asset.get("version") != 5 or asset.get("feature_schema") != schema
+            or not isinstance(asset.get("weights"), dict)):
         raise ValueError("The learned EX v4 evaluation asset has an incompatible feature schema.")
     weights = {}
     valid_keys = {"all", "0", "1", "2", "0:open", "1:open", "2:open", "0:walls", "1:walls", "2:walls"}
     for rule in Victory:
-        scopes = asset["weights"].get(rule.value, {})
-        if "all" not in scopes or set(scopes) - valid_keys or any(
+        scopes = asset["weights"].get(rule.value)
+        if not isinstance(scopes, dict) or "all" not in scopes or set(scopes) - valid_keys or any(
             not isinstance(row, list) or len(row) != len(schema[rule.value])
             or any(type(weight) is not int or abs(weight) > 8192 for weight in row)
             for row in scopes.values()
@@ -58,6 +61,11 @@ def _learned_v4() -> tuple[str, dict[Victory, dict[str, tuple[int, ...]]]]:
             raise ValueError(f"The learned EX v4 evaluation asset has invalid weights for {rule}.")
         weights[rule] = {scope: tuple(row) for scope, row in scopes.items()}
     return f"sha256:{digest}", weights
+
+
+def verified_learned_asset() -> str:
+    """Return the ID for the validated learned evaluation bundled with EX."""
+    return _learned_v4()[0]
 
 
 def stable_stones(

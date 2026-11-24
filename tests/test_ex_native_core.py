@@ -1,0 +1,257 @@
+"""Generic EX is checked against the independent domain rules and exact minimax."""
+
+import os
+from dataclasses import replace
+from functools import cache
+from pathlib import Path
+from random import Random
+from shutil import which
+from subprocess import run
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+import unittest
+from unittest.mock import Mock, patch
+
+from reversi_ex.ai.bitboard import BitBoard
+from reversi_ex.ai.ex_core import NativeExCore
+from reversi_ex.ai.profiles import ex_evaluation_asset, resolve_profile, set_ex_experiment
+from reversi_ex.ai.result import CandidateRange
+from reversi_ex.ai.runtime import SearchKind, SearchRequest, SearchRuntime
+from reversi_ex.ai.search import SearchExperiment, SearchMetrics, search_ex
+from reversi_ex.domain import (
+    Cell, Mode, Position, Victory, apply_move, count_discs, initial_position, legal_moves, resolve_turn,
+)
+
+_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _position(rows, victory=Victory.MOST, side=Cell.BLACK):
+    cells = dict(zip(".BW#", Cell))
+    return Position.from_rows(([cells[character] for character in row] for row in rows),
+                              side_to_move=side, victory=victory)
+
+
+def _mask(indices):
+    return sum(1 << index for index in indices)
+
+
+def _absolute_margin(position, side):
+    counts = count_discs(position)
+    return counts.black - counts.white if side is Cell.BLACK else counts.white - counts.black
+
+
+@cache
+def _reference_utility(position, scoring):
+    turn = resolve_turn(position)
+    if turn.result is not None:
+        margin = _absolute_margin(position, position.side_to_move)
+        utility = -margin if position.victory is Victory.LEAST else margin
+        return (utility > 0) - (utility < 0) if scoring == "wdl" else utility
+    if turn.passed is not None:
+        return -_reference_utility(turn.position, scoring)
+    return max(-_reference_utility(apply_move(position, move.coordinate)[0], scoring)
+               for move in legal_moves(position))
+
+
+def _late_position(mode, width, height, empties, seed):
+    position = initial_position(mode, width, height)
+    random = Random(seed)
+    while position.stones.count(Cell.EMPTY) - position.topology.wall_mask.count(1) > empties:
+        turn = resolve_turn(position)
+        if turn.result is not None:
+            break
+        move = random.choice(legal_moves(turn.position))
+        position, _ = apply_move(turn.position, move.coordinate)
+    return position
+
+
+class GenericNativeCoreTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        library = os.environ.get("REVERSI_EX_NATIVE_CORE")
+        if library:
+            cls.library = Path(library).resolve()
+            cls.core = NativeExCore(library)
+            return
+        compiler = which("g++")
+        if not compiler or not sys.platform.startswith("linux"):
+            raise unittest.SkipTest("Set REVERSI_EX_NATIVE_CORE to an explicitly built Generic library.")
+        directory = Path(cls.enterClassContext(TemporaryDirectory()))
+        library = directory / "libreversi_ex_core.so"
+        run([compiler, "-std=c++20", "-O3", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-fPIC",
+             "-shared", "-fvisibility=hidden", str(_ROOT / "native/ex_core/ex_core.cpp"), "-o", str(library)],
+            check=True, timeout=60)
+        cls.library = library
+        cls.core = NativeExCore(library)
+
+    def assert_rule_parity(self, position):
+        topology = position.topology
+        python = BitBoard(position)
+        for side in (Cell.BLACK, Cell.WHITE):
+            domain = legal_moves(position, side)
+            self.assertEqual(self.core.legal_bits(position, side),
+                             _mask(topology.index_at(move.coordinate) for move in domain))
+            self.assertEqual(self.core.legal_bits(position, side), python.legal(side))
+            for move in domain[:24]:
+                self.assertEqual(self.core.flip_bits(position, move.coordinate, side), _mask(move.flipped_indices))
+                self.assertEqual(self.core.flip_bits(position, move.coordinate, side),
+                                 python.flips(side, 1 << topology.index_at(move.coordinate)))
+            legal = {move.coordinate for move in domain}
+            illegal = next((topology.coordinates(index) for index in range(len(position.stones))
+                            if topology.coordinates(index) not in legal), None)
+            if illegal is not None:
+                self.assertEqual(self.core.flip_bits(position, illegal, side), 0)
+
+    def test_generic_legal_and_flips_across_word_boundaries(self):
+        random = Random(60206)
+        for width, height in ((4, 4), (8, 8), (7, 11), (31, 7), (33, 11), (63, 17), (64, 32), (64, 64)):
+            for weights in ((5, 5, 5, 2), (15, 2, 2, 1)):
+                with self.subTest(size=(width, height), density=weights):
+                    rows = [random.choices(".BW#", weights=weights, k=width) for _ in range(height)]
+                    self.assert_rule_parity(_position(rows))
+
+    def test_full_width_rays_stop_at_walls_and_row_ends(self):
+        rows = ["#" * 64 for _ in range(64)]
+        rows[61] = "." + "W" * 62 + "B"
+        position = _position(rows)
+        first = 61 * 64
+        self.assertEqual(self.core.legal_bits(position), 1 << first)
+        self.assertEqual(self.core.flip_bits(position, (0, 61)), _mask(range(first + 1, first + 63)))
+        rows[61] = "." + "W" * 30 + "#" + "W" * 31 + "B"
+        self.assertEqual(self.core.legal_bits(_position(rows)), 0)
+        self.assertEqual(self.core.legal_bits(_position(("......W", "B......", ".......", "......."))), 0)
+
+    def assert_exact_parity(self, position, scoring):
+        expected = _reference_utility(position, scoring)
+        reply = self.core.solve_exact(position, budget_ms=2000, scoring=scoring)
+        self.assertEqual(reply.status, "complete")
+        real_score = -expected if scoring == "actual_discs" and position.victory is Victory.LEAST else expected
+        self.assertEqual(reply.score, real_score)
+        state = position
+        for move in reply.pv:
+            turn = resolve_turn(state)
+            self.assertIsNone(turn.result)
+            if move is None:
+                self.assertIsNotNone(turn.passed)
+                state = turn.position
+            else:
+                self.assertIsNone(turn.passed)
+                state, _ = apply_move(state, move)
+        self.assertIsNotNone(resolve_turn(state).result)
+        margin = _absolute_margin(state, position.side_to_move)
+        end_utility = -margin if position.victory is Victory.LEAST else margin
+        self.assertEqual(reply.score, margin if scoring == "actual_discs" else (end_utility > 0) - (end_utility < 0))
+
+    def test_exact_margin_wdl_and_pass_on_both_victory_rules(self):
+        near_end = _late_position(Mode.NORMAL, 8, 8, 6, 765)
+        rows = ["#" * 64 for _ in range(64)]
+        rows[63] = "#" * 61 + ".BW"
+        forced_pass = _position(rows)
+        self.assertIs(resolve_turn(forced_pass).passed, Cell.BLACK)
+        self.assertIsNone(self.core.solve_exact(forced_pass, budget_ms=1000).pv[0])
+        terminal_with_space = _position(("B...", ".##.", "....", "...."))
+        for position in (near_end, forced_pass, terminal_with_space):
+            for rule in Victory:
+                for scoring in ("actual_discs", "wdl"):
+                    with self.subTest(size=position.topology.width, rule=rule, scoring=scoring):
+                        self.assert_exact_parity(replace(position, victory=rule), scoring)
+        _reference_utility.cache_clear()
+
+    def test_interrupted_and_ineligible_search_do_not_report_a_certificate(self):
+        board = initial_position(Mode.NORMAL)
+        ineligible = self.core.solve_exact(board, budget_ms=1000)
+        self.assertEqual(ineligible.status, "ineligible")
+        board = initial_position(Mode.NORMAL, 4, 4)
+        limited = self.core.solve_exact(board, budget_ms=1000, node_limit=1)
+        self.assertEqual(limited.status, "node_limit")
+        self.assertEqual(limited.nodes, 1)
+        for result in (ineligible, limited):
+            self.assertIsNone(result.score)
+            self.assertEqual(result.pv, ())
+        with self.assertRaises(ValueError):
+            self.core.solve_exact(board, budget_ms=0)
+        with self.assertRaises(ValueError):
+            self.core.flip_bits(board, (-1, 4))
+
+    def test_experimental_profile_uses_native_proofs_only_for_best_move(self):
+        rows = ["#" * 64] * 63 + ["#BW.#BW.##W..#".ljust(64, "#")]
+        profile = set_ex_experiment(resolve_profile("ex", "very_hard"), True)
+        for victory in Victory:
+            for side in Cell.BLACK, Cell.WHITE:
+                position = _position(rows, victory, side)
+                with (self.subTest(victory=victory, side=side),
+                      patch("reversi_ex.ai.ex_core.available_core", return_value=self.core)):
+                    expected = self.core.solve_exact(position, budget_ms=500)
+                    best = search_ex(position, profile, candidate_range=CandidateRange.BEST_MOVE)
+                    self.assertEqual((best.backend, best.score, best.value_kind),
+                                     ("ex-native-generic-v1", expected.score, "exact_disc_difference"))
+                    self.assertEqual(best.asset_id, ex_evaluation_asset(profile))
+                    self.assertEqual(best.passed, Cell.WHITE if side is Cell.WHITE else None)
+                    self.assertEqual(best.candidates[0].pv, tuple(move for move in expected.pv if move is not None))
+                    self.assertTrue(best.pv_complete)
+                    complete = search_ex(position, profile, candidate_range=CandidateRange.ALL_CANDIDATES)
+                    self.assertEqual((complete.backend, complete.score, complete.legal_count),
+                                     ("ex-python", best.score, 2))
+                    self.assertEqual(len(complete.candidates), 2)
+
+    def test_bad_or_missing_native_proofs_keep_python_results_and_checkpoints(self):
+        position = _position(("#BW.#BW.", "########", "########", "########"))
+        profile = resolve_profile("ex", "very_hard")
+        experiment = SearchExperiment(native_exact=True)
+        purpose = CandidateRange.BEST_MOVE
+        valid = self.core.solve_exact(position, budget_ms=500)
+        for reply in (None, replace(valid, score=valid.score + 1), replace(valid, pv=(None,)),
+                      replace(valid, status="timeout", score=None, pv=())):
+            with self.subTest(reply=reply):
+                core = Mock() if reply is not None else None
+                if core is not None:
+                    core.solve_exact.return_value = reply
+                with patch("reversi_ex.ai.ex_core.available_core", return_value=core):
+                    result = search_ex(position, profile, candidate_range=purpose, experiment=experiment)
+                self.assertEqual((result.backend, result.value_kind, result.score),
+                                 ("ex-python", "exact_disc_difference", valid.score))
+
+        stopped = False
+
+        def solve(*_args, **_kwargs):
+            nonlocal stopped
+            stopped = True
+            return valid
+
+        core = Mock(solve_exact=solve)
+        metrics = SearchMetrics()
+        with patch("reversi_ex.ai.ex_core.available_core", return_value=core):
+            result = search_ex(position, profile, candidate_range=purpose, experiment=experiment,
+                               cancelled=lambda: stopped, retain_completed_on_cancel=True, metrics=metrics)
+        self.assertEqual((result.status, result.depth, result.backend), ("partial", 1, "ex-python"))
+        self.assertEqual((metrics.native_attempts, metrics.native_solved), (1, 0))
+
+    def test_resident_product_path_keeps_backends_and_scopes_distinct_on_a_root_pass(self):
+        position = _position(("#BW.#BW.", "########", "########", "########"), Victory.LEAST, Cell.WHITE)
+        profile = set_ex_experiment(resolve_profile("ex", "very_hard"), True)
+        expected = self.core.solve_exact(position, budget_ms=500)
+        with patch.dict(os.environ, {"REVERSI_EX_NATIVE_CORE": str(self.library)}):
+            runtime = SearchRuntime()
+            try:
+                for kind, scope, backend in (
+                    (SearchKind.GAME, CandidateRange.BEST_MOVE, "ex-native-generic-v1"),
+                    (SearchKind.ANALYSIS, CandidateRange.ALL_CANDIDATES, "ex-python"),
+                ):
+                    request = SearchRequest(kind, "native-scope", 0, 0, position, profile, 0, Cell.WHITE)
+                    self.assertTrue(runtime.submit(request))
+                    deadline = monotonic() + 5
+                    reply = runtime.poll(request)
+                    while reply is None and monotonic() < deadline:
+                        sleep(.005)
+                        reply = runtime.poll(request)
+                    self.assertIsNotNone(reply)
+                    self.assertEqual(reply.status, "complete")
+                    result = reply.result
+                    self.assertIsNotNone(result)
+                    self.assertEqual((result.backend, result.candidate_range, result.score, result.passed),
+                                     (backend, scope, expected.score, Cell.WHITE))
+                    self.assertEqual((result.perspective, result.asset_id), (Cell.WHITE, ex_evaluation_asset(profile)))
+            finally:
+                runtime.close()
+                self.assertTrue(runtime.wait_closed(5))

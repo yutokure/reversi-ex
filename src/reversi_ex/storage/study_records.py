@@ -437,6 +437,7 @@ def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation
         legal_count=_optional_integer(saved.get("legal_count"), "legal move count"),
         pv_complete=_optional_boolean(saved.get("pv_complete"), "PV completeness"),
         selective=selective,
+        backend=_optional_text(saved.get("backend"), "search backend"),
     )
     asset_id = _nonempty_text(item["asset_id"], "asset identity")
     result_asset_id = _optional_text(saved.get("asset_id"), "result asset identity")

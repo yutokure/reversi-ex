@@ -11,8 +11,8 @@ from ..domain.rules import iter_legal_moves
 from .bitboard import BitBoard, Geometry
 from .evaluation import Evaluation
 from .profiles import (
-    EX_ENGINE_VERSION, EX_ENGINE_VERSIONS, DifficultyId, EngineId, EngineProfile, ex_evaluation_version,
-    resolve_profile,
+    EX_ENGINE_VERSION, EX_ENGINE_VERSIONS, EX_EXPERIMENTAL_VERSION, DifficultyId, EngineId, EngineProfile,
+    ex_evaluation_version, resolve_profile,
 )
 from .result import EX_POINT_LIMIT, Candidate, CandidateRange, EngineResult, ExCandidate
 
@@ -24,6 +24,8 @@ _MAX_DEPTH = 128
 _DISC_SCORING = "actual_discs"
 _WDL_SCORING = "wdl"
 _UPPER = (DifficultyId.VERY_HARD, DifficultyId.MASTER)
+_PYTHON_BACKEND = "ex-python"
+_NATIVE_PROBE_MS = 40.0
 
 
 @dataclass(slots=True)
@@ -44,6 +46,9 @@ class SearchMetrics:
     wide_root_orderings: int = 0
     lmr_trials: int = 0
     lmr_cuts: int = 0
+    native_attempts: int = 0
+    native_solved: int = 0
+    native_nodes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,10 +63,17 @@ class SearchExperiment:
     endgame_solver: bool = False
     wide_root_ordering: bool = False
     late_move_reductions: bool = False
+    native_exact: bool = False
 
     def __post_init__(self) -> None:
         if self.table_bytes is not None and not 0 <= self.table_bytes <= 128 * 1024 * 1024:
             raise ValueError("Experimental EX table capacity must be between 0 and 128 MiB.")
+
+
+_EXPERIMENTAL_PRESET = SearchExperiment(
+    adaptive_ordering=True, aspiration_window=True, budget_depth=True, endgame_solver=True,
+    wide_root_ordering=True, native_exact=True,
+)
 
 
 class _Variation(NamedTuple):
@@ -219,6 +231,7 @@ class _Search:
         self.tt_cutoffs = 0
         self.endgame_nodes = self.endgame_stable_cutoffs = 0
         self.wide_root_orderings = self.lmr_trials = self.lmr_cuts = 0
+        self.native_attempts = self.native_solved = self.native_nodes = 0
         self.endgame_odd: int | None = None
         self.endgame_capacity = 0
         self.descend = self.negamax
@@ -288,6 +301,8 @@ class _Search:
         metrics.endgame_stable_cutoffs = self.endgame_stable_cutoffs
         metrics.wide_root_orderings = self.wide_root_orderings
         metrics.lmr_trials, metrics.lmr_cuts = self.lmr_trials, self.lmr_cuts
+        metrics.native_attempts, metrics.native_solved = self.native_attempts, self.native_solved
+        metrics.native_nodes = self.native_nodes
 
     def ordered(self, moves: int, first: int = 0) -> Iterator[int]:
         first &= moves
@@ -489,6 +504,73 @@ class _Search:
     def terminal_line(self, difference: int, pv: _Variation | None = None) -> _Line:
         return _Line(self.terminal_utility(difference), pv, True, True, True)
 
+    def native_exact_line(
+        self, position: Position, depth: int, passed: Color | None,
+    ) -> tuple[_Line, str] | None:
+        from .ex_core import MAX_EXACT_EMPTIES, available_core
+
+        board = self.board
+        if board.empty.bit_count() > MAX_EXACT_EMPTIES:
+            return None
+        self.check_stop()
+        core = available_core()
+        if core is None:
+            return None
+        self.check_stop()
+        stop_at = min(self.deadline, self.probe_deadline or self.deadline)
+        # The generic ABI cannot be interrupted inside the FFI call. Bound
+        # the probe well below the worker's stop grace and leave time for Python.
+        remaining_ms = (stop_at - monotonic()) * 1000
+        budget_ms = min(_NATIVE_PROBE_MS, remaining_ms / 4)
+        if budget_ms < 1:
+            return None
+        self.native_attempts += 1
+        try:
+            reply = core.solve_exact(position, budget_ms=budget_ms)
+        except (OSError, ValueError):
+            return None
+        self.check_stop()
+        self.native_nodes += reply.nodes
+        if reply.status != "complete" or reply.scoring != _DISC_SCORING or reply.score is None or not reply.pv:
+            return None
+        if (reply.pv[0] is None) != (passed is not None):
+            return None
+
+        squares = []
+        undos = []
+        turn = position.side_to_move
+        try:
+            for move in reply.pv:
+                self.check_stop()
+                other = opponent(turn)
+                if move is None:
+                    if board.legal(turn) or not board.legal(other):
+                        return None
+                else:
+                    square = position.topology.index_at(move)
+                    bit = 1 << square
+                    flips = board.flips(turn, bit)
+                    if not flips or len(squares) >= depth:
+                        return None
+                    squares.append(square)
+                    undos.append(board.make(turn, bit, flips))
+                turn = other
+            difference = self.disc_difference(position.side_to_move)
+            if not squares or difference != reply.score or board.legal(turn) or board.legal(opponent(turn)):
+                return None
+        except ValueError:
+            return None
+        finally:
+            for undo in reversed(undos):
+                board.unmake(undo)
+
+        self.check_stop()
+        pv = None
+        for square in reversed(squares):
+            pv = _Variation(square, pv)
+        self.native_solved += 1
+        return self.terminal_line(-difference if passed is not None else difference, pv), reply.backend
+
     def ordered_endgame(self, moves: int, first: int) -> Iterator[int]:
         first &= moves
         if first:
@@ -687,7 +769,7 @@ def _root_candidate(
 def _iteration_result(
     lines: list[_Line], depth: int, solved: bool, position: Position, passed: Color | None,
     search: _Search, requested_scoring: str | None, candidate_range: CandidateRange, legal_count: int,
-    *, selective: bool = False,
+    *, selective: bool = False, backend: str | None = None,
 ) -> EngineResult:
     sign = -1 if passed is not None else 1
     candidates = tuple(_root_candidate(line, search, depth, sign, selective) for line in lines)
@@ -707,7 +789,7 @@ def _iteration_result(
         score=score, passed=passed, bound=bound, completeness=completeness,
         asset_id=search.eval.asset_id,
         candidate_range=candidate_range, legal_count=legal_count, pv_complete=best.pv_complete,
-        selective=selective,
+        selective=selective, backend=backend,
     )
 
 
@@ -748,6 +830,7 @@ def _terminal(position: Position, candidate_range: CandidateRange, difference: i
 def _fallback(
     position: Position, candidate_range: CandidateRange, scoring: str, status: str,
     coordinate: Coordinate | None, passed: Color | None, legal_count: int | None,
+    backend: str | None = None,
 ) -> EngineResult:
     # Geometry construction may exhaust the budget. The rules-only fallback
     # discovers one placement and does no scored search or PV work.
@@ -765,7 +848,7 @@ def _fallback(
     return EngineResult(
         candidates, "uncomputed", position.side_to_move, scoring, "fallback" if candidates else "search",
         status, None, passed=passed, completeness="uncomputed",
-        candidate_range=candidate_range, legal_count=legal_count, pv_complete=False,
+        candidate_range=candidate_range, legal_count=legal_count, pv_complete=False, backend=backend,
     )
 
 
@@ -793,6 +876,12 @@ def search_ex(
     if fixed_depth is not None and not 1 <= fixed_depth <= _MAX_DEPTH:
         raise ValueError(f"Fixed depth must be between 1 and {_MAX_DEPTH} placements.")
     candidate_range = CandidateRange(candidate_range)
+    experimental_profile = profile.engine_version == EX_EXPERIMENTAL_VERSION
+    if experimental_profile and experiment is None:
+        experiment = _EXPERIMENTAL_PRESET
+    use_native = (experiment is not None and experiment.native_exact and fixed_depth is None
+                  and candidate_range is CandidateRange.BEST_MOVE and scoring_id in (None, _DISC_SCORING))
+    python_backend = _PYTHON_BACKEND if experimental_profile or use_native else None
     started = monotonic()
     own_deadline = started + profile.budget_ms / 1000
     deadline = own_deadline if deadline is None else min(deadline, own_deadline)
@@ -816,7 +905,7 @@ def search_ex(
         empties = (board.empty & search.eval.active).bit_count()
         preset = resolve_profile(profile.engine_id, profile.difficulty_id)
         adaptive = (
-            fixed_depth is None and profile.engine_version == EX_ENGINE_VERSION
+            fixed_depth is None and profile.engine_version in (EX_ENGINE_VERSION, EX_EXPERIMENTAL_VERSION)
             and profile.difficulty_id in _UPPER and profile.level == preset.level
             and profile.search_mode == preset.search_mode and scoring_id != _WDL_SCORING
         )
@@ -862,9 +951,17 @@ def search_ex(
             try:
                 search.set_scale(next_scale == _WDL_SCORING, metrics is not None,
                                  endgame=use_endgame and current_depth == empties)
-                lines, previous, solved = search.root_iteration(
-                    moves, side, other, current_depth, candidate_range, previous, window, metrics,
-                )
+                backend = python_backend
+                native = None
+                if use_native and last is not None and current_depth == empties and not search.wdl:
+                    native = search.native_exact_line(position, current_depth, passed)
+                if native is None:
+                    lines, previous, solved = search.root_iteration(
+                        moves, side, other, current_depth, candidate_range, previous, window, metrics,
+                    )
+                else:
+                    line, backend = native
+                    lines, solved = [line], True
             except _SearchStopped as stop:
                 if stop.args[0] != "probe_timeout":
                     raise
@@ -873,7 +970,8 @@ def search_ex(
             finally:
                 search.probe_deadline = None
             output = _iteration_result(lines, current_depth, solved, position, passed, search, scoring_id,
-                                       candidate_range, legal_count, selective=search.lmr_cuts != before_lmr_cuts)
+                                       candidate_range, legal_count, selective=search.lmr_cuts != before_lmr_cuts,
+                                       backend=backend)
             completed_at = monotonic()
             if completed_at >= deadline:
                 raise _SearchStopped("timeout")
@@ -917,7 +1015,7 @@ def search_ex(
     if status == "cancelled" and not retain_completed_on_cancel:
         last = None
     if last is None:
-        return _fallback(position, candidate_range, requested, status, first, passed, legal_count)
+        return _fallback(position, candidate_range, requested, status, first, passed, legal_count, python_backend)
     if status == "cancelled":
         return replace(last, status="partial")
     if status == "timeout" and last.status != "incomplete":

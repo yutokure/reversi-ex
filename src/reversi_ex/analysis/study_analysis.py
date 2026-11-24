@@ -150,7 +150,7 @@ class StudyAnalysis:
             return False
         if config.profile.engine_id is EngineId.EX:
             asset = ex_evaluation_asset(config.profile)
-            return (config.profile.engine_version in EX_ENGINE_VERSIONS
+            return (asset is not None and config.profile.engine_version in EX_ENGINE_VERSIONS
                     and entry.asset_id == asset
                     and (result.asset_id == asset or asset == "builtin" and result.asset_id is None)
                     and ex_all_candidates(node.position, result))

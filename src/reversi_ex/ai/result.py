@@ -42,7 +42,8 @@ class EngineResult:
     request may still carry evaluated candidates. An EX root with
     unresolved siblings can report the best terminal line's disc margin as
     terminal_line_disc_difference. Only exact_disc_difference certifies a
-    searched position's optimal disc margin.
+    searched position's optimal disc margin. An optional backend identifies
+    which implementation computed the checkpoint.
     """
 
     candidates: tuple[Candidate, ...]
@@ -61,3 +62,4 @@ class EngineResult:
     legal_count: int | None = None
     pv_complete: bool | None = None
     selective: bool = False
+    backend: str | None = None
