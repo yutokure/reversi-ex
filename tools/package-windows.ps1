@@ -12,7 +12,8 @@ param(
     [Parameter(Mandatory)] [System.Collections.IDictionary] $NativeBinaries,
     [Parameter(Mandatory)] [System.Collections.IDictionary] $NativeAssets,
     [Parameter(Mandatory)] [System.Collections.IDictionary] $FontAssets,
-    [System.Collections.IDictionary] $ExVerification
+    [System.Collections.IDictionary] $ExVerification,
+    [System.Collections.IDictionary] $ExCoreBuild
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,6 +61,7 @@ foreach ($path in $packageInputs.Keys) {
 foreach ($name in $NativeBinaries.Keys) { $expected["$native/$name"] = $NativeBinaries[$name] }
 foreach ($name in $NativeAssets.Keys) { $expected["$native/$name"] = $NativeAssets[$name] }
 foreach ($name in $FontAssets.Keys) { $expected["_internal/assets/fonts/$name"] = $FontAssets[$name].sha256 }
+if ($null -ne $ExCoreBuild) { $expected["_internal/$($ExCoreBuild.binary)"] = $ExCoreBuild.binary_sha256 }
 
 $generation = 'vendor/yu_roguelike_generation'
 $pack = Join-Path $App $generation
@@ -98,6 +100,7 @@ $manifest = [ordered]@{
     files = [ordered]@{}
 }
 if ($null -ne $ExVerification) { $manifest.ex_verification = $ExVerification }
+if ($null -ne $ExCoreBuild) { $manifest.ex_core = $ExCoreBuild }
 foreach ($file in Get-ChildItem -LiteralPath $Runtime -Recurse -File -Force | Sort-Object FullName) {
     $relative = [IO.Path]::GetRelativePath($Runtime, $file.FullName).Replace('\', '/')
     $manifest.files[$relative] = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()

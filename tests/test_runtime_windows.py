@@ -301,10 +301,10 @@ class WindowsRuntimeTests(unittest.TestCase):
                 ui_pid = window_owner(window)
                 self.click(window, 300, 200)  # Play from home
                 if engine == "egaroucid":
-                    self.click(window, 770, 505)  # White profile
-                    self.click(window, 760, 296)  # Egaroucid
-                    self.click(window, 634, 405)  # Very Hard, official book enabled
-                    self.click(window, 780, 634)  # Use profile
+                    self.click(window, 794, 505)  # White profile
+                    self.click(window, 792, 218)  # Egaroucid
+                    self.click(window, 641, 318)  # Very Hard, official book enabled
+                    self.click(window, 822, 650)  # Use profile
                 self.click(window, 930, 662)  # Start
                 self.save_match(process, directory, window, lambda item: item["mode"] == "normal")
                 self.key(window, 0x4C, 0x26)  # L, focus first legal move
@@ -365,7 +365,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         print(f"Desktop native stop during {phase}: {children} reaped in {monotonic() - started:.3f}s")
 
     def restart_and_close_native_study(self, process, window, stopped, restarted_children):
-        self.click(window, 1128, 332)  # Analyze the position again
+        self.click(window, 1038, 337)  # Analyze the position again
         resumed = self.wait_for(process, restarted_children, "Native analysis did not restart")
         self.assertTrue(stopped.keys().isdisjoint(resumed))
         self.close_app(process, window, resumed)
@@ -412,7 +412,9 @@ class WindowsRuntimeTests(unittest.TestCase):
             self.click(window, 300, 320)  # Let the initial book lookup finish and warm the bridge.
             self.wait_for_saved_native_study(process, directory, window, lambda result: result["source"] == "book",
                                              "No saved native opening analysis")
-            self.click(window, 1149, 365)  # Skip book and run the timed MASTER search.
+            self.click(window, 920, 337)  # Open the analysis profile.
+            self.click(window, 640, 424)  # Skip book and run the timed MASTER search.
+            self.click(window, 881, 663)  # Close settings.
 
             def searching():
                 return self.native_study_children(ui_pid, variant, searching=True)
@@ -449,7 +451,19 @@ class WindowsPackageTests(unittest.TestCase):
         self.assertIn("sources/egaroucid-upstream.zip", expected)
         with zipfile.ZipFile(folder / "sources/reversi-ex.zip") as app:
             self.assertEqual(app.comment.decode("ascii"), data["app_commit"])
-            if "src/reversi_ex/ai/verification.py" in app.namelist():
+            source_files = set(app.namelist())
+            if "native/ex_core/ex_core.cpp" in source_files:
+                core = data["ex_core"]
+                self.assertEqual(core["source"], "native/ex_core/ex_core.cpp")
+                self.assertEqual(core["binary"], "native/ex_core/reversi_ex_core.dll")
+                self.assertEqual(core["compiler_target"], "x86_64-w64-mingw32")
+                self.assertIn("-march=x86-64", core["flags"])
+                self.assertEqual(core["binary_sha256"], expected[f"_internal/{core['binary']}"])
+                with app.open(core["source"]) as handle:
+                    self.assertEqual(hashlib.file_digest(handle, "sha256").hexdigest(), core["source_sha256"])
+                with (folder / "_internal" / core["binary"]).open("rb") as handle:
+                    self.assertEqual(handle.read(2), b"MZ")
+            if "src/reversi_ex/ai/verification.py" in source_files:
                 ex = data["ex_verification"]
                 self.assertEqual(ex["engine_id"], "ex")
                 self.assertCountEqual(ex["profiles"], ("very_easy", "easy", "normal", "hard", "very_hard", "master"))
@@ -459,6 +473,17 @@ class WindowsPackageTests(unittest.TestCase):
                     "analysis": {"candidate_range": "all_candidates", "legal_count": 3, "move": [3, 4],
                                  "value_kind": "exact_disc_difference", "score": -4},
                 })
+                if "native/ex_core/ex_core.cpp" in source_files:
+                    self.assertEqual(ex["native_core"], {
+                        "backend": "ex-native-generic-v1", "score": -4, "move": [3, 4],
+                    })
+                if "src/reversi_ex/ai/_learned_v4.py" in source_files:
+                    experiment = ex["experimental"]
+                    self.assertEqual(experiment["engine_version"], "ex-v5-experiment")
+                    self.assertEqual(experiment["backends"], {
+                        "game": "ex-native-generic-v1", "analysis": "ex-python",
+                    })
+                    self.assertRegex(experiment["asset_id"], r"^sha256:[0-9a-f]{64}$")
         native_build = json.loads((folder / "sources/bridge/build-manifest.json").read_text(encoding="utf-8-sig"))
         for name, digest in native_build["binaries"].items():
             packaged = f"{native}/build/{name}"

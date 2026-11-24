@@ -162,6 +162,39 @@ $buildArgs = @(
     '--add-data', "${generationPack}:vendor/yu_roguelike_generation"
     '--add-data', "${nativeLockPath}:$nativePath"
 )
+$exCoreBuild = $null
+$exCorePath = 'native/ex_core'
+$exCoreSource = Join-Path $app "$exCorePath/ex_core.cpp"
+if (Test-Path -LiteralPath $exCoreSource) {
+    $exCoreTarget = & g++ -dumpmachine
+    if ($LASTEXITCODE -ne 0 -or $exCoreTarget -ne 'x86_64-w64-mingw32') {
+        throw 'Building the EX core requires the x86-64 MinGW-w64 compiler.'
+    }
+    $exCoreCompiler = & g++ --version | Select-Object -First 1
+    if ($LASTEXITCODE -ne 0) { throw 'Could not determine the EX core compiler version.' }
+    $exCoreFlags = @('-std=c++20', '-O3', '-march=x86-64', '-shared', '-static', '-Wl,--no-insert-timestamp')
+    $exCoreName = 'reversi_ex_core.dll'
+    $exCoreBinary = Join-Path $app "$exCorePath/$exCoreName"
+    Push-Location -LiteralPath (Join-Path $app $exCorePath)
+    try {
+        & g++ @exCoreFlags 'ex_core.cpp' '-o' $exCoreName
+        if ($LASTEXITCODE -ne 0) { throw 'Generic EX core build failed.' }
+    } finally {
+        Pop-Location
+    }
+    $exCoreBuild = [ordered]@{
+        compiler = $exCoreCompiler
+        compiler_target = $exCoreTarget
+        flags = $exCoreFlags
+        source = "$exCorePath/ex_core.cpp"
+        source_sha256 = Get-Sha256 $exCoreSource
+        binary = "$exCorePath/$exCoreName"
+        binary_sha256 = Get-Sha256 $exCoreBinary
+    }
+    # The EX core links its MinGW runtimes statically and loads through ctypes.
+    # Collect it as data to preserve the verified build bytes.
+    $buildArgs += @('--add-data', "${exCoreBinary}:$exCorePath")
+}
 $nativeBinaries = [ordered]@{}
 foreach ($variant in $variants) {
     $name = "egaroucid-bridge-$variant.exe"
@@ -221,25 +254,31 @@ $exVerification = $null
 if (Test-Path -LiteralPath (Join-Path $app 'src/reversi_ex/ai/verification.py')) {
     $sourceReport = Join-Path $work 'source-ex.json'
     $frozenReport = Join-Path $work 'frozen-ex.json'
-    & $python -I -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from reversi_ex.ai.verification import write_ex_verification; write_ex_verification(Path(sys.argv[2]))' (Join-Path $app 'src') $sourceReport
-    if ($LASTEXITCODE -ne 0) { throw 'EX verification failed against the source snapshot.' }
+    $previousExCore = $env:REVERSI_EX_NATIVE_CORE
+    try {
+        $env:REVERSI_EX_NATIVE_CORE = $null
+        & $python -I -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from reversi_ex.ai.verification import write_ex_verification; write_ex_verification(Path(sys.argv[2]))' (Join-Path $app 'src') $sourceReport
+        if ($LASTEXITCODE -ne 0) { throw 'EX verification failed against the source snapshot.' }
 
-    $probe = Start-Process -FilePath (Join-Path $runtime 'ReversiEX.exe') -PassThru `
-        -ArgumentList ('--verify-ex "' + $frozenReport + '"')
-    if (-not $probe.WaitForExit(30000)) {
-        $probe.Kill($true)
-        throw 'Frozen EX verification timed out.'
+        $probe = Start-Process -FilePath (Join-Path $runtime 'ReversiEX.exe') -PassThru `
+            -ArgumentList ('--verify-ex "' + $frozenReport + '"')
+        if (-not $probe.WaitForExit(30000)) {
+            $probe.Kill($true)
+            throw 'Frozen EX verification timed out.'
+        }
+        if ($probe.ExitCode -ne 0) { throw 'Frozen EX verification failed.' }
+        Assert-Sha256 $frozenReport (Get-Sha256 $sourceReport)
+        $exVerification = Read-Json $frozenReport
+    } finally {
+        $env:REVERSI_EX_NATIVE_CORE = $previousExCore
     }
-    if ($probe.ExitCode -ne 0) { throw 'Frozen EX verification failed.' }
-    Assert-Sha256 $frozenReport (Get-Sha256 $sourceReport)
-    $exVerification = Read-Json $frozenReport
 }
 
 & (Join-Path $PSScriptRoot 'package-windows.ps1') -Runtime $runtime -SourceBundle $sourceBundle `
     -SourceCommit $commit -App $app -Upstream $upstream -NativeCommit $nativeCommit `
     -GenerationCommit $generationCommit -Environment $environment -Dependencies $dependencies `
     -NativeBinaries $nativeBinaries -NativeAssets $nativeLock.assets -FontAssets $fontLock.files `
-    -ExVerification $exVerification
+    -ExVerification $exVerification -ExCoreBuild $exCoreBuild
 
 [IO.Directory]::CreateDirectory((Split-Path -Parent $output)) | Out-Null
 # Directory.Move fails if a parallel invocation already published this target.
