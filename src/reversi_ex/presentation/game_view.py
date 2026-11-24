@@ -13,8 +13,9 @@ from reversi_ex.storage.view_preferences import MotionMode
 from . import palette
 from .board_view import board_preview, draw_board, draw_minimap, square_name
 from .editor import legacy_board_format_note
+from .profile_controls import draw_profile_choices, profile_description
 from .table_view import (
-    DIFFICULTY_LABELS, ENGINE_LABELS, SIDE, SIDE_LEFT, SIDE_RIGHT,
+    SIDE, SIDE_LEFT, SIDE_RIGHT,
     color_label, draw_compact_scores, draw_recent, draw_scores, evaluation_label, outcome_label, profile_label,
 )
 from .widgets import dialog_panel, distribute, panel, split_layout
@@ -55,7 +56,7 @@ def draw_game(surface: pygame.Surface, game: "GameUI", pointer: tuple[int, int],
         return
     skin.begin(pointer)
     if game.in_editor:
-        game.editor.draw(surface, pointer)
+        game.editor.draw(surface, pointer, finish=False)
         _draw_workspace_dialogs(surface, game)
         return
     t = skin.language
@@ -63,32 +64,44 @@ def draw_game(surface: pygame.Surface, game: "GameUI", pointer: tuple[int, int],
     view = game.display
     surface.fill(palette.BACKGROUND)
     pygame.draw.line(surface, palette.SEPARATOR, (0, 79), (1280, 79))
-    pygame.draw.rect(surface, palette.ACCENT, (51, 26, 4, 30), border_radius=2)
-    skin.text(surface, t("リバーシEX", "Reversi EX"), (66, 23), size=26, bold=True, width=160)
+    pygame.draw.rect(surface, palette.ACCENT, (51, 19, 4, 42), border_radius=2)
+    skin.text(surface, t("リバーシEX", "Reversi EX"), (64, 13), size=23, bold=True, width=238)
     topology = view.position.topology
     label = f"{topology.width}×{topology.height}"
     if not in_study:
         label = f"{t(*_MODE_LABELS[game.session.mode])} · {label}"
-    skin.text(surface, label, (228, 34), size=16, color=palette.TEXT_MUTED, width=156)
-    skin.button(surface, "home", t("ホーム", "Home"), (393, 23, 78, 39), game.show_home)
-    skin.button(surface, "match-tab", t("対局", "Match"), (479, 23, 75, 39), game.show_match, selected=not in_study)
-    skin.button(surface, "study-tab", t("研究", "Study"), (562, 23, 75, 39), game.show_study, selected=in_study)
-    skin.button(surface, "editor-tab", t("盤面を作る", "Create board"), (645, 23, 127, 39), game.open_editor)
-    skin.button(surface, "load", t("読込", "Load"), (780, 23, 81, 39), game.load)
-    skin.button(surface, "save", t("保存", "Save"), (869, 23, 81, 39), game.save)
-    skin.button(surface, "preferences", t("設定", "Settings"), (958, 23, 106, 39), game.open_preferences)
-    skin.button(surface, "new", t("新しい対局", "New match"), (1072, 23, 156, 39), game.open_setup, primary=True)
+    skin.text(surface, label, (64, 54), size=13, color=palette.TEXT_MUTED, width=238)
+    keys = (
+        ("home", t("ホーム", "Home"), game.show_home),
+        ("match-tab", t("対局", "Match"), game.show_match),
+        ("study-tab", t("研究", "Study"), game.show_study),
+        ("editor-tab", t("盤面作成", "Editor"), game.open_editor),
+        ("load", t("読込", "Load"), game.load),
+        ("save", t("保存", "Save"), game.save),
+        ("preferences", t("設定", "Settings"), game.open_preferences),
+    )
+    for (key, text, action), bounds in zip(keys, distribute((310, 20, 747, 44), len(keys), gap=7)):
+        if key in ("match-tab", "study-tab"):
+            skin.tab(surface, key, text, bounds, action, selected=in_study == (key == "study-tab"), text_size=16)
+        else:
+            skin.button(surface, key, text, bounds, action, text_size=16)
+    skin.button(surface, "new", t("新しい対局", "New match"), (1066, 20, 162, 44), game.open_setup, primary=True)
 
     animation = game.animation_for_display(now)
     draw_board(
         surface, skin, game.geometry, view.position, legal=game.markers,
         last=view.last, focus=game.board_focus if skin.focus == "board" else None,
         animation=animation if animation is not None and not animation.reduced else None, now_ms=now,
+        pointer=(-1, -1) if any((game.settings, game.picker, game.match_study_dialog, game.legacy_export,
+                                 game.dungeon_details_open, game.preferences_open)) else pointer,
     )
+    if in_study:
+        game.research.draw_candidate_overlay(surface, skin, game.geometry)
     _draw_camera_controls(surface, game)
     if game.info_open:
         panel(surface, SIDE)
-        skin.text(surface, game.heading, (SIDE_LEFT, 112), size=25, bold=True, width=222)
+        heading = t("試遊", "Play test") if not in_study and game.can_restore_draft and view.result is None else game.heading
+        skin.text(surface, heading, (SIDE_LEFT, 111), size=22, bold=True, width=224)
         skin.button(surface, "show-info", t("情報を隠す", "Hide info"), (980, 109, 104, 36), game.toggle_info)
         if not in_study:
             _draw_pause(surface, game, (1091, 109, 115, 36))
@@ -191,34 +204,60 @@ def _draw_match(surface: pygame.Surface, game: "GameUI") -> None:
         s.button(surface, "edit-seats", t("対戦AIを変更", "Match AI settings"), (SIDE_LEFT, 351, 228, 40), game.open_seats)
     s.button(surface, "review", t("棋譜を研究で開く", "Open in study"), (978, 351, 229, 40), game.study_from_match)
     label = t("解析を閉じる", "Hide analysis") if game.analysis_config.visible else t("評価を見る", "Show analysis")
-    s.button(surface, "analysis-visibility", label, (SIDE_LEFT, 398, 228, 37), game.toggle_analysis)
-    if game.can_switch_failed_seat:
-        s.button(surface, "seat-use-ex", t("EXへ変更して続ける", "Continue with EX"), (978, 398, 229, 37),
-                 game.switch_failed_seat)
-    elif view.result is not None:
-        s.button(surface, "result-setup", t("条件を変える", "Change match settings"), (978, 398, 229, 37),
-                 game.open_setup)
-    if game.analysis_config.visible:
-        _draw_analysis(surface, game, 448)
+    controls = distribute((SIDE_LEFT, 398, 463, 40), 3)
+    s.tab(surface, "match-record", t("棋譜", "Moves"), controls[0],
+          lambda: _show_match_record(game), selected=not game.match_tools_open and not game.analysis_config.visible)
+    s.tab(surface, "analysis-visibility", t("解析", "Analysis"), controls[1],
+          lambda: _show_match_analysis(game), selected=not game.match_tools_open and game.analysis_config.visible,
+          tooltip=label)
+    s.tab(surface, "match-tools", t("操作", "Tools"), controls[2],
+          lambda: setattr(game, "match_tools_open", True), selected=game.match_tools_open)
+    if game.match_tools_open:
+        _draw_match_tools(surface, game)
+    elif game.analysis_config.visible:
+        _draw_analysis(surface, game, 459)
     else:
         moves = tuple(event for event in game.session.events if isinstance(event, MoveApplied))
         numbered = enumerate(moves, 1)
         draw_recent(surface, s, tuple((i, event.color, event.move.coordinate) for i, event in numbered)[-5:][::-1])
-    s.button(surface, "edit-position", t("局面を編集", "Edit board"), (SIDE_LEFT, 674, 112, 33),
-             game.edit_match_position)
-    s.button(surface, "copy-position", t("盤面をコピー", "Copy board"), (861, 674, 112, 33),
-             game.copy_match_position)
-    s.button(surface, "export-position", t("旧EX書出", "Export EX text"), (978, 674, 112, 33),
-             game.open_legacy_export)
+    if game.can_switch_failed_seat:
+        s.button(surface, "seat-use-ex", t("EXへ変更して続ける", "Continue with EX"), (SIDE_LEFT, 671, 220, 40),
+                 game.switch_failed_seat)
+    if view.result is not None:
+        s.button(surface, "result-setup", t("条件を変える", "Match settings"), (980, 671, 227, 40), game.open_setup)
+
+
+def _show_match_record(game: "GameUI") -> None:
+    if game.analysis_config.visible:
+        game.toggle_analysis()
+    game.match_tools_open = False
+
+
+def _show_match_analysis(game: "GameUI") -> None:
+    if game.match_tools_open:
+        game.match_tools_open = False
+        if game.analysis_config.visible:
+            return
+    game.toggle_analysis()
+
+
+def _draw_match_tools(surface: pygame.Surface, game: "GameUI") -> None:
+    s = game.skin
+    t = s.language
+    controls = [
+        ("edit-position", t("局面を編集", "Edit board"), game.edit_match_position),
+        ("copy-position", t("盤面をコピー", "Copy board"), game.copy_match_position),
+        ("export-position", t("旧EX書出", "Export EX text"), game.open_legacy_export),
+    ]
     if game.can_restore_draft:
-        s.button(surface, "restore-draft", t("原稿へ戻る", "Back to draft"), (1095, 674, 112, 33),
-                 game.open_editor)
+        controls.append(("restore-draft", t("原稿へ戻る", "Back to draft"), game.open_editor))
     elif game.session.mode is Mode.DUNGEON:
-        s.button(surface, "regenerate", t("別seedで生成", "New map"), (1095, 674, 112, 33),
-                 game.regenerate_dungeon)
+        controls.append(("regenerate", t("別seedで生成", "New map"), game.regenerate_dungeon))
         if game.dungeon_trace is not None:
-            s.button(surface, "dungeon-match-details", t("生成の詳細", "Map details"), (979, 637, 228, 32),
-                     game.open_dungeon_details)
+            controls.append(("dungeon-match-details", t("生成の詳細", "Map details"), game.open_dungeon_details))
+    rows = distribute((SIDE_LEFT, 461, 463, 160), 3, vertical=True)
+    for (key, label, action), bounds in zip(controls, (column for row in rows for column in distribute(row, 2))):
+        s.button(surface, key, label, bounds, action)
 
 
 def _draw_dungeon_details(surface: pygame.Surface, game: "GameUI") -> None:
@@ -369,11 +408,12 @@ def _draw_history(surface: pygame.Surface, game: "GameUI") -> None:
     s = game.skin
     t = s.language
     panel(surface, (51, 729, 1177, 51))
-    s.text(surface, t("棋譜", "HISTORY"), (67, 742), size=18, bold=True)
-    s.text(surface, game.history_position, (129, 741), size=18, color=palette.TEXT_MUTED, width=145)
+    s.text(surface, t("棋譜", "Moves"), (66, 755), size=17, bold=True, align="midleft", width=86)
+    s.text(surface, game.history_position, (264, 755), size=17, color=palette.TEXT_MUTED,
+           width=110, align="midright")
     for index, (label, action, enabled) in enumerate((
         (t("最初", "First"), game.history_first, game.can_history_back),
-        (t("前", "Previous"), game.history_previous, game.can_history_back),
+        (t("前", "Back"), game.history_previous, game.can_history_back),
         (t("次", "Next"), game.history_next, game.can_history_forward),
         (t("最新", "Latest"), game.history_latest, game.can_history_forward),
     )):
@@ -452,16 +492,18 @@ def _draw_board_setup(surface: pygame.Surface, game: "GameUI") -> None:
     t = s.language
     setup = game.setup
     definition = MODE_DEFINITIONS[setup.mode]
-    for index, mode in enumerate(Mode):
-        s.button(surface, f"mode-{mode.value}", t(*_MODE_LABELS[mode]), (240 + index * 134, 168, 128, 41),
-                 lambda mode=mode: game.select_mode(mode), selected=setup.mode is mode)
+    for mode, bounds in zip(Mode, distribute((240, 167, 798, 43), len(Mode), gap=7)):
+        label = t("少数勝利", "Fewest discs") if mode is Mode.LEAST else t(*_MODE_LABELS[mode])
+        s.tab(surface, f"mode-{mode.value}", label, bounds, lambda mode=mode: game.select_mode(mode),
+              selected=setup.mode is mode, text_size=16, tooltip=t(*_MODE_DESCRIPTIONS[mode]))
     s.paragraph(surface, t(*_MODE_DESCRIPTIONS[setup.mode]), pygame.Rect(253, 213, 423, 56), size=17)
     for index, (key, name, value, minimum, maximum) in enumerate(zip(
         ("width", "height"), (t("幅", "Width"), t("高さ", "Height")),
         (setup.width, setup.height), definition.min_size, definition.max_size,
     )):
         y = 271 + 43 * index
-        s.text(surface, f"{name}   {value}", (253, y + 7), size=19, bold=True)
+        s.text(surface, name, (253, y + 18), size=17, align="midleft", width=88)
+        s.text(surface, str(value), (355, y + 18), size=19, bold=True, align="midright")
         if minimum == maximum:
             s.text(surface, t("固定", "Fixed"), (392, y + 8), size=16, color=palette.TEXT_MUTED)
             continue
@@ -469,7 +511,14 @@ def _draw_board_setup(surface: pygame.Surface, game: "GameUI") -> None:
             size = (setup.width + offset, setup.height) if index == 0 else (setup.width, setup.height + offset)
             s.button(surface, f"{key}-{suffix}", label, (379 + (offset + 1) * 25, y, 45, 36),
                      lambda size=size: game.change_dimensions(*size), enabled=minimum <= value + offset <= maximum)
-        s.text(surface, f"{minimum}–{maximum}", (490, y + 8), size=16, color=palette.TEXT_MUTED)
+        s.text(surface, f"{minimum}–{maximum}", (480, y + 8), size=16, color=palette.TEXT_MUTED)
+    presets = tuple(size for size in (8, 12, 16) if definition.min_size != definition.max_size
+                    and all(low <= size <= high for low, high in zip(definition.min_size, definition.max_size)))
+    if presets:
+        s.text(surface, t("正方形", "Square sizes"), (600, 276), size=14, align="midtop")
+        for size, bounds in zip(presets, distribute((545, 310, 135, 34), len(presets), gap=3)):
+            s.button(surface, f"size-preset-{size}", str(size), bounds,
+                     lambda size=size: game.change_dimensions(size, size), selected=setup.width == setup.height == size)
     for index, victory in enumerate(definition.victory_conditions):
         label = _victory_label(s, victory)
         if len(definition.victory_conditions) == 1:
@@ -479,8 +528,10 @@ def _draw_board_setup(surface: pygame.Surface, game: "GameUI") -> None:
                      lambda victory=victory: game.select_victory(victory), selected=setup.victory is victory)
     seats = game.settings.choices
     ai_count = sum(seats.seat(color) is not None for color in (Cell.BLACK, Cell.WHITE))
-    label = (t("ローカル2人", "Two local players"), t("人間対AI", "Human vs AI"), t("AI観戦", "Watch two AIs"))[ai_count]
-    s.text(surface, label, (253, 400), size=16, color=palette.TEXT_MUTED)
+    choices = (t("2人対戦", "Two players"), t("人間対AI", "Human vs AI"), t("AI観戦", "Watch AIs"))
+    for index, (label, bounds) in enumerate(zip(choices, distribute((250, 392, 430, 34), 3, gap=5))):
+        s.button(surface, f"match-type-{index}", label, bounds,
+                 lambda index=index: game.choose_match_type(index), selected=ai_count == index, text_size=15)
     preview_area = pygame.Rect(694, 218, 344, 194)
     if (position := game.setup_position) is not None:
         surface.blit(board_preview(position, preview_area.size), preview_area)
@@ -494,33 +545,35 @@ def _draw_picker(surface: pygame.Surface, game: "GameUI") -> None:
     s = game.skin
     t = s.language
     profile, apply = game.picker
-    dialog_panel(surface, s, (356, 175, 568, 493))
-    s.text(surface, t("エンジンと難易度", "Engine and difficulty"), (385, 211), size=27, bold=True)
-    s.button(surface, "close-picker", t("戻る", "Back"), (805, 207, 88, 37), game.close_dialog)
-    for index, engine in enumerate(EngineId):
-        s.button(surface, f"engine-{engine.value}", ENGINE_LABELS[engine], (385 + index * 254, 273, 245, 43),
-                 lambda engine=engine: game.pick_engine(engine), selected=profile.engine_id is engine)
-    for index, difficulty in enumerate(DifficultyId):
-        x, y = 385 + index % 3 * 172, 337 + index // 3 * 48
-        s.button(surface, f"difficulty-{difficulty.value}", DIFFICULTY_LABELS[difficulty], (x, y, 158, 40),
-                 lambda difficulty=difficulty: game.pick_difficulty(difficulty), selected=profile.difficulty_id is difficulty)
+    dialog_panel(surface, s, (311, 107, 658, 586), identifier="profile")
+    s.text(surface, t("エンジンと難易度", "Engine and difficulty"), (342, 136), size=27, bold=True)
+    s.button(surface, "close-picker", t("戻る", "Back"), (834, 132, 105, 44), game.close_dialog)
+    draw_profile_choices(surface, s, pygame.Rect(342, 197, 598, 142), profile, game.pick_engine, game.pick_difficulty)
+    description_y = 364
     if profile.difficulty_id is DifficultyId.MASTER:
-        s.text(surface, t("探索時間", "Search time"), (385, 432), size=16)
-        for index, (budget, name) in enumerate(zip(master_ms_options(profile.engine_id), (
+        s.text(surface, t("探索時間", "Search time"), (342, 354), size=16)
+        for budget, name, bounds in zip(master_ms_options(profile.engine_id), (
             t("快適", "Quick"), t("標準", "Standard"), t("じっくり", "Long"),
-        ))):
+        ), distribute((342, 384, 598, 40), 3)):
             seconds = f"{budget / 1000:g}"
             label = t(f"{name} {seconds}秒", f"{name} {seconds}s")
-            s.button(surface, f"master-budget-{budget}", label, (385 + index * 172, 461, 158, 35),
+            s.button(surface, f"master-budget-{budget}", label, bounds,
                      lambda budget=budget: game.pick_master_budget(budget), selected=profile.budget_ms == budget)
+        description_y = 441
+    s.paragraph(surface, profile_description(s, profile), pygame.Rect(342, description_y, 598, 80), size=16)
     warning = game.profile_warning(profile)
     if warning:
-        s.paragraph(surface, warning, pygame.Rect(385, 507, 510, 53), color=palette.NOTICE)
+        s.paragraph(surface, warning, pygame.Rect(342, 529, 598, 48), size=16, color=palette.NOTICE)
     s.paragraph(surface, t("同じ難易度名でも、エンジンごとに棋力が異なります。",
                            "Playing strength at the same difficulty varies by engine."),
-                pygame.Rect(385, 564, 510, 38), size=15)
+                pygame.Rect(342, 585, 598, 35), size=15)
+    incompatible = bool(game.profile_incompatibility(profile))
+    if incompatible:
+        s.button(surface, "picker-use-ex", t("EXに変更", "Use EX"), (342, 629, 178, 43),
+                 lambda: game.pick_engine(EngineId.EX))
     label = t("この設定を選ぶ", "Use this profile")
-    s.button(surface, "choose-profile", label, (683, 614, 211, 41), lambda: game.apply_profile(profile, apply), primary=True)
+    s.button(surface, "choose-profile", label, (704, 629, 236, 43),
+             lambda: game.apply_profile(profile, apply), primary=True, enabled=not incompatible)
 
 
 def _draw_preferences(surface: pygame.Surface, game: "GameUI") -> None:

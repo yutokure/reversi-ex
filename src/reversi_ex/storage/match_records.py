@@ -1,7 +1,7 @@
 """Versioned match records and an idempotent local EXP ledger."""
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -12,11 +12,11 @@ from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, M
 from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase, StudySource, TrialParent
 from reversi_ex.application.match import AiConfigurationChanged, MatchEnded, MatchEvent, MoveApplied, TurnPassed
 from reversi_ex.application.rewards import ExpReward, RewardOutcome
-from reversi_ex.domain import Capture, Cell, Color, DiscCounts, MatchResult, Mode, Move, Victory
+from reversi_ex.domain import Capture, Cell, Color, Coordinate, DiscCounts, MatchResult, Mode, Move, Victory
 from reversi_ex.generation import DungeonAttempt, DungeonProvenance
 
 from .json_files import read_json, write_json
-from .legacy_board import parse_legacy_board, serialize_legacy_board
+from .legacy_board import legacy_board_size, parse_legacy_board, serialize_legacy_board
 
 _SCHEMA_VERSION = 1
 
@@ -297,10 +297,15 @@ def _read_dungeon_source(value: object) -> DungeonSource:
     return DungeonSource(data.get("seed"), data.get("generator_id"), data.get("generator_version"), trace)
 
 
-def match_from_dict(value: object, *, animate: bool = True) -> GameSession:
+def _read_match_header(value: object) -> dict:
     data = _read_envelope(value, "match")
     if data.get("rules_id") != RULES_ID or data.get("origin") not in ("reversi_ex", "legacy_ex"):
         raise ValueError("Unknown match rules version or provenance.")
+    return data
+
+
+def match_from_dict(value: object, *, animate: bool = True) -> GameSession:
+    data = _read_match_header(value)
     legacy_ex = data["origin"] == "legacy_ex"
     initial = _object(data.get("initial_position"))
     current = _read_settings(data.get("current_settings"), legacy_ex)
@@ -348,6 +353,25 @@ def save_match(path: Path | str, game: GameSession) -> None:
 
 def load_match(path: Path | str, *, animate: bool = True) -> GameSession:
     return match_from_dict(read_json(path), animate=animate)
+
+
+@dataclass(frozen=True, slots=True)
+class MatchSummary:
+    match_id: str
+    mode: Mode
+    victory: Victory
+    size: Coordinate
+    saved_at_ns: int
+
+
+def load_match_summary(path: Path) -> MatchSummary:
+    """Read library metadata without replaying a saved match."""
+    data = _read_match_header(read_json(path))
+    initial = _object(data.get("initial_position"))
+    return MatchSummary(
+        _string(data.get("match_id")), Mode(data.get("mode")), Victory(initial.get("victory")),
+        legacy_board_size(_string(initial.get("board"))), path.stat().st_mtime_ns,
+    )
 
 
 def match_record_path(root: Path, match_id: str) -> Path:

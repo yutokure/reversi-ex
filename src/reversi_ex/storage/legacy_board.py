@@ -1,6 +1,7 @@
 """Board-only text interchange for the original EX format."""
 
-from reversi_ex.domain import Cell, Color, Position, Victory
+from reversi_ex.domain import Cell, Color, Coordinate, Position, Victory
+from reversi_ex.domain.board import MAX_BOARD_SIDE, MIN_BOARD_SIDE
 
 _SYMBOLS = {Cell.EMPTY: ".", Cell.BLACK: "B", Cell.WHITE: "W", Cell.WALL: "#"}
 _ALIASES = {
@@ -15,6 +16,27 @@ def parse_legacy_board(
     text: str, *, side_to_move: Color = Cell.BLACK, victory: Victory = Victory.MOST
 ) -> Position:
     """Parse EX text, using caller-provided defaults for absent metadata."""
+    return Position.from_rows(_read_rows(text), side_to_move=side_to_move, victory=victory)
+
+
+def legacy_board_size(text: str, *, canonical: bool = False) -> Coordinate:
+    """Validate the saved grid without constructing per-square board topology."""
+    if not isinstance(text, str):
+        raise ValueError("Board data must be text.")
+    rows = text.split("\n")
+    if any(not row or row.strip(".BW#") for row in rows):
+        if canonical:
+            raise ValueError("Study board must contain canonical .BW# rows.")
+        rows = _read_rows(text)
+    size = len(rows[0]), len(rows)
+    if any(len(row) != size[0] for row in rows):
+        raise ValueError("Board rows must have equal length.")
+    if any(not MIN_BOARD_SIDE <= side <= MAX_BOARD_SIDE for side in size):
+        raise ValueError("Each board side must be an integer between 4 and 64.")
+    return size
+
+
+def _read_rows(text: str) -> list[list[Cell]]:
     if not isinstance(text, str):
         raise ValueError("Board data must be text.")
     rows = []
@@ -31,7 +53,7 @@ def parse_legacy_board(
         rows.append(row)
     if not rows:
         raise ValueError("Board data is empty.")
-    return Position.from_rows(rows, side_to_move=side_to_move, victory=victory)
+    return rows
 
 
 def serialize_legacy_board(position: Position) -> str:

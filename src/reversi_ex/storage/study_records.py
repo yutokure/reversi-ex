@@ -16,7 +16,7 @@ from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.application.match import MatchSession
 from reversi_ex.domain import Cell, Coordinate, Mode, Position, Victory, apply_move, resolve_turn
 from reversi_ex.storage.json_files import read_json, write_json
-from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
+from reversi_ex.storage.legacy_board import legacy_board_size, parse_legacy_board, serialize_legacy_board
 from reversi_ex.study import StudyDocument, StudyMetadata, StudyNode
 
 _SCHEMA_VERSION = 1
@@ -166,6 +166,17 @@ class StudyLibrary:
             raise ValueError("Saved study does not match its library entry.")
         return study
 
+    def delete(self, document_id: str) -> None:
+        """Remove the saved study and only compatibility slots for the same identity."""
+        path = self._path(document_id)
+        for slot in self._fixed:
+            previous = self._read_entry(slot)
+            if previous is not None and previous[0].document_id == document_id:
+                slot.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+        identity = sha256(document_id.encode()).hexdigest()
+        (self._root / f"study-{identity}.analysis.json").unlink(missing_ok=True)
+
     def search(self, query: str = "", *, source_match_id: str | None = None) -> tuple[StudySummary, ...]:
         terms = tuple(_normalize_text(query).split())
         entries: dict[str, StudySummary] = {}
@@ -200,7 +211,8 @@ def _normalize_text(value: str) -> str:
 def _study_summary(value: dict, path: Path) -> StudySummary:
     _check_header(value)
     source = value["source_match_id"]
-    position = _read_position(value["initial_position"])
+    initial = _object(value["initial_position"], "initial_position")
+    _study_color(initial["side_to_move"])
     name = value["name"]
     if not isinstance(name, str):
         raise ValueError("Study name must be text.")
@@ -209,7 +221,7 @@ def _study_summary(value: dict, path: Path) -> StudySummary:
         _nonempty_text(value["document_id"], "document ID"),
         None if source is None else _nonempty_text(source, "source match ID"),
         name, _read_metadata(value), None if value.get("mode") is None else Mode(value["mode"]),
-        position.victory, (position.topology.width, position.topology.height),
+        Victory(initial["victory"]), legacy_board_size(initial["board"], canonical=True),
         path.stat().st_mtime_ns if saved_at is None else _integer(saved_at, "save timestamp"),
     )
 
@@ -570,17 +582,19 @@ def _mainline_actions(mainline: tuple[StudyNode, ...]) -> list[dict]:
     return actions
 
 
+def _study_color(turn: object) -> Cell:
+    if turn == "black":
+        return Cell.BLACK
+    if turn == "white":
+        return Cell.WHITE
+    raise ValueError("Initial study turn must be black or white.")
+
+
 def _read_position(value: object) -> Position:
     record = _object(value, "initial_position")
-    turn = record["side_to_move"]
-    if turn == "black":
-        color = Cell.BLACK
-    elif turn == "white":
-        color = Cell.WHITE
-    else:
-        raise ValueError("Initial study turn must be black or white.")
     board = record["board"]
-    position = parse_legacy_board(board, side_to_move=color, victory=Victory(record["victory"]))
+    position = parse_legacy_board(board, side_to_move=_study_color(record["side_to_move"]),
+                                  victory=Victory(record["victory"]))
     if board != serialize_legacy_board(position):
         raise ValueError("Study board must contain canonical .BW# rows.")
     return position

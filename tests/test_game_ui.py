@@ -1,6 +1,7 @@
 """Drive the standard desktop controls through Pygame input events."""
 
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -62,6 +63,12 @@ class GameUITests(unittest.TestCase):
         if self.game.in_editor and self.game.settings is None:
             skin = self.game.editor.skin
         buttons = {button.key: button for button in skin.buttons}
+        if key not in buttons and key in {
+            "edit-position", "copy-position", "export-position", "restore-draft", "regenerate", "dungeon-match-details",
+        } and "match-tools" in buttons:
+            self.click_at(buttons["match-tools"].rect.center)
+            self.draw()
+            buttons = {button.key: button for button in skin.buttons}
         self.assertIn(key, buttons)
         self.click_at(buttons[key].rect.center)
 
@@ -450,7 +457,10 @@ class GameUITests(unittest.TestCase):
         self.click("human-2")
         self.click("victory-least")
         self.click("mode-corner_walls")
-        self.choose_profile("profile-2", EngineId.EGAROUCID, DifficultyId.HARD)
+        # Old setups can already contain an incompatible seat.
+        self.game.settings.choices = replace(
+            self.game.settings.choices, white=AiSeatConfig.choose(EngineId.EGAROUCID, DifficultyId.HARD),
+        )
         self.click("confirm-setup")
         self.assertIn("without walls", self.game.settings.issues[Cell.WHITE])
         self.assertIs(self.game.settings.choices.white.profile.engine_id, EngineId.EGAROUCID)
@@ -631,20 +641,25 @@ class GameUITests(unittest.TestCase):
     def test_setup_localizes_incompatible_walls_at_render_time(self):
         self.click("new")
         self.click("mode-corner_walls")
-        self.choose_profile("profile-2", EngineId.EGAROUCID, DifficultyId.EASY)
-        self.click("confirm-setup")
+        self.click("profile-2")
+        self.click("engine-egaroucid")
+        self.draw()
+        self.assertNotIn("choose-profile", {button.key for button in self.game.skin.buttons})
         reason = "Egaroucid requires a board without walls."
-        self.assertEqual(self.game.settings.issues[Cell.WHITE], reason)
-        with patch.object(self.game.skin, "text", wraps=self.game.skin.text) as draw_text:
+        with patch.object(self.game.skin, "paragraph", wraps=self.game.skin.paragraph) as draw_text:
             self.draw()
             japanese = {call.args[1] for call in draw_text.call_args_list}
             draw_text.reset_mock()
             self.game.skin.language_id = "en"
             self.draw()
             english = {call.args[1] for call in draw_text.call_args_list}
-        self.assertIn("白 · Egaroucidは壁のある盤面に対応していません。", japanese)
+        self.assertIn("Egaroucidは壁のある盤面に対応していません。", japanese)
         self.assertFalse(any(reason in label for label in japanese))
-        self.assertIn(f"White · {reason}", english)
+        self.assertIn(reason, english)
+        self.click("picker-use-ex")
+        self.click("choose-profile")
+        self.click("confirm-setup")
+        self.assertIs(self.game.session.mode, Mode.CORNER_WALLS)
 
     def test_match_analysis_uses_human_view_and_keeps_candidate_rank(self):
         self.click("new")
@@ -888,8 +903,7 @@ class GameUITests(unittest.TestCase):
                 self.assertEqual(load_match(archive).displayed, shown)
                 self.game = GameUI(self.runtime, self.directory, start_home=True)
                 self.click("home-records")
-                self.assertEqual(sum(path == archive for path, _ in self.game.home_records.matches), 1)
-                self.game.open_saved_record(archive)
+                self.click(f"home-record-{archive.stem}")
                 self.assertEqual(self.game.study.source_match_id, trial.match_id)
                 self.assertEqual(self.game.study.initial_position, shown.position)
 
@@ -920,10 +934,11 @@ class GameUITests(unittest.TestCase):
         self.click("close-setup")
         self.assertIs(self.game.session, other)
         self.click("research-play")
-        self.choose_profile("profile-2", EngineId.EGAROUCID, DifficultyId.EASY)
-        self.click("confirm-setup")
+        self.click("profile-2")
+        self.click("engine-egaroucid")
         self.assertIs(self.game.session, other)
-        self.assertIn("8×8", self.game.settings.issues[Cell.WHITE])
+        self.assertIn("8×8", self.game.profile_incompatibility(self.game.picker[0]))
+        self.click("close-picker")
         self.click("human-2")
         self.click("confirm-setup")
         self.assertNotEqual(self.game.session.match_id, other.match_id)

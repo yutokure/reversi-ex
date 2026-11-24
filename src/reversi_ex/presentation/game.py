@@ -4,7 +4,6 @@ import os
 import sys
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime
 from functools import lru_cache
 from logging import getLogger
 from pathlib import Path
@@ -15,7 +14,7 @@ import pygame
 
 from reversi_ex.ai.native import check_native_installation
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile
-from reversi_ex.ai.runtime import SearchReply, SearchRequest, SearchRuntime
+from reversi_ex.ai.runtime import SearchReply, SearchRequest, SearchRuntime, capability_reason
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
 from reversi_ex.application.dungeon import DungeonReply, DungeonRequest, DungeonRuntime
 from reversi_ex.application.game import AnimationToken, DungeonSource, GameSession, MatchPhase, StudySource
@@ -26,7 +25,7 @@ from reversi_ex.domain import (
 )
 from reversi_ex.editor import BoardDraft, DraftState, GenerationSource, TrialStart
 from reversi_ex.generation import DungeonProvenance
-from reversi_ex.storage.board_records import BoardLibrary
+from reversi_ex.storage.board_records import BoardLibrary, BoardRecord
 from reversi_ex.storage.match_records import (
     ExpLedger, TerminalMatchConflict, load_match, load_match_by_id, load_mode_setups, match_record_path,
     save_match_by_id, save_mode_setups, settle_match_by_id,
@@ -42,6 +41,7 @@ from .camera import BoardCamera, BoardGeometry
 from .editor import EditorScreen, copy_board_text, export_board_text, legacy_board_format_note
 from .game_view import draw_game as draw_workspace
 from .home_view import draw_home
+from .library_view import HomeLibrary
 from .motion import MoveAnimation, make_move_animation
 from .research import ResearchPanel
 from .table_view import BOARD_AREA, MINIMAP_AREA, WIDE_BOARD_AREA, WIDE_MINIMAP_AREA, color_label, profile_label
@@ -80,13 +80,6 @@ class MatchStudyDialog:
     analysis: AnalysisConfig | None
     match_has_advanced: bool
     error: str = ""
-    page: int = 0
-
-
-@dataclass(slots=True)
-class HomeRecords:
-    matches: tuple[tuple[Path, datetime], ...]
-    studies: tuple[StudySummary, ...]
     page: int = 0
 
 
@@ -143,7 +136,7 @@ class GameUI:
         self.in_home = start_home
         self.has_match = session is not None or not start_home
         self.home_help = False
-        self.home_records: HomeRecords | None = None
+        self.home_records: HomeLibrary | None = None
         self.setup_mode = Mode.NORMAL
         self.mode_setups = {mode: ModeSetup.defaults(mode) for mode in Mode}
         self.dungeon = dungeon
@@ -176,6 +169,7 @@ class GameUI:
         self._study_board_focus: Coordinate = (3, 3)
         self._compact = False
         self._info_open: bool | None = None
+        self.match_tools_open = False
         self._match_camera = BoardCamera(BOARD_AREA, topology)
         self._study_camera: BoardCamera | None = None
         self._study_cursor: StudyNode | None = None
@@ -658,6 +652,7 @@ class GameUI:
             else:
                 self.session.end()
         self.session = game
+        self.match_tools_open = False
         self._suspended_matches.pop(game.match_id, None)
         game.activate()
         self.in_home = self.in_study = self.in_editor = False
@@ -685,6 +680,12 @@ class GameUI:
 
     def open_setup(self) -> None:
         self._open_settings(live=False)
+
+    def start_standard_match(self) -> None:
+        """Start the standard opening without overwriting the saved setup."""
+        candidate = GameSession.start(initial_position(), settings=self._next_match_settings(MatchSettings()))
+        if (preserve := self._prepare_match_switch(preserve=False)) is not None:
+            self._replace_match(candidate, preserve_previous=preserve)
 
     def open_seats(self) -> None:
         self._open_settings(live=True)
@@ -778,6 +779,12 @@ class GameUI:
         self.settings.choices = replace(choices, **{color.name.lower(): seat})
         self._clear_setup_issue()
 
+    def choose_match_type(self, ai_count: int) -> None:
+        settings = self.settings.choices
+        human_is_white = ai_count == 1 and settings.black is not None and settings.white is None
+        self.choose_owner(Cell.BLACK, ai=ai_count == 2 or human_is_white)
+        self.choose_owner(Cell.WHITE, ai=ai_count != 0 and not human_is_white)
+
     def open_seat_profile(self, color: Color) -> None:
         if self.generating:
             self._cancel_generation()
@@ -811,18 +818,32 @@ class GameUI:
         if profile.difficulty_id is DifficultyId.MASTER and budget_ms in master_ms_options(profile.engine_id):
             self.picker = replace(profile, budget_ms=budget_ms), target
 
-    def profile_warning(self, profile: EngineProfile) -> str:
+    def _profile_position(self) -> Position | None:
         dialog = self.settings
-        position = self.display.position
         if dialog is not None and not dialog.live:
             origin = dialog.trial or dialog.study_origin
-            position = origin.position if origin is not None else self.setup_position
-            if position is None:
-                return ""
+            return origin.position if origin is not None else self.setup_position
+        return self.display.position
+
+    def profile_incompatibility(self, profile: EngineProfile) -> str:
+        if profile.engine_id is EngineId.EX:
+            return ""
+        position = self._profile_position()
+        reason = (capability_reason(position, profile) if position is not None
+                  else "Egaroucid requires a board without walls.")
+        return self.capability_text(reason) if reason else ""
+
+    def profile_warning(self, profile: EngineProfile) -> str:
+        if reason := self.profile_incompatibility(profile):
+            return reason
+        if (position := self._profile_position()) is None:
+            return ""
         status = self.runtime.native_profile_status(position, profile)
         return "" if status is None else self._engine_status_text(status)
 
     def apply_profile(self, profile: EngineProfile, target: Color | None) -> None:
+        if self.profile_incompatibility(profile):
+            return
         self.picker = None
         if target is None:
             config = self.analysis_config
@@ -1246,6 +1267,7 @@ class GameUI:
                 self._match_request = self.session.request_analysis(self.runtime)
 
     def toggle_analysis(self) -> None:
+        self.match_tools_open = False
         self._change_analysis(replace(self.analysis_config, visible=not self.analysis_config.visible))
 
     def switch_analysis_to_ex(self) -> None:
@@ -1289,37 +1311,109 @@ class GameUI:
 
     def open_home_records(self) -> None:
         try:
-            paths = (self.save_dir / "matches").glob("*.json")
-            matches = sorted(((path, datetime.fromtimestamp(path.stat().st_mtime)) for path in paths),
-                             key=lambda entry: entry[1], reverse=True)
-            self.home_records = HomeRecords(tuple(matches), self._study_library.search())
+            self.home_records = HomeLibrary(self.save_dir, self._study_library)
         except (OSError, ValueError) as error:
-            self.notice = self.skin.language(f"棋譜と研究を開けませんでした。 {error}",
-                                             f"Could not open records and studies. {error}")
+            self.notice = self.skin.language(f"ライブラリを開けませんでした。 {error}",
+                                             f"Could not open the library. {error}")
+        else:
+            self.notice = ""
+
+    def close_home_records(self) -> None:
+        if self.home_records is not None:
+            self.home_records.close()
+            self.home_records = None
+
+    def _library_match(self, path: Path, *, animate: bool = True) -> GameSession:
+        record = load_match(path, animate=animate)
+        if path != self.save_dir / "match.json" and path != match_record_path(self.save_dir, record.match_id):
+            raise ValueError("Archived match ID does not match the requested match.")
+        return load_match_by_id(self.save_dir, record.match_id, animate=animate, ledger=self.ledger, checkpoint=record)
+
+    def preview_library_match(self, path: Path) -> Position:
+        return self._library_match(path, animate=False).displayed.position
 
     def open_saved_record(self, path: Path) -> None:
         try:
-            record = load_match(path)
-            if path != self.save_dir / "match.json" and path != match_record_path(self.save_dir, record.match_id):
-                raise ValueError("Archived match ID does not match the requested match.")
-            match = load_match_by_id(self.save_dir, record.match_id, ledger=self.ledger, checkpoint=record)
+            match = self._library_match(path)
             study = self._new_study(StudyDocument.from_match(match))
         except (OSError, ValueError) as error:
             self.notice = self.skin.language(f"棋譜を読み込めませんでした。 {error}",
                                              f"Could not load the match record. {error}")
         else:
-            self.home_records = None
+            self.close_home_records()
             self._open_study(study)
 
-    def open_home_study(self, document_id: str) -> None:
+    def open_home_study(self, document_id: str, *, files: bool = False) -> None:
         try:
             study = self._study_library.load(document_id)
         except (OSError, ValueError) as error:
             self.notice = self.skin.language(f"研究を読み込めませんでした。 {error}",
                                              f"Could not load the study. {error}")
         else:
-            self.home_records = None
+            self.close_home_records()
             self._open_study(study)
+            if files:
+                self.research.show_file_tools()
+
+    def resume_library_match(self) -> None:
+        self.load()
+        if not self.in_home:
+            self.close_home_records()
+
+    def rematch_library_match(self, path: Path) -> None:
+        try:
+            match = self._library_match(path).rematch(pause_source=False)
+        except (OSError, ValueError) as error:
+            self.notice = self.skin.language(f"再戦できませんでした。 {error}", f"Could not start a rematch. {error}")
+            return
+        if issues := match.start_issues():
+            issue = next(iter(issues.values()))
+            self.notice = self.skin.language(f"再戦設定を確認してください。 {issue}",
+                                             f"Match settings need attention. {issue}")
+            return
+        preserve = self._prepare_match_switch(preserve=True)
+        if preserve is not None:
+            self.close_home_records()
+            self._replace_match(match, preserve_previous=preserve)
+            self.notice = ""
+
+    def _read_library_board(self, record_id: str) -> BoardRecord | None:
+        try:
+            return BoardLibrary(self.save_dir / "boards").load(record_id)
+        except (OSError, ValueError) as error:
+            self.notice = self.skin.language(f"保存盤面を開けませんでした。 {error}",
+                                             f"Could not open the saved board. {error}")
+            return None
+
+    def open_home_board(self, record_id: str) -> None:
+        record = self._read_library_board(record_id)
+        if record is None:
+            return
+        self.open_editor()
+        if self.in_editor:
+            self.close_home_records()
+            self.editor.open_saved_board(record)
+
+    def study_library_board(self, record_id: str) -> None:
+        record = self._read_library_board(record_id)
+        if record is not None and self._checkpoint_foreground_match():
+            state = record.state
+            position = state.position.with_turn(state.starting_color or state.player_color)
+            study = self._new_study(StudyDocument(position, mode=Mode.SANDBOX, name=record.name))
+            self.close_home_records()
+            self._open_study(study)
+
+    def open_library_import(self, *, board: bool) -> None:
+        if board:
+            self.open_editor()
+            if self.in_editor:
+                self.close_home_records()
+                self.editor.show_file_tools()
+        else:
+            self.show_study()
+            if self.in_study:
+                self.close_home_records()
+                self.research.show_file_tools()
 
     def show_match(self) -> None:
         if self.in_study:
@@ -1623,6 +1717,8 @@ class GameUI:
         modal = (self.settings is not None or self.picker is not None or self.match_study_dialog is not None
                  or self.dungeon_details_open
                  or self.preferences_open or self.legacy_export is not None)
+        if self.in_home and not modal and self.home_records is not None and self.home_records.handle(event, viewport):
+            return
         if self.in_study and not modal and self.research.handle(event, viewport):
             return
         if event.type == pygame.MOUSEBUTTONUP and event.button == self._pan_button:
@@ -1697,7 +1793,7 @@ class GameUI:
                 self.close_dialog()
             elif self.in_home:
                 self.home_help = False
-                self.home_records = None
+                self.close_home_records()
             elif self.in_study:
                 self.show_match()
             else:

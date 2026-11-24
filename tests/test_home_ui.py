@@ -16,11 +16,17 @@ import pygame
 from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
 from reversi_ex.ai.runtime import SearchRuntime
 from reversi_ex.application.game import MatchPhase
+from reversi_ex.domain import Mode, Victory, initial_position
+from reversi_ex.editor import BoardDraft
 from reversi_ex.presentation.editor_fields import position_text_input
 from reversi_ex.presentation.game import GameUI, draw_game, run_game
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
-from reversi_ex.storage.match_records import load_match
+from reversi_ex.storage.board_records import BoardLibrary
+from reversi_ex.storage.legacy_board import parse_legacy_board
+from reversi_ex.storage.match_records import load_match, match_record_path
+from reversi_ex.storage.study_records import StudyLibrary
 from reversi_ex.storage.view_preferences import MotionMode, load_view_preferences
+from reversi_ex.study import StudyDocument, StudyMetadata
 from tests.pygame_support import init_dummy_display
 from tests.test_runtime_windows import post, visible_windows
 
@@ -116,12 +122,73 @@ class HomeUITests(unittest.TestCase):
 
         self.game = GameUI(self.runtime, self.directory, start_home=True)
         self.click("home-records")
-        self.click(f"home-record-{document_id}")
+        self.click(f"home-record-study-{document_id}")
         self.assertEqual(self.game.study.document_id, document_id)
         self.click("home")
         self.click("home-continue")
         self.assertEqual(self.game.session.match_id, match.match_id)
         self.assertEqual(self.game.session.history, match.history)
+
+    def test_library_filters_metadata_and_previews_exports_and_deletes_a_board(self):
+        boards = BoardLibrary(self.directory / "boards")
+        position = initial_position(Mode.NORMAL, 7, 9, victory=Victory.LEAST)
+        board = boards.save("壁つき盤面", BoardDraft(position).state)
+        studies = StudyLibrary(self.directory)
+        study = StudyDocument(initial_position(), mode=Mode.NORMAL, name="ＡＢＣ大会",
+                              metadata=StudyMetadata(tags=("重点",), memo="次回に再検討"))
+        studies.save(study)
+        self.game.skin.text_scale = 1.5
+        self.game.skin.language_id = "en"
+        self.click("home-records")
+        self.click("home-library-search")
+        self.game.handle(pygame.event.Event(pygame.TEXTINPUT, text="abc 重点 再検討"), self.viewport)
+        self.key(pygame.K_RETURN)
+        self.assertIn(f"home-record-study-{study.document_id}", self.buttons())
+        self.assertNotIn(f"home-record-board-{board.record_id}", self.buttons())
+        self.click("home-library-clear")
+        self.click("home-library-board")
+        self.click("home-library-filters")
+        self.click("home-library-mode-normal")
+        self.assertNotIn(f"home-record-board-{board.record_id}", self.buttons())
+        self.click("home-library-mode-sandbox")
+        self.click("home-library-rule-least")
+        self.click(f"home-library-preview-board-{board.record_id}")
+        self.click("home-library-export")
+        [export] = (self.directory / "exports").glob("library-board-*.txt")
+        self.assertEqual(parse_legacy_board(export.read_text(), victory=Victory.LEAST), position)
+        self.click("home-library-remove")
+        self.assertEqual(set(self.buttons()), {"home-library-delete-confirm", "home-library-delete-cancel"})
+        self.key(pygame.K_ESCAPE)
+        self.assertEqual(boards.load(board.record_id), board)
+        self.click("home-library-study")
+        self.assertEqual(self.game.study.initial_position, position)
+        self.assertEqual(self.game.study.name, board.name)
+        self.click("home")
+        self.click("home-records")
+        self.click(f"home-library-preview-board-{board.record_id}")
+        self.click("home-library-remove")
+        self.click("home-library-delete-confirm")
+        self.assertNotIn(f"home-record-board-{board.record_id}", self.buttons())
+        self.assertEqual(studies.load(study.document_id).name, study.name)
+
+    def test_library_rematch_preserves_the_saved_match(self):
+        self.click("home-play")
+        self.click("human-2")
+        self.click("confirm-setup")
+        original = self.game.session
+        self.game.play_square((3, 2))
+        self.click("save")
+        self.click("home")
+        self.click("home-records")
+        self.click("home-library-preview-current")
+        self.click("home-library-rematch")
+        self.assertIsNone(self.game.home_records)
+        self.assertFalse(self.game.in_home)
+        self.assertNotEqual(self.game.session.match_id, original.match_id)
+        self.assertEqual(self.game.session.initial_position, original.initial_position)
+        self.assertEqual(self.game.session.events, ())
+        archive = match_record_path(self.directory, original.match_id)
+        self.assertEqual(load_match(archive).history, original.history)
 
     def test_match_analysis_selection_survives_home_restart_and_mode_changes(self):
         self.click("home-play")
