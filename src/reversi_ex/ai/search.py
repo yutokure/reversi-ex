@@ -35,6 +35,20 @@ class SearchMetrics:
     tt_bytes: int = 0
     preprocess_ms: float = 0
     completed_ms: float | None = None
+    tt_cutoffs: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SearchExperiment:
+    """Independently compare search policies against the saved EX profiles."""
+
+    adaptive_ordering: bool = False
+    table_bytes: int | None = None
+    depth_preferred_tt: bool = False
+
+    def __post_init__(self) -> None:
+        if self.table_bytes is not None and not 0 <= self.table_bytes <= 128 * 1024 * 1024:
+            raise ValueError("Experimental EX table capacity must be between 0 and 128 MiB.")
 
 
 class _Variation(NamedTuple):
@@ -69,11 +83,12 @@ class _Table:
     cannot be mixed across jobs or between WDL and disc-margin searches.
     """
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, depth_preferred: bool = False) -> None:
         self.slots: list[_Entry | None] = [None] * limit
         self.buckets = (limit + 1) // 2
         self.hits = self.replacements = self.used = 0
         self.generation = 0
+        self.depth_preferred = depth_preferred
 
     def _indices(self, key: tuple[int, int, Color]) -> range:
         start = 2 * (hash(key) % self.buckets)
@@ -88,6 +103,9 @@ class _Table:
         return None
 
     def put(self, entry: _Entry) -> None:
+        if self.depth_preferred:
+            self._put_depth_preferred(entry)
+            return
         chosen = None
         victim_rank = None
         for index in self._indices(entry.key):
@@ -108,6 +126,32 @@ class _Table:
         elif current.key != entry.key:
             self.replacements += 1
         self.slots[chosen] = entry
+
+    def _strength(self, entry: _Entry) -> int:
+        age = self.generation - entry.generation
+        return entry.depth + 2 * (entry.bound == "exact") - 2 * age
+
+    def _put_depth_preferred(self, entry: _Entry) -> None:
+        victim, strength = None, float("inf")
+        for index in self._indices(entry.key):
+            current = self.slots[index]
+            if current is None:
+                self.slots[index] = entry
+                self.used += 1
+                return
+            if current.key == entry.key:
+                if (current.depth == entry.depth and current.bound == "exact"
+                        and entry.bound != "exact"):
+                    return
+                if self._strength(entry) >= self._strength(current):
+                    self.slots[index] = entry
+                return
+            rank = self._strength(current)
+            if rank < strength:
+                victim, strength = index, rank
+        if victim is not None and self._strength(entry) >= strength:
+            self.slots[victim] = entry
+            self.replacements += 1
 
     def memory_bytes(self) -> int:
         return getsizeof(self.slots) + sum(
@@ -130,7 +174,7 @@ def _bits(bits: int) -> Iterator[int]:
 class _Search:
     def __init__(
         self, position: Position, deadline: float, cancelled: Callable[[], bool] | None,
-        version: int, table_limit: int | None,
+        version: int, table_limit: int | None, experiment: SearchExperiment | None = None,
     ) -> None:
         self.deadline = deadline
         self.probe_deadline: float | None = None
@@ -139,12 +183,22 @@ class _Search:
         self.version = version
         self.wdl = False
         self.nodes = 0
+        self.tt_cutoffs = 0
         self.board = BitBoard(position, check_stop=self.check_stop)
+        capacity = _TABLE_BOARD_BYTES
+        default_limit = _TABLE_LIMIT
+        if experiment is not None and experiment.table_bytes is not None:
+            capacity = experiment.table_bytes
+            default_limit = capacity
         self.limit = max(0, min(
-            _TABLE_LIMIT if table_limit is None else table_limit,
-            _TABLE_BOARD_BYTES // (224 + 2 * getsizeof(self.board.geometry.playable)),
+            default_limit if table_limit is None else table_limit,
+            capacity // (224 + 2 * getsizeof(self.board.geometry.playable)),
         ))
-        self.table = _Table(self.limit)
+        self.depth_preferred = experiment is not None and experiment.depth_preferred_tt
+        self.history: dict[tuple[Color, int], int] | None = (
+            {} if experiment is not None and experiment.adaptive_ordering else None
+        )
+        self.table = _Table(self.limit, self.depth_preferred)
         self.previous_tables: tuple[int, int, int, int] = (0, 0, 0, 0)
         self.eval: Evaluation
 
@@ -175,7 +229,9 @@ class _Search:
             hits, replacements, used, memory = self._table_stats()
             self.previous_tables = a + hits, b + replacements, max(c, used), max(d, memory)
         self.wdl = wdl
-        self.table = _Table(self.limit)
+        self.table = _Table(self.limit, self.depth_preferred)
+        if self.history is not None:
+            self.history.clear()
 
     def export_metrics(self, metrics: SearchMetrics) -> None:
         a, b, c, d = self.previous_tables
@@ -183,6 +239,7 @@ class _Search:
         metrics.nodes = self.nodes
         metrics.tt_hits, metrics.tt_replacements = a + hits, b + replacements
         metrics.tt_entries, metrics.tt_bytes = max(c, used), max(d, memory)
+        metrics.tt_cutoffs = self.tt_cutoffs
 
     def ordered(self, moves: int, first: int = 0) -> Iterator[int]:
         first &= moves
@@ -197,11 +254,57 @@ class _Search:
         else:
             yield from _bits(favored)
             quiet = moves ^ favored
-            if self.version == 3:
+            if self.version >= 3:
                 edge = quiet & geometry.edges
                 yield from _bits(edge)
                 quiet ^= edge
             yield from _bits(quiet)
+
+    def ordered_adaptively(
+        self, moves: int, first: int, side: Color, other: Color, depth: int,
+    ) -> Iterator[int]:
+        history = self.history
+        board = self.board
+        geometry = board.geometry
+        count = moves.bit_count()
+        # Leave shallow and wide nodes lazy. The best previous root move and
+        # TT move still lead them, even when the board occupies many words.
+        if history is None or depth < 2 or not 2 <= count <= 24:
+            yield from self.ordered(moves, first)
+            return
+        first &= moves
+        if first:
+            yield first
+            moves ^= first
+        least = self.victory is Victory.LEAST
+        use_replies = depth >= (5 if least else 4) and count <= 12 and geometry.playable.bit_length() <= 128
+        empty_anchors = board.empty & geometry.anchors
+        ranked = []
+        for move in _bits(moves):
+            square = move.bit_length() - 1
+            priority = history.get((side, square), 0)
+            if least:
+                priority -= 24 * bool(move & geometry.anchors)
+            else:
+                priority += 40 * bool(move & geometry.anchors) + 8 * bool(move & geometry.edges)
+                if not (move & geometry.anchors) and geometry.adjacent[square] & empty_anchors:
+                    priority -= 18
+            if use_replies:
+                self.check_stop()
+                flips = board.flips(side, move)
+                undo = board.make(side, move, flips)
+                try:
+                    replies = board.legal(other)
+                finally:
+                    board.unmake(undo)
+                if least:
+                    priority += min(12, replies.bit_count()) - 4 * flips.bit_count()
+                else:
+                    priority -= 5 * replies.bit_count() + 14 * (replies & geometry.anchors).bit_count()
+            ranked.append((priority, move))
+        ranked.sort(key=lambda item: -item[0])
+        for _, move in ranked:
+            yield move
 
     def play(self, move: int, side: Color, other: Color, depth: int, alpha: int, beta: int) -> _Line:
         board = self.board
@@ -228,6 +331,7 @@ class _Search:
                 and (entry.bound == "exact"
                      or entry.bound == "lower" and entry.utility >= beta
                      or entry.bound == "upper" and entry.utility <= alpha)):
+            self.tt_cutoffs += 1
             return _Line(entry.utility, _Variation(entry.square, None), entry.terminal, entry.solved, False)
 
         if moves is None:
@@ -252,13 +356,20 @@ class _Search:
         best = _Line(-_INFINITY, None, False, True, True)
         solved = True
         first = 1 << entry.square if entry is not None else 0
-        for move in self.ordered(moves, first):
+        ordered = (self.ordered(moves, first) if self.history is None
+                   else self.ordered_adaptively(moves, first, side, other, depth))
+        for move in ordered:
             line = self.pvs(move, side, other, depth, alpha, beta, best.pv is None)
             if line.utility > best.utility:
                 best = line
             solved &= line.solved
             alpha = max(alpha, best.utility)
             if alpha >= beta:
+                if self.history is not None and depth >= 2:
+                    history_key = side, move.bit_length() - 1
+                    prior = self.history.get(history_key, 0)
+                    bonus = min(16, depth * depth)
+                    self.history[history_key] = prior + bonus - prior * bonus // 32
                 break
 
         if key is not None:
@@ -432,6 +543,7 @@ def search_ex(
     table_limit: int | None = None,
     metrics: SearchMetrics | None = None,
     deadline: float | None = None,
+    experiment: SearchExperiment | None = None,
 ) -> EngineResult:
     """Search one position with a shared deadline and complete root checkpoints."""
     if profile.engine_id is not EngineId.EX:
@@ -449,7 +561,7 @@ def search_ex(
     passed = first = last = search = legal_count = None
     status = "complete"
     try:
-        search = _Search(position, deadline, cancelled, version, table_limit)
+        search = _Search(position, deadline, cancelled, version, table_limit, experiment)
         board = search.board
         side = position.side_to_move
         other = opponent(side)

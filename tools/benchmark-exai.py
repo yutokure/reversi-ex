@@ -391,7 +391,7 @@ def fixed_performance(item, position, baseline, label):
         else:
             _, counters = measure(side, "very_hard", position, baseline, depth=depth, purpose=purpose,
                                   evaluation_version=2)
-            data.update((key, counters[key]) for key in asdict(search.SearchMetrics()))
+            data.update((key, counters.get(key)) for key in asdict(search.SearchMetrics()))
         same_value = False
         if result.depth == depth:
             observed = result.score, result.scoring_id
