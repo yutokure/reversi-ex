@@ -233,7 +233,7 @@ class StudyDocument:
         """Capture the visible board, including an active candidate preview."""
         origin = StudyOrigin(
             self.document_id, self._selected_node_id, self.displayed_position,
-            self._preview_line[0].move if self._preview_line else None,
+            self._preview_line[0].move if self._preview is not None else None,
             self.mode,
         )
         if for_match and not origin.can_start_match:
@@ -353,12 +353,24 @@ class StudyDocument:
         return self._preview.position
 
     def advance_preview(self) -> bool:
-        if self._preview is None:
+        step, total = self.preview_progress
+        if step == total:
             return False
-        next_index = self._preview.node_id - len(self._nodes) + 1
-        if next_index == len(self._preview_line):
+        self._preview = self._preview_line[step]
+        return True
+
+    @property
+    def preview_progress(self) -> tuple[int, int]:
+        """Current staged placement and length. Zero is the selected position."""
+        step = 0 if self._preview is None else self._preview.node_id - len(self._nodes) + 1
+        return step, len(self._preview_line)
+
+    def retreat_preview(self) -> bool:
+        """Step backward through staged positions without touching the study tree."""
+        step, _ = self.preview_progress
+        if not step:
             return False
-        self._preview = self._preview_line[next_index]
+        self._preview = self._preview_line[step - 2] if step > 1 else None
         return True
 
     def clear_preview(self) -> None:

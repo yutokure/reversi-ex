@@ -10,14 +10,14 @@ from typing import Literal
 import pygame
 
 from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile
-from reversi_ex.ai.result import EngineResult
-from reversi_ex.ai.runtime import SearchRuntime
+from reversi_ex.ai.result import Candidate, EngineResult
+from reversi_ex.ai.runtime import SearchRuntime, capability_reason
 from reversi_ex.analysis import StudyAnalysis
 from reversi_ex.analysis.export import export_analysis_csv
 from reversi_ex.analysis.series import (
     CandidateEvaluation, candidate_evaluation, evaluation_series, improvements, legal_candidates, score_for,
 )
-from reversi_ex.domain import Cell, Coordinate, count_discs, resolve_turn
+from reversi_ex.domain import Cell, Color, Coordinate, Victory, count_discs, opponent, resolve_turn
 from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.storage.study_records import StudyLibrary, load_study, load_study_analysis, save_study_analysis
 from reversi_ex.study import StudyDocument, StudyOrigin
@@ -30,10 +30,11 @@ from reversi_ex.study.standard import (
 from . import palette
 from .board_view import BoardGeometry, draw_board, square_name
 from .editor_fields import EditorField, position_text_input
-from .research_graph import draw_graph
+from .profile_controls import draw_profile_choices, profile_description
+from .research_graph import draw_graph, move_numbers
 from .research_library import ResearchLibraryView
 from .table_view import DIFFICULTY_LABELS, ENGINE_LABELS, color_label, evaluation_label, outcome_label
-from .widgets import Skin, Viewport
+from .widgets import CONTROL_PADDING, Skin, Viewport, dialog_panel, distribute, split_layout
 
 
 _STUDY_FILE = "study.rexstudy.json"
@@ -58,6 +59,8 @@ _TERMS = {
     "ex_pt_v2_least": ("EX v2 少数勝利", "EX v2 fewest-discs"),
     "ex_pt_v3_most": ("EX v3 多数勝利", "EX v3 most-discs"),
     "ex_pt_v3_least": ("EX v3 少数勝利", "EX v3 fewest-discs"),
+    "ex_pt_v4_most": ("EX v4 多数勝利", "EX v4 most-discs"),
+    "ex_pt_v4_least": ("EX v4 少数勝利", "EX v4 fewest-discs"),
     "rules": ("ルール", "Rules"), "book": ("定石帳", "Book"), "search": ("探索", "Search"),
     "tt": ("置換表", "Transposition table"),
     "partial": ("完了済みの途中結果", "Completed checkpoint"),
@@ -97,6 +100,9 @@ _CAPABILITY_LABELS = {
     "Egaroucid does not support the requested scoring policy.": "unsupported_scoring",
 }
 _DIFFICULTIES_JA = dict(zip(DifficultyId, ("入門", "易しい", "ふつう", "難しい", "とても難しい", "MASTER")))
+_PROFILE_ARROWS = {
+    pygame.K_LEFT: (-1, 0), pygame.K_RIGHT: (1, 0), pygame.K_UP: (0, -1), pygame.K_DOWN: (0, 1),
+}
 
 
 def _term(skin: Skin, value: str | None) -> str:
@@ -149,6 +155,43 @@ class _TextEntry:
     apply: Callable[[str], None]
 
 
+def _take_row(area: pygame.Rect, height: int, *, gap: int = 4) -> pygame.Rect:
+    row, rest = split_layout(area, height, gap=gap, vertical=True)
+    area.update(rest)
+    return row
+
+
+def _label_cells(area: pygame.Rect, widths: tuple[int, ...], *, gap: int = 4) -> tuple[pygame.Rect, ...]:
+    """Make enough room for translated labels whenever the whole row fits."""
+    if not widths:
+        return ()
+    available = area.width - gap * (len(widths) - 1)
+    if sum(widths) > available:
+        return distribute(area, len(widths), gap=gap)
+    extra, remainder = divmod(available - sum(widths), len(widths))
+    left = area.left
+    cells = []
+    for index, label_width in enumerate(widths):
+        width = label_width + extra + int(index < remainder)
+        cells.append(pygame.Rect(left, area.top, width, area.height))
+        left += width + gap
+    return tuple(cells)
+
+
+def _candidate_gap(best: CandidateEvaluation, item: CandidateEvaluation, mover: Color, victory: Victory) -> int | None:
+    """Calculate a gap only for values produced on the same scale and horizon."""
+    if (best.bound != "exact" or item.bound != "exact" or best.unit == "wdl"
+            or (best.value_kind, best.scoring_id, best.source, best.depth, best.completeness,
+                best.asset_id, best.mpc_percent, best.selective)
+            != (item.value_kind, item.scoring_id, item.source, item.depth, item.completeness,
+                item.asset_id, item.mpc_percent, item.selective)):
+        return None
+    gap = score_for(best.score - item.score, best.perspective, mover)
+    if best.unit == "discs" and victory is Victory.LEAST:
+        gap = -gap
+    return gap if gap >= 0 else None
+
+
 class ResearchPanel:
     def __init__(
         self, document: StudyDocument, runtime: SearchRuntime, *, save_dir: Path,
@@ -172,7 +215,9 @@ class ResearchPanel:
         self._full_candidates = False
         self._candidate_page = 0
         self._active_candidate = None
+        self._rank_overlay = False
         self._pv_due: int | None = None
+        self._pv_line: tuple[Coordinate, ...] = ()
         self._candidate_result = None
         self._candidate_node = None
         self._legal_candidates = ()
@@ -180,12 +225,17 @@ class ResearchPanel:
         self._branch_page = 0
         self._series_page = 0
         self._improvement_page = 0
+        self._timeline_view = "graph"
+        self._timeline_index = 0
+        self._graph_windowed = False
+        self._view_area = pygame.Rect(0, 0, 0, 0)
         self._chart_revision = None
         self._series = ()
         self._series_profiles = {}
         self._improvements = ()
         self._pending_import: StudyDocument | None = None
         self._entry: _TextEntry | None = None
+        self._profile_open = False
         self._viewport: Viewport | None = None
         self._skin: Skin | None = None
         self._library = StudyLibrary(self._save_dir)
@@ -209,10 +259,13 @@ class ResearchPanel:
 
     def update(self) -> None:
         if self._auto_for != self._selection:
+            if self._auto_for is None or self._auto_for[0] != self._selection[0]:
+                self._center_timeline()
             self._auto_for = self._selection
             self._candidate_page = 0
             self._active_candidate = None
             self._pv_due = None
+            self._pv_line = ()
             if self.document.analysis_config.visible and self.analysis.selected_evaluation() is None:
                 self.analysis.start_current()
                 self._auto_for = self._selection
@@ -225,6 +278,7 @@ class ResearchPanel:
     def stop(self) -> None:
         self._auto_for = self._selection
         self._pv_due = None
+        self._profile_open = False
         self.analysis.stop()
         if self._entry is not None:
             self._end_text(save=False)
@@ -239,6 +293,7 @@ class ResearchPanel:
 
     def preview_move(self, coordinate: Coordinate) -> bool:
         self._pv_due = None
+        self._pv_line = ()
         try:
             self.document.preview_move(coordinate)
         except ValueError as exc:
@@ -246,11 +301,17 @@ class ResearchPanel:
             self._active_candidate = None
             return False
         self._active_candidate = coordinate
+        if self._full_candidates:
+            _, candidates = self._candidate_data()
+            index = next((index for index, item in enumerate(candidates) if item.move == coordinate), None)
+            if index is not None:
+                self._candidate_page = index // 3
         self.notice = ""
         return True
 
     def clear_preview(self) -> None:
         self._pv_due = None
+        self._pv_line = ()
         self.document.clear_preview()
         self._active_candidate = None
 
@@ -259,40 +320,51 @@ class ResearchPanel:
         self.update()
 
     def _toggle_pv(self, pv: tuple[Coordinate, ...]) -> None:
-        if self._pv_due is None:
-            self.document.preview_line(pv)
-            self._active_candidate = pv[0]
-            self._pv_due = pygame.time.get_ticks() + 600
-        else:
+        if self._pv_due is not None and self._pv_line == pv:
             self._pv_due = None
+            return
+        step, total = self.document.preview_progress
+        if self._pv_line != pv or step == total:
+            self._load_pv(pv)
+        self._pv_due = pygame.time.get_ticks() + 600
+
+    def _load_pv(self, pv: tuple[Coordinate, ...]) -> None:
+        self.document.preview_line(pv)
+        self._pv_line = pv
+        self._active_candidate = pv[0]
+
+    def _step_pv(self, pv: tuple[Coordinate, ...], forward: bool) -> None:
+        self._pv_due = None
+        if self._pv_line != pv:
+            if forward:
+                self._load_pv(pv)
+        elif forward:
+            self.document.advance_preview()
+        else:
+            self.document.retreat_preview()
 
     def _return_to_mainline(self) -> None:
         self.document.return_to_mainline()
         self.update()
 
-    def _change_engine(self) -> None:
+    def _choose_engine(self, engine_id: EngineId) -> None:
         profile = self.document.analysis_profile
-        if profile.engine_id is EngineId.EX:
-            self._set_profile(resolve_profile(EngineId.EGAROUCID, profile.difficulty_id))
-        else:
-            self.switch_analysis_to_ex()
+        if engine_id is not profile.engine_id:
+            self._set_profile(resolve_profile(engine_id, profile.difficulty_id))
 
     def switch_analysis_to_ex(self) -> None:
         profile = self.document.analysis_profile
         if profile.engine_id is not EngineId.EX:
             self._set_profile(resolve_profile(EngineId.EX, profile.difficulty_id))
 
-    def _change_difficulty(self) -> None:
+    def _choose_difficulty(self, difficulty: DifficultyId) -> None:
         profile = self.document.analysis_profile
-        options = tuple(DifficultyId)
-        difficulty = options[(options.index(profile.difficulty_id) + 1) % len(options)]
-        self._set_profile(resolve_profile(profile.engine_id, difficulty))
+        if difficulty is not profile.difficulty_id:
+            self._set_profile(resolve_profile(profile.engine_id, difficulty))
 
-    def _cycle_master_budget(self) -> None:
+    def _choose_budget(self, budget: int) -> None:
         profile = self.document.analysis_profile
-        if profile.difficulty_id is DifficultyId.MASTER:
-            options = master_ms_options(profile.engine_id)
-            budget = next((value for value in options if value > profile.budget_ms), options[0])
+        if budget != profile.budget_ms:
             self._set_profile(replace(profile, budget_ms=budget))
 
     def _set_profile(self, profile: EngineProfile) -> None:
@@ -482,11 +554,13 @@ class ResearchPanel:
                         lambda: self._end_text(save=False))
 
     def _escape(self) -> bool:
-        if self._pending_import is not None:
+        if self._profile_open:
+            self._profile_open = False
+        elif self._pending_import is not None:
             self._pending_import = None
         elif self._pv_due is not None:
             self._pv_due = None
-        elif self.document.preview_position is not None:
+        elif self.document.preview_progress[1]:
             self.clear_preview()
         elif self.analysis.current_pending or self.analysis.full_pending:
             self._auto_for = self._selection
@@ -505,6 +579,22 @@ class ResearchPanel:
                 position_text_input(entry.bounds, viewport)
         if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
             return self._escape() or entry is not None
+        if self._profile_open:
+            skin = self._skin
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_TAB:
+                    skin.cycle_focus(bool(getattr(event, "mod", 0) & pygame.KMOD_SHIFT))
+                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    skin.activate_focused()
+                elif event.key in _PROFILE_ARROWS:
+                    skin.focus_direction(_PROFILE_ARROWS[event.key])
+            elif event.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP) and event.button == 1:
+                point = viewport.logical(event.pos) if viewport is not None else event.pos
+                if event.type == pygame.MOUSEBUTTONDOWN:
+                    skin.press(point)
+                else:
+                    skin.click(point)
+            return True
         if entry is not None:
             field = entry.field
             skin = self._skin
@@ -536,6 +626,19 @@ class ResearchPanel:
             else:
                 return False
             return True
+        if event.type == pygame.MOUSEWHEEL:
+            pos = getattr(event, "pos", pygame.mouse.get_pos())
+            point = viewport.logical(pos) if viewport is not None else pos
+            if self._view_area.collidepoint(point):
+                if self._tab == "timeline":
+                    self._change_timeline_page(-event.y)
+                elif self._tab == "branches":
+                    self._branch_page = max(0, self._branch_page - event.y)
+                elif self._tab == "analysis" and self._full_candidates and len(self._candidate_data()[1]) > 3:
+                    self._candidate_page -= event.y
+                else:
+                    return False
+                return True
         if event.type != pygame.KEYDOWN or getattr(event, "mod", 0) & (
             pygame.KMOD_CTRL | pygame.KMOD_ALT | pygame.KMOD_GUI | pygame.KMOD_SHIFT
         ):
@@ -556,21 +659,36 @@ class ResearchPanel:
         bounds = pygame.Rect(bounds)
         self._skin = skin
         t = skin.language
-        self._buttons(surface, skin, bounds, 0, (
-            ("analysis", t("解析", "Analysis"), lambda: self._set_tab("analysis")),
-            ("timeline", t("形勢・棋譜", "Timeline"), lambda: self._set_tab("timeline")),
-            ("files", t("保存・入出力", "Study files"), lambda: self._set_tab("files")),
-            ("library", t("研究一覧", "Library"), lambda: self._set_tab("library")),
-        ), selected=self._tab)
+        area = bounds.copy()
+        footer_height = skin.font(13, False).get_linesize() + 4
+        area.height -= footer_height
+        tabs = _take_row(area, skin.control_height(13, min_height=31), gap=5)
+        choices = (
+            ("analysis", t("解析", "Analysis")),
+            ("timeline", t("形勢・棋譜", "Timeline")),
+            ("branches", t("分岐・注釈", "Tree")),
+            ("files", t("入出力", "Files")),
+            ("library", t("研究一覧", "Library")),
+        )
+        font = skin.font(13, False)
+        widths = tuple(font.size(label)[0] + 2 * CONTROL_PADDING for _, label in choices)
+        for (key, label), rect in zip(choices, _label_cells(tabs, widths)):
+            skin.tab(surface, f"research-{key}", label, rect, lambda key=key: self._set_tab(key),
+                     selected=self._tab == key, text_size=13)
+        self._view_area = area.copy()
         if self._tab == "analysis":
-            self._draw_analysis(surface, skin, bounds)
+            self._draw_analysis(surface, skin, area)
         elif self._tab == "timeline":
-            self._draw_timeline(surface, skin, bounds)
+            self._draw_timeline(surface, skin, area)
+        elif self._tab == "branches":
+            self._draw_branches(surface, skin, area)
         elif self._tab == "files":
-            self._draw_files(surface, skin, bounds)
+            self._draw_files(surface, skin, area)
         else:
+            # The library view owns its content layout below the page tabs.
+            library_bounds = pygame.Rect(area.x, area.y - 33, area.width, area.height + 33)
             self._library_view.draw(
-                surface, skin, bounds, save=lambda: self._run(self.save),
+                surface, skin, library_bounds, save=lambda: self._run(self.save),
                 open_study=(lambda identity: self._run(lambda: self._open_library_study(identity)))
                 if self._on_open is not None else None,
                 edit_button=partial(self._text_button, surface, skin),
@@ -580,9 +698,11 @@ class ResearchPanel:
             help_text = t("Enterで確定 · Tabで取消ボタンへ", "Enter to apply · Tab to Cancel")
         else:
             help_text = t("V 評価 · A 解析 · PgUp/PgDn 前後 · M 本譜 · Esc 停止",
-                          "V Eval · A Analyze · PgUp/PgDn Browse · M Main line · Esc Stop")
-        skin.text(surface, self.notice or help_text, (bounds.x, bounds.bottom - 20),
-                  size=14, width=bounds.width, color=palette.LIGHT_STONE if self.notice else palette.TEXT_MUTED)
+                          "V Eval · A Run · PgUp/PgDn · M Main")
+        skin.text(surface, self.notice or help_text, (bounds.x, bounds.bottom - footer_height),
+                  size=13, width=bounds.width, color=palette.NOTICE if self.notice else palette.TEXT_MUTED)
+        if self._profile_open:
+            self._draw_profile_dialog(surface, skin)
 
     def _set_tab(self, tab: str) -> None:
         if not self._end_text(save=True):
@@ -592,169 +712,331 @@ class ResearchPanel:
         if tab == "library":
             self._run(self._library_view.refresh)
 
+    def show_file_tools(self) -> None:
+        self._set_tab("files")
+
     def _buttons(self, surface, skin, area, offset, choices, *, selected=None, primary=None):
-        width = (area.width - 5 * (len(choices) - 1)) // len(choices)
-        for index, (key, label, action, *enabled) in enumerate(choices):
+        self._button_row(surface, skin, pygame.Rect(area.x, area.y + offset, area.width, 28),
+                         choices, selected=selected, primary=primary)
+
+    def _button_row(self, surface, skin, area, choices, *, selected=None, primary=None, text_size=13):
+        selected_keys = selected if isinstance(selected, set) else {selected}
+        widths = tuple(skin.font(text_size, key == primary).size(label)[0] + 2 * CONTROL_PADDING
+                       for key, label, *_ in choices)
+        for (key, label, action, *enabled), rect in zip(choices, _label_cells(area, widths)):
             skin.button(
-                surface, f"research-{key}", label, (area.x + index * (width + 5), area.y + offset, width, 28),
-                action, enabled=not enabled or enabled[0], selected=key == selected, primary=key == primary,
+                surface, f"research-{key}", label, rect, action, enabled=not enabled or enabled[0],
+                selected=key in selected_keys, primary=key == primary, text_size=text_size,
             )
+
+    def _candidate_data(self) -> tuple[EngineResult | None, tuple[Candidate, ...]]:
+        result = None
+        if self.document.analysis_config.visible:
+            reply = self.analysis.current_reply
+            result = reply.result if reply is not None else None
+            if result is None and (cached := self.analysis.selected_evaluation()) is not None:
+                result = cached.result
+        node = self.document.selected_node
+        if result is not self._candidate_result or node.node_id != self._candidate_node:
+            self._candidate_result = result
+            self._candidate_node = node.node_id
+            self._legal_candidates = legal_candidates(node.position, result) if result is not None else ()
+        return result, self._legal_candidates
+
+    def candidate_markers(self) -> tuple[tuple[Coordinate, int], ...]:
+        if not self._rank_overlay or self.document.preview_position is not None:
+            return ()
+        _, candidates = self._candidate_data()
+        return tuple((candidate.move, rank) for rank, candidate in enumerate(candidates[:3], start=1))
+
+    def draw_candidate_overlay(self, surface: pygame.Surface, skin: Skin, geometry: BoardGeometry) -> None:
+        # Keep the numbers away from the centered legal-move dot and cursor outline.
+        if geometry.tile < 18:
+            return
+        markers = self.candidate_markers()
+        if not markers:
+            return
+        prior = surface.get_clip()
+        surface.set_clip(prior.clip(geometry.visible_rect))
+        try:
+            radius = min(12, geometry.tile // 3)
+            for move, rank in markers:
+                square = geometry.bounds(move)
+                center = square.left + radius + 2, square.top + radius + 2
+                pygame.draw.circle(surface, palette.BACKGROUND, center, radius)
+                pygame.draw.circle(surface, palette.ACCENT, center, radius, width=1)
+                # The badge size follows the board tile. Its text equivalent is in the table.
+                label = skin.font(max(6, round(radius / skin.text_scale)), True).render(str(rank), True,
+                                                                                       palette.LIGHT_STONE)
+                surface.blit(label, label.get_rect(center=center))
+        finally:
+            surface.set_clip(prior)
+
+    def _activate_profile(self) -> None:
+        self._profile_open = True
+
+    def _draw_profile_dialog(self, surface: pygame.Surface, skin: Skin) -> None:
+        t = skin.language
+        profile = self.document.analysis_profile
+        node = self.document.selected_node
+        alternate = resolve_profile(EngineId.EGAROUCID, profile.difficulty_id)
+        scoring = self.document.analysis_config.scoring_id
+        reason = capability_reason(node.position, alternate, scoring if scoring == "actual_discs" else None)
+        bounds = pygame.Rect(310, 139, 660, 522)
+        dialog_panel(surface, skin, bounds, identifier="research-profile")
+        area = bounds.inflate(-44, -36)
+        title = _take_row(area, skin.font(23, True).get_linesize(), gap=12)
+        skin.text(surface, t("解析エンジンの設定", "Analysis settings"), title.topleft, size=23, bold=True,
+                  width=title.width)
+        choices = _take_row(area, 140, gap=10)
+        draw_profile_choices(
+            surface, skin, choices, profile, self._choose_engine, self._choose_difficulty,
+            engine_enabled=lambda engine: engine is EngineId.EX or reason is None,
+            key_prefix="research-picker-",
+        )
+        description = profile_description(skin, profile)
+        body = _take_row(area, 58, gap=4)
+        skin.paragraph(surface, description, body, size=15)
+        if reason is not None:
+            note = _take_row(area, skin.font(14, False).get_linesize(), gap=4)
+            skin.text(surface, _reply_label(skin, "unsupported", reason), note.topleft, size=14,
+                      width=note.width, color=palette.NOTICE)
+        if profile.difficulty_id is DifficultyId.MASTER:
+            row = _take_row(area, 36)
+            self._button_row(surface, skin, row, tuple(
+                (f"budget-{budget}", t(f"{budget / 1000:g}秒", f"{budget / 1000:g}s"),
+                 lambda value=budget: self._choose_budget(value))
+                for budget in master_ms_options(profile.engine_id)
+            ), selected=f"budget-{profile.budget_ms}")
+        if alternate.book_enabled and profile.engine_id is EngineId.EGAROUCID:
+            row = _take_row(area, 36)
+            self._button_row(surface, skin, row, (
+                ("book", t("定石帳を使う", "Use opening book"), self._toggle_book),
+            ), selected="book" if profile.book_enabled else None)
+        result, _ = self._candidate_data()
+        asset = (result.asset_id if result is not None else None)
+        if asset is None and result is not None and profile.engine_id is EngineId.EX:
+            asset = "builtin"
+        identity = t(f"エンジン {profile.engine_version}", f"Engine {profile.engine_version}")
+        skin.paragraph(surface, f"{identity}\n{_asset_label(skin, asset)}", _take_row(area, 65), size=13)
+        skin.button(surface, "research-profile-close", t("完了", "Done"),
+                    (bounds.right - 155, bounds.bottom - 53, 133, 35),
+                    lambda: setattr(self, "_profile_open", False), primary=True)
 
     def _draw_analysis(self, surface, skin, area):
         t = skin.language
         profile = self.document.analysis_profile
+        config = self.document.analysis_config
         reply = self.analysis.current_reply
-        cached = self.analysis.selected_evaluation()
-        visible = self.document.analysis_config.visible
-        result = None
-        if visible:
-            result = reply.result if reply is not None and reply.result is not None else None
-            if result is None and cached is not None:
-                result = cached.result
-        finished, total = self.analysis.progress
-        engine = ENGINE_LABELS[profile.engine_id]
-        if (profile.engine_id is EngineId.EGAROUCID and reply is not None
-                and reply.status not in ("complete", "partial", "cancelled", "preempted")
-                and (reply.result is None or reply.result.score is None)):
-            engine += " → EX"
-        self._buttons(surface, skin, area, 33, (
-            ("engine", engine, self._change_engine),
-            ("difficulty", _difficulty(skin, profile.difficulty_id), self._change_difficulty),
-            ("current", t("停止", "Stop") if self.analysis.current_pending else t("局面解析", "Analyze position"),
+        result, candidates = self._candidate_data()
+        source_id = self.document.source_match_id
+        has_source = (source_id is not None and self._can_return_to_source is not None
+                      and self._on_return_to_source is not None and self._can_return_to_source(source_id))
+        body, shortcuts = split_layout(area, area.height - 32, vertical=True, gap=4)
+        first = _take_row(body, 30)
+        switch = (profile.engine_id is EngineId.EGAROUCID and reply is not None
+                  and reply.status not in ("complete", "partial", "cancelled", "preempted")
+                  and (reply.result is None or reply.result.score is None))
+        self._button_row(surface, skin, first, (
+            ("engine", t("EXに変更", "Use EX") if switch else ENGINE_LABELS[profile.engine_id],
+             self.switch_analysis_to_ex if switch else self._activate_profile),
+            ("difficulty", _difficulty(skin, profile.difficulty_id), self._activate_profile),
+            ("current", t("局面停止", "Stop now") if self.analysis.current_pending else t("局面解析", "Analyze"),
              self._toggle_current),
+            ("full", t("全局停止", "Stop all") if self.analysis.full_pending else t("全局解析", "Full"),
+             self._toggle_full),
         ), primary="current")
-        self._buttons(surface, skin, area, 65, (
-            ("full", t("全局停止", "Stop full") if self.analysis.full_pending
-             else t("全局解析", "Analyze full"), self._toggle_full),
-            ("visibility", t("評価を隠す", "Hide eval") if visible else t("評価を表示", "Show eval"),
-             self._toggle_evaluation),
-            ("candidates", t("上位3", "Top 3") if self._full_candidates else t("全候補", "All moves"),
-             self._toggle_candidates, visible),
-            ("book", t("定石帳なしで探索", "Skip book") if profile.book_enabled else t("定石帳を参照", "Use book"),
-             self._toggle_book, resolve_profile(profile.engine_id, profile.difficulty_id).book_enabled),
-        ))
-        if not visible:
+        self._button_row(surface, skin, _take_row(body, 28, gap=2), (
+            ("visibility", t("評価", "Values"), self._toggle_evaluation),
+            ("candidates", t("全候補", "All moves"), self._toggle_candidates, config.visible),
+            ("overlay", t("盤上順位", "Board ranks"),
+             lambda: setattr(self, "_rank_overlay", not self._rank_overlay), config.visible),
+        ), selected={key for key, enabled in (
+            ("visibility", config.visible), ("candidates", self._full_candidates), ("overlay", self._rank_overlay),
+        ) if enabled})
+
+        if not config.visible:
             status = t("評価は非表示です", "Evaluation hidden")
         elif self.analysis.stopping:
             status = t("解析を停止中", "Stopping analysis")
         elif self.analysis.current_preparing:
-            status = t("ネイティブ解析を準備中", "Preparing native analysis")
+            status = t("エンジンを準備中", "Preparing engine")
         elif self.analysis.current_pending:
             status = t("現局面を解析中", "Analyzing position")
         elif reply is not None:
             status = _reply_label(skin, reply.status, reply.error)
         else:
             status = _term(skin, "uncomputed" if result is None else result.status)
+        if result is not None and result.source == "fallback":
+            status += f" · {_term(skin, 'fallback')}"
+        finished, total = self.analysis.progress
         if total:
-            issues = self.analysis.issues
-            status += f"  |  {finished}/{total}"
-            if issues:
+            status = f"{finished}/{total} · {status}"
+            if issues := self.analysis.issues:
                 issue = issues[-1]
-                status += f"  |  {len(issues)} · {_reply_label(skin, issue.status, issue.error)}"
-        budget_width = 145
-        skin.text(surface, status, (area.x, area.y + 99), size=15, width=area.width - budget_width - 5)
-        budget = t(f"探索時間 {profile.budget_ms} ms", f"Search time {profile.budget_ms} ms")
+                status += f" · {len(issues)} · {_reply_label(skin, issue.status, issue.error)}"
+        status_row = _take_row(body, skin.font(13, False).get_linesize() + 4, gap=1)
+        budget = f"{profile.budget_ms / 1000:g}"
+        budget_label = t(f"上限 {budget}秒", f"Limit {budget}s")
+        budget_width = skin.font(13, False).size(budget_label)[0]
+        skin.text(surface, status, status_row.midleft, size=13, align="midleft",
+                  width=status_row.width - budget_width - 10,
+                  color=palette.NOTICE if reply is not None and reply.error else palette.TEXT_MUTED)
         if profile.difficulty_id is DifficultyId.MASTER:
-            skin.button(surface, "research-master-budget", budget + " ↻",
-                        (area.right - budget_width, area.y + 96, budget_width, 22), self._cycle_master_budget)
+            skin.button(surface, "research-master-budget", budget_label,
+                        (status_row.right - budget_width - 10, status_row.top, budget_width + 10, status_row.height),
+                        self._activate_profile, text_size=12)
         else:
-            skin.text(surface, budget, (area.right, area.y + 99), size=14, align="topright", width=budget_width)
+            skin.text(surface, budget_label, status_row.midright, size=13, align="midright", color=palette.TEXT_MUTED)
 
         node = self.document.selected_node
-        if result is not self._candidate_result or node.node_id != self._candidate_node:
-            self._candidate_result = result
-            self._candidate_node = node.node_id
-            self._legal_candidates = legal_candidates(node.position, result) if result is not None else ()
-        candidates = self._legal_candidates
         if result is not None and result.score is not None:
+            self._draw_result_summary(surface, skin, body, result)
+        if candidates:
+            self._draw_candidate_table(surface, skin, body, result, candidates)
+        elif body.height >= 70:
+            self._draw_openings(surface, skin, body, 2)
+        preview = self.document.preview_position is not None
+        actions = (
+            ("branch", t("分岐を保存", "Branch"), self.create_branch, preview),
+            ("clear-preview", t("解除", "Clear"), self.clear_preview, bool(self.document.preview_progress[1])),
+            ("mainline", t("本譜へ", "Main line"), self._return_to_mainline),
+            ("edit", t("盤面編集", "Edit"), lambda: self._derive(for_match=False), self._on_edit is not None),
+            ("play", t("試遊", "Play"), lambda: self._derive(for_match=True),
+             self._on_play is not None and (node.result is None if not preview else self.document.displayed_node.result is None)),
+        )
+        if has_source:
+            actions += (("return-source", t("元の対局", "Source"), lambda: self._return_to_source(source_id)),)
+        self._button_row(surface, skin, shortcuts, actions, primary="branch", text_size=12)
+
+    def _draw_result_summary(self, surface, skin, area, result):
+        t = skin.language
+        node = self.document.selected_node
+        score = score_for(result.score, result.perspective, self._view)
+        color = color_label(skin, self._view)
+        score_text = evaluation_label(skin, result, score)
+        if result.value_kind == "terminal_line_disc_difference":
+            score_text = f"{score:+d} {_term(skin, result.value_kind)}"
+        label = f"{t(f'{color}視点', f'{color} view')} · {score_text}"
+        if result.source == "rules":
+            terminal = node.result
+            if terminal and terminal.winner is not None:
+                winner = color_label(skin, terminal.winner)
+                outcome = t(f"{winner}の勝ち", f"{winner} wins")
+            else:
+                outcome = t("引き分け", "Draw")
+            label = f"{outcome} · {label}"
+        row = _take_row(area, skin.font(15, True).get_linesize(), gap=2)
+        skin.text(surface, label, row.topleft, size=15, bold=True, width=row.width)
+        detail = _search_detail(skin, result)
+        if result.passed is not None:
+            color = color_label(skin, result.passed)
+            detail += t(f" · {color}はパス", f" · {color} passed")
+        row = _take_row(area, skin.font(12, False).get_linesize(), gap=3)
+        skin.text(surface, detail, row.topleft, size=12, color=palette.TEXT_MUTED, width=row.width)
+        if result.source == "rules":
             counts = count_discs(node.position)
-            score = score_for(result.score, result.perspective, self._view)
-            color = color_label(skin, self._view)
-            score_text = evaluation_label(skin, result, score)
-            if result.value_kind == "terminal_line_disc_difference":
-                score_text = f"{score:+d} {_term(skin, result.value_kind)}"
-            label = f"{t(f'{color}視点', f'{color} view')} · {score_text}"
-            if result.source == "rules":
-                terminal = resolve_turn(node.position).result
-                if terminal and terminal.winner is not None:
-                    winner = color_label(skin, terminal.winner)
-                    outcome = t(f"{winner}の勝ち", f"{winner} wins")
-                else:
-                    outcome = t("引き分け", "Draw")
-                label = f"{outcome} · {label}"
-                actual = score_for(counts.black - counts.white, Cell.BLACK, self._view)
-                skin.text(surface, t(f"実石数 黒 {counts.black} / 白 {counts.white} · 実石差 {actual:+d}",
-                                     f"Actual discs B {counts.black} / W {counts.white} · margin {actual:+d}"),
-                          (area.x, area.y + 177), size=14, width=area.width, color=palette.TEXT_MUTED)
-            skin.text(surface, label, (area.x, area.y + 120), size=15, width=area.width)
-            meta = f"{_term(skin, result.scoring_id)} · {_term(skin, result.source)}"
-            if profile.engine_id is EngineId.EX:
-                meta += f" · {profile.engine_version}"
-            bounds = _search_detail(skin, result)
-            if result.passed is not None:
-                color = color_label(skin, result.passed)
-                bounds += t(f" · {color}はパス", f" · {color} passed")
-            skin.text(surface, meta, (area.x, area.y + 140), size=14, width=area.width, color=palette.TEXT_MUTED)
-            skin.text(surface, bounds, (area.x, area.y + 157), size=14, width=area.width, color=palette.TEXT_MUTED)
+            actual = score_for(counts.black - counts.white, Cell.BLACK, self._view)
+            row = _take_row(area, skin.font(14, False).get_linesize(), gap=2)
+            skin.text(surface, t(f"実石数 黒 {counts.black} / 白 {counts.white} · 実石差 {actual:+d}",
+                                 f"Actual discs B {counts.black} / W {counts.white} · margin {actual:+d}"),
+                      row.topleft, size=14, width=row.width, color=palette.TEXT_MUTED)
+
+    def _draw_candidate_table(self, surface, skin, area, result, candidates):
+        t = skin.language
         page_size = 3
         page_count = max(1, (len(candidates) + page_size - 1) // page_size)
         page = self._candidate_page % page_count if self._full_candidates else 0
-        shown = candidates[page * page_size:(page + 1) * page_size]
-        partial = self._full_candidates and (
-            not getattr(result, "all_candidates", True)
-            or result is not None and result.legal_count is not None and len(candidates) < result.legal_count
-        )
-        candidate_asset = None
-        if shown:
-            selected = next((item for item in shown if item.move == self._active_candidate), shown[0])
-            choices = []
-            for rank, candidate in enumerate(shown, page * page_size + 1):
-                candidate_value = candidate_evaluation(result, candidate)
-                score = score_for(candidate_value.score, candidate_value.perspective, self._view)
-                value = (outcome_label(skin, score) if candidate_value.unit == "wdl"
-                         else f"{score:+d} {_term(skin, candidate_value.unit)}")
-                label = f"{rank}. {square_name(candidate.move)} {value}"
-                if candidate_value.source == "book":
-                    label += f" · {_term(skin, 'book')}"
-                choices.append((f"candidate-{candidate.move}", label, lambda move=candidate.move: self.preview_move(move)))
-            self._buttons(surface, skin, area, 179, choices, selected=f"candidate-{selected.move}")
-            value = candidate_evaluation(result, selected)
-            candidate_asset = value.asset_id
-            detail = f"{square_name(selected.move)} · {_term(skin, value.source)} · {_term(skin, value.scoring_id)}"
-            detail += f" · {_term(skin, value.status)}"
-            skin.text(surface, detail, (area.x, area.y + 209), size=13, width=area.width - 106 if partial else area.width)
-            search_detail = _search_detail(skin, value)
-            if value.value_kind == "terminal_line_disc_difference":
-                search_detail = f"{_term(skin, value.value_kind)} · {search_detail}"
-            skin.text(surface, search_detail, (area.x, area.y + 226), size=13, width=area.width)
+        first = page * page_size
+        shown = candidates[first:first + page_size]
+        pending_count = result.legal_count
+        partial = not getattr(result, "all_candidates", True) or pending_count is not None and len(candidates) < pending_count
+        selected = next((item for item in shown if item.move == self._active_candidate), shown[0])
+        selected_value = candidate_evaluation(result, selected)
+        best = candidate_evaluation(result, candidates[0])
+        node = self.document.selected_node
+        mover = opponent(node.position.side_to_move) if result.passed is not None else node.position.side_to_move
+
+        def columns(rect):
+            starts = (0, 7, 22, 48, 59, 80, 100)
+            return tuple(pygame.Rect(rect.x + rect.width * left // 100, rect.y,
+                                     rect.width * right // 100 - rect.width * left // 100 - 1, rect.height)
+                         for left, right in zip(starts, starts[1:]))
+
+        head = _take_row(area, skin.font(12, True).get_linesize() + 2, gap=1)
+        headings = ("#", t("座標", "Move"), t("評価", "Score"), t("差", "Gap"), t("状態", "Proof"), t("読み筋", "PV"))
+        for label, rect in zip(headings, columns(head.inflate(-12, 0))):
+            skin.text(surface, label, rect.midleft, size=12, bold=True, align="midleft", width=rect.width,
+                      color=palette.TEXT_MUTED)
+        for rank, candidate in enumerate(shown, first + 1):
+            value = candidate_evaluation(result, candidate)
+            score = score_for(value.score, value.perspective, self._view)
+            bound = value.bound
+            if value.perspective is not self._view:
+                bound = {"upper": "lower", "lower": "upper"}.get(bound, bound)
+            prefix = {"upper": "≤", "lower": "≥"}.get(bound, "")
+            value_text = outcome_label(skin, score) if value.unit == "wdl" else f"{prefix}{score:+d} {_term(skin, value.unit)}"
+            gap = _candidate_gap(best, value, mover, node.position.victory)
+            gap_text = "–" if gap is None else str(gap)
+            proof = _term(skin, value.completeness)
+            pv = " ".join(map(square_name, candidate.pv))
+            tooltip = t("手をプレビュー", "Preview move") + f" · {square_name(candidate.move)} · {value_text} · {proof}"
+            row = _take_row(area, 26, gap=1)
+            skin.button(surface, f"research-candidate-{candidate.move}", "", row,
+                        lambda move=candidate.move: self.preview_move(move), selected=candidate == selected, tooltip=tooltip)
+            for label, rect in zip((str(rank), square_name(candidate.move), value_text, gap_text, proof, pv or "–"),
+                                   columns(row.inflate(-12, 0))):
+                skin.text(surface, label, rect.midleft, size=12, align="midleft", width=rect.width)
+        if selected.pv or self._full_candidates and page_count > 1 or partial:
+            controls = []
             if selected.pv:
-                sources = value.pv_sources or (value.source,)
-                source = "/".join(_term(skin, key) for key in dict.fromkeys(sources))
-                line = " ".join(map(square_name, selected.pv))
-                caption = (t("読み筋の一部", "PV excerpt") if value.pv_complete is False
-                           else t("読み筋", "PV"))
-                skin.text(surface, f"{caption} ({source})  {line}",
-                          (area.x, area.y + 244), size=13, width=area.width if len(selected.pv) == 1 else area.width - 100)
-                if len(selected.pv) > 1:
-                    label = t("PVを停止", "Stop PV") if self._pv_due is not None else t("PVを再生", "Play PV")
-                    skin.button(surface, "research-pv", label, (area.right - 96, area.y + 239, 96, 22),
-                                lambda: self._run(lambda: self._toggle_pv(selected.pv)))
-        if self._full_candidates and page_count > 1:
-            label = t(f"次の候補 {page + 1}/{page_count}", f"Next candidates {page + 1}/{page_count}")
-            skin.button(surface, "research-candidate-page", label, (area.right - 122, area.y + 261, 122, 22),
-                        lambda: setattr(self, "_candidate_page", page + 1))
-        if partial:
-            skin.text(surface, t("候補は一部のみ", "Partial candidates"),
-                      (area.right, area.y + 210), size=12, color=palette.TEXT_MUTED, align="topright")
-        if result is not None and result.source not in ("none", "fallback", "rules"):
-            asset_id = candidate_asset or result.asset_id
-            if asset_id is None and profile.engine_id is EngineId.EX:
-                asset_id = "builtin"
-            asset_width = area.width - 127 if self._full_candidates and page_count > 1 else area.width
-            skin.text(surface, _asset_label(skin, asset_id), (area.x, area.y + 267),
-                      size=11, color=palette.TEXT_MUTED, width=asset_width)
-        self._draw_branch_actions(surface, skin, area, 283)
-        self._draw_openings(surface, skin, area, 349)
+                step, count = self.document.preview_progress if self._pv_line == selected.pv else (0, 0)
+                controls.extend((
+                    ("pv-prev", t("戻る", "Back"), lambda: self._step_pv(selected.pv, False), step > 0),
+                    ("pv", (t("停止", "Stop") if self._pv_due is not None and self._pv_line == selected.pv
+                            else t("PV再生", "Play PV")), lambda: self._run(lambda: self._toggle_pv(selected.pv))),
+                    ("pv-next", t("進む", "Next"), lambda: self._run(lambda: self._step_pv(selected.pv, True)),
+                     not count or step < count),
+                ))
+            if self._full_candidates and page_count > 1:
+                controls += [("candidate-prev", "«", lambda: setattr(self, "_candidate_page", page - 1)),
+                             ("candidate-page", f"{page + 1}/{page_count} »",
+                              lambda: setattr(self, "_candidate_page", page + 1))]
+            control_area = _take_row(area, 25, gap=2)
+            if partial:
+                control_area, badge = split_layout(control_area, control_area.width * 2 // 3, gap=4)
+                label = t("一部の候補", "Partial candidates")
+                if pending_count is not None:
+                    label = f"{len(candidates)}/{pending_count} · " + label
+                skin.text(surface, label, badge.midright, align="midright", size=12, width=badge.width,
+                          color=palette.NOTICE)
+            self._button_row(surface, skin, control_area, controls, text_size=12)
+
+        detail = f"{square_name(selected.move)} · {_term(skin, selected_value.source)} · {_term(skin, selected_value.scoring_id)}"
+        if selected.pv:
+            sources = selected_value.pv_sources or (selected_value.source,)
+            caption = t("PV抜粋", "PV excerpt") if selected_value.pv_complete is False else "PV"
+            source = "/".join(_term(skin, key) for key in dict.fromkeys(sources))
+            step, total = self.document.preview_progress if self._pv_line == selected.pv else (0, 0)
+            if total:
+                pv = (f"{caption} {step}/{total}" if step == 0
+                      else f"{caption} {step}/{total} · {square_name(selected.pv[step - 1])}")
+                if self.document.preview_node is not None and self.document.preview_node.passed is not None:
+                    color = color_label(skin, self.document.preview_node.passed)
+                    pv += t(f" · {color}パス", f" · {color} pass")
+            else:
+                pv = f"{caption} ({source})  " + " ".join(map(square_name, selected.pv))
+            row = _take_row(area, skin.font(12, False).get_linesize(), gap=1)
+            skin.text(surface, pv, row.topleft, size=12, width=row.width, color=palette.TEXT_MUTED)
+        lines = (detail, _search_detail(skin, selected_value))
+        asset = selected_value.asset_id or result.asset_id
+        profile = self.document.analysis_profile
+        if result.source not in ("none", "fallback", "rules"):
+            lines += (_asset_label(skin, asset or ("builtin" if profile.engine_id is EngineId.EX else None)),)
+        for label in lines:
+            row = _take_row(area, skin.font(12, False).get_linesize(), gap=1)
+            if row.height >= skin.font(12, False).get_height():
+                skin.text(surface, label, row.topleft, size=12, width=row.width, color=palette.TEXT_MUTED)
 
     def _draw_branch_actions(self, surface, skin, area, offset):
         t = skin.language
@@ -797,6 +1079,27 @@ class ResearchPanel:
                 for move, label in links[:3]
             ))
 
+    def _change_timeline_page(self, offset: int) -> None:
+        span = self._timeline_span()
+        final = max(0, (len(self.document.mainline) - 1) // span)
+        self._timeline_index = min(final, max(0, self._timeline_index + offset))
+
+    def _timeline_span(self) -> int:
+        return 6 if self._timeline_view == "moves" else 24 if self._graph_windowed else max(1, len(self.document.mainline))
+
+    def _toggle_timeline_view(self) -> None:
+        self._timeline_view = "moves" if self._timeline_view == "graph" else "graph"
+        self._center_timeline()
+
+    def _toggle_graph_window(self) -> None:
+        self._graph_windowed = not self._graph_windowed
+        self._center_timeline()
+
+    def _center_timeline(self) -> None:
+        identity = self.document.selected_node.node_id
+        index = next((index for index, node in enumerate(self.document.mainline) if node.node_id == identity), 0)
+        self._timeline_index = index // self._timeline_span()
+
     def _draw_timeline(self, surface, skin, area):
         t = skin.language
         revision = self.analysis.evaluation_revision, self._view
@@ -806,62 +1109,161 @@ class ResearchPanel:
             self._series_profiles = {entry.profile.fingerprint: entry.profile for entry in evaluations}
             self._improvements = improvements(self.document, evaluations)
             self._chart_revision = revision
-        group = ()
         visible = self.document.analysis_config.visible
-        if self._series and visible:
+        graph_open = self._timeline_view == "graph"
+        graph_group = ()
+        if graph_open and self._series and visible:
             head = self._series[self._series_page % len(self._series)]
             second = next((entry for entry in self._series if entry != head and entry.key[2:] == head.key[2:]), None)
-            group = (head, second) if second is not None else (head,)
-        self._buttons(surface, skin, area, 33, (
-            ("view", t("黒視点", "Black view") if self._view is Cell.BLACK else t("白視点", "White view"), self._flip_view),
-            ("series", t("次の系列", "Next series"), lambda: setattr(self, "_series_page", self._series_page + 1),
-             visible and len(self._series) > 1),
+            graph_group = (head, second) if second is not None else (head,)
+        line = self.document.mainline
+        numbers = move_numbers(line)
+        span = self._timeline_span()
+        page_count = (len(line) + span - 1) // span
+        page = min(self._timeline_index, page_count - 1)
+        start = page * span
+        end = min(start + span, len(line))
+
+        top = _take_row(area, 29)
+        self._button_row(surface, skin, top, (
+            ("timeline-mode", t("棋譜一覧", "Moves") if graph_open else t("グラフ", "Chart"),
+             self._toggle_timeline_view),
+            ("view", t("黒視点", "Black") if self._view is Cell.BLACK else t("白視点", "White"),
+             self._flip_view, visible),
+            ("series", t("別の系列", "Series"), lambda: setattr(self, "_series_page", self._series_page + 1),
+             visible and graph_open and len(self._series) > 1),
+            ("graph-zoom", t("全体表示", "Fit") if self._graph_windowed else t("区間拡大", "Zoom"),
+             self._toggle_graph_window, graph_open and len(line) > 24),
         ))
-        for index, item in enumerate(group):
-            fingerprint, _, _, asset_id, _, scoring, source, *_ = item.key
-            profile = self._series_profiles[fingerprint]
-            label = (f"{ENGINE_LABELS[profile.engine_id]} {_difficulty(skin, profile.difficulty_id)} · "
-                     f"{_term(skin, scoring)} · {_term(skin, source)} · {_term(skin, item.unit)} · {profile.budget_ms} ms")
-            color = palette.ACCENT if index == 0 else "#e4ad68"
-            y = area.y + 64 + index * 33
-            skin.text(surface, label, (area.x, y), size=13, width=area.width, color=color)
-            version = profile.engine_version[:12]
-            skin.text(surface, f"{_asset_label(skin, asset_id)} · {version}",
-                      (area.x, y + 15), size=11, width=area.width, color=color)
-        node_id = self.document.selected_node.node_id
-        draw_graph(
-            surface, skin, pygame.Rect(area.x, area.y + (130 if len(group) == 2 else 105), area.width,
-                                       91 if len(group) == 2 else 116), group,
-            len(self.document.mainline), node_id, self.select_node, visible=visible,
-        )
+
+        plot, footer = split_layout(area, area.height - 95, vertical=True, gap=4)
+        if graph_open:
+            for index, item in enumerate(graph_group):
+                fingerprint, _, _, asset_id, _, scoring, source, *_ = item.key
+                profile = self._series_profiles[fingerprint]
+                color = palette.ACCENT if index == 0 else "#e4ad68"
+                label = (f"{ENGINE_LABELS[profile.engine_id]} {_difficulty(skin, profile.difficulty_id)} · "
+                         f"{_term(skin, scoring)} · {_term(skin, source)} · {_term(skin, item.unit)}")
+                row = _take_row(plot, skin.font(12, False).get_linesize(), gap=1)
+                skin.text(surface, label, row.topleft, size=12, width=row.width, color=color)
+                row = _take_row(plot, skin.font(11, False).get_linesize(), gap=2)
+                legend = f"{_asset_label(skin, asset_id)} · {profile.engine_version} · {profile.budget_ms} ms"
+                skin.text(surface, legend, row.topleft, size=11, width=row.width, color=color)
+            draw_graph(
+                surface, skin, plot, graph_group, line, self.document.selected_node.node_id,
+                self.select_node, start=start, end=end, visible=visible,
+            )
+        else:
+            rows = distribute(plot, span, gap=4, vertical=True)
+            for index, rect in zip(range(start, end), rows):
+                node = line[index]
+                text = self._move_label(skin, node, numbers[index])
+                skin.button(surface, f"research-move-{node.node_id}", text, rect,
+                            lambda identity=node.node_id: self.select_node(identity), text_size=13,
+                            selected=node.node_id == self.document.selected_node.node_id)
+
+        paging = _take_row(footer, 26)
+        current_index = next((index for index, node in enumerate(line)
+                              if node.node_id == self.document.selected_node.node_id), None)
+        place = (t("分岐を表示中", "Viewing a branch") if current_index is None
+                 else self._move_label(skin, line[current_index], numbers[current_index]))
+        page_label = f"{place}   ·   {numbers[start]}–{numbers[end - 1]}"
+        controls, next_button = split_layout(paging, paging.width - 37, gap=3)
+        prev_button, middle = split_layout(controls, 34, gap=3)
+        skin.button(surface, "research-timeline-prev", "‹", prev_button, lambda: self._change_timeline_page(-1),
+                    enabled=page > 0, text_size=12)
+        skin.button(surface, "research-timeline-next", "›", next_button, lambda: self._change_timeline_page(1),
+                    enabled=page + 1 < page_count, text_size=12)
+        skin.text(surface, page_label, middle.center, size=12, align="center", width=middle.width)
+
+        improvement = _take_row(footer, 27)
         if self._improvements and visible:
             suggestion = self._improvements[self._improvement_page % len(self._improvements)]
-            label = (f"{suggestion.node_id} · {square_name(suggestion.played)} → {square_name(suggestion.better)} "
-                     f"({suggestion.difference} {_term(skin, suggestion.unit)}, {_term(skin, suggestion.scoring_id)})")
-            self._buttons(surface, skin, area, 228, (
-                ("improvement", label, lambda: self.select_node(suggestion.node_id)),
-                ("next-improvement", t("次の改善候補", "Next improvement"),
-                 lambda: setattr(self, "_improvement_page", self._improvement_page + 1), len(self._improvements) > 1),
-            ))
-        self._draw_branch_actions(surface, skin, area, 261)
+            by_id = {item.node_id: number for item, number in zip(line, numbers)}
+            after = by_id[suggestion.node_id] + 1
+            label = (f"{after} · {square_name(suggestion.played)} → {square_name(suggestion.better)} "
+                     f"({suggestion.difference} {_term(skin, suggestion.unit)})")
+            detail, button = split_layout(improvement, improvement.width * 3 // 4, gap=4)
+            skin.button(surface, "research-improvement", label, detail,
+                        lambda: self.select_node(suggestion.node_id), text_size=13,
+                        tooltip=f"{t('改善候補', 'Improvement')} · {label} · {_term(skin, suggestion.scoring_id)}")
+            skin.button(surface, "research-next-improvement", t("次の候補", "Next"),
+                        button, lambda: setattr(self, "_improvement_page", self._improvement_page + 1),
+                        enabled=len(self._improvements) > 1, text_size=13)
+        self._draw_annotation(surface, skin, _take_row(footer, 28, gap=0))
+
+    @staticmethod
+    def _move_label(skin, node, number):
+        t = skin.language
+        if node.move is not None:
+            return f"{number}. {square_name(node.move)}"
+        if node.passed is not None:
+            return f"{number}. " + t(f"{color_label(skin, node.passed)}パス", f"{color_label(skin, node.passed)} pass")
+        if node.result is not None:
+            return t("終局", "Finished")
+        return t("開始局面", "Start")
+
+    def _draw_annotation(self, surface, skin, area):
         node = self.document.selected_node
-        label = node.annotation.splitlines()[0] if node.annotation else t("注釈を入力", "Add annotation")
-        self._text_button(surface, skin, "research-annotation", label, (area.x, area.y + 326, area.width, 28),
+        label = node.annotation.splitlines()[0] if node.annotation else skin.language("注釈を入力", "Add annotation")
+        self._text_button(surface, skin, "research-annotation", label, area,
                           node.annotation, lambda text: self.document.set_annotation(text, node_id=node.node_id),
                           multiline=True)
-        branch_count = len(self.document.nodes) - len(self.document.mainline)
-        if branch_count:
-            page = self._branch_page % ((branch_count + 2) // 3)
-            start = len(self.document.mainline) + page * 3
-            choices = tuple(
-                (f"branch-{node.node_id}", f"{node.node_id} · {square_name(node.move)}",
-                 lambda node_id=node.node_id: self.select_node(node_id))
-                for node in self.document.nodes[start:start + 3]
-            )
-            if branch_count > 3:
-                choices += (("branch-page", t("次の枝", "More branches"),
-                             lambda: setattr(self, "_branch_page", page + 1)),)
-            self._buttons(surface, skin, area, 359, choices, selected=f"branch-{node_id}")
+
+    def _draw_branches(self, surface, skin, area):
+        t = skin.language
+        actions = _take_row(area, 63, gap=4)
+        self._draw_branch_actions(surface, skin, actions, 0)
+        self._draw_annotation(surface, skin, _take_row(area, 30))
+        opening = _take_row(area, 54)
+        self._draw_openings(surface, skin, opening, 0)
+        mainline = self.document.mainline
+        mainline_numbers = {node.node_id: number for node, number in zip(mainline, move_numbers(mainline))}
+        nodes = self.document.nodes
+        by_id = {node.node_id: node for node in nodes}
+        ancestry = {}
+        for node in nodes[len(mainline):]:
+            ancestry.setdefault(node.parent_id, []).append(node)
+        branches = []
+        queue = [(child, 0) for parent in reversed(mainline)
+                 for child in reversed(ancestry.get(parent.node_id, ()))]
+        while queue:
+            node, depth = queue.pop()
+            branches.append((node, depth))
+            queue.extend((child, depth + 1) for child in reversed(ancestry.get(node.node_id, ())))
+        if not branches:
+            skin.paragraph(surface,
+                           t("候補手をプレビューしてから分岐を保存できます。",
+                             "Preview a move or PV and save it here as a branch."),
+                           area, size=14)
+            return
+        header = _take_row(area, 25)
+        size = max(1, min(5, area.height // 29))
+        pages = (len(branches) + size - 1) // size
+        page = min(self._branch_page, pages - 1)
+        self._branch_page = page
+        previous, controls = split_layout(header, 34, gap=4)
+        count, following = split_layout(controls, controls.width - 38, gap=4)
+        skin.button(surface, "research-branch-prev", "‹", previous, lambda: setattr(self, "_branch_page", page - 1),
+                    enabled=page > 0, text_size=12)
+        skin.button(surface, "research-branch-page", "›", following, lambda: setattr(self, "_branch_page", page + 1),
+                    enabled=page + 1 < pages, text_size=12)
+        skin.text(surface, t(f"分岐 {page + 1}/{pages}", f"Branches {page + 1}/{pages}"),
+                  count.center, size=13, width=count.width, align="center", color=palette.TEXT_MUTED)
+        for node, depth in branches[page * size:(page + 1) * size]:
+            row = _take_row(area, 27, gap=2)
+            row.left += min(depth, 5) * 14
+            row.width -= min(depth, 5) * 14
+            parent = by_id[node.parent_id]
+            parent_number = mainline_numbers.get(parent.node_id)
+            parent_text = (t(f"本譜 {parent_number}", f"Main line {parent_number}")
+                           if parent_number is not None else f"#{parent.node_id}")
+            label = f"#{node.node_id} {square_name(node.move)}   ←   {parent_text}"
+            if node.annotation:
+                label += f"  ·  {node.annotation.splitlines()[0]}"
+            skin.button(surface, f"research-branch-{node.node_id}", label, row,
+                        lambda identity=node.node_id: self.select_node(identity), text_size=13,
+                        selected=node.node_id == self.document.selected_node.node_id)
 
     def _flip_view(self) -> None:
         self._view = Cell.WHITE if self._view is Cell.BLACK else Cell.BLACK
@@ -869,18 +1271,22 @@ class ResearchPanel:
     def _draw_files(self, surface, skin, area):
         t = skin.language
         can_open = self._on_open is not None
-        self._buttons(surface, skin, area, 33, (
+        self._button_row(surface, skin, _take_row(area, 30), (
             ("save", t("研究を保存", "Save study"), lambda: self._run(self.save)),
             ("load", t("研究を読む", "Load study"), lambda: self._run(lambda: self._prepare_import("study")), can_open),
-            ("clear-cache", t("解析値を消去", "Clear analysis"), lambda: self._run(self._clear_analysis)),
+            ("clear-cache", t("解析を消去", "Clear values"), lambda: self._run(self._clear_analysis)),
         ), primary="save")
-        self._buttons(surface, skin, area, 65, tuple(
+        import_title = _take_row(area, skin.font(13, True).get_height(), gap=1)
+        skin.text(surface, t("読み込む形式", "Import format"), import_title.topleft, size=13, bold=True)
+        self._button_row(surface, skin, _take_row(area, 29), tuple(
             (f"import-{kind}", t(*labels),
              lambda key=kind: self._run(lambda: self._prepare_import(key)), can_open)
             for kind, labels in _IMPORT_LABELS.items()
         ))
         standard_board = is_standard_position(self.document.displayed_position)
-        self._buttons(surface, skin, area, 97, (
+        export_title = _take_row(area, skin.font(13, True).get_height(), gap=1)
+        skin.text(surface, t("書き出す形式", "Export format"), export_title.topleft, size=13, bold=True)
+        self._button_row(surface, skin, _take_row(area, 29), (
             ("png", "PNG", lambda: self._run(lambda: self._export("png", skin))),
             ("csv", "CSV", lambda: self._run(lambda: self._export("csv", skin))),
             ("export-position", t("標準局面", "Position"), lambda: self._run(lambda: self._export("position", skin)),
@@ -890,26 +1296,27 @@ class ResearchPanel:
         ))
         summary = t("標準棋譜・局面には分岐や注釈が含まれません。CSVは解析値を出力します。",
                     "Transcript and position files omit branches and notes. CSV exports analysis values.")
-        skin.paragraph(surface, summary, pygame.Rect(area.x, area.y + 130, area.width, 37), size=14)
+        skin.paragraph(surface, summary, _take_row(area, 48), size=14)
         imported = self._pending_import
         if imported is not None:
-            self._buttons(surface, skin, area, 170, (
+            self._button_row(surface, skin, _take_row(area, 29), (
                 ("accept-import", t("この研究を開く", "Open this study"), lambda: self._run(self._commit_import), can_open),
                 ("cancel-import", t("戻る", "Cancel"), lambda: setattr(self, "_pending_import", None)),
             ), primary="accept-import")
             position = imported.displayed_position
             topology = position.topology
             name = imported.name or t("無題", "Untitled")
+            title = _take_row(area, skin.font(15, False).get_height(), gap=3)
             skin.text(surface, f"{name} · {topology.width}×{topology.height}",
-                      (area.x, area.y + 208), width=area.width, size=15)
-            preview = pygame.Rect(area.x + 36, area.y + 237, area.width - 72, 140)
+                      title.topleft, width=title.width, size=15)
+            preview = area.inflate(-72, 0)
             geometry = BoardGeometry.fit(position.topology, preview)
             _draw_static_board(surface, skin, geometry, position)
         else:
-            skin.text(surface, str(self._save_dir), (area.x, area.y + 172), size=14, width=area.width)
+            directory = _take_row(area, 44)
+            skin.paragraph(surface, str(self._save_dir), directory, size=14)
             files = " · ".join(_IMPORT_FILES.values())
-            skin.paragraph(surface, t(f"読込ファイル  {files}", f"Import files  {files}"),
-                           pygame.Rect(area.x, area.y + 194, area.width, 40), size=14)
+            skin.paragraph(surface, t(f"読込ファイル  {files}", f"Import files  {files}"), area, size=14)
 
 
 def _draw_static_board(surface, skin, geometry, position) -> None:

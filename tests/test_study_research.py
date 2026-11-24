@@ -16,6 +16,7 @@ from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
 from reversi_ex.application.game import GameSession, StudySource
 from reversi_ex.domain import Cell, Mode, Victory, assemble_dungeon_position, initial_position, legal_moves
 from reversi_ex.presentation.research import ResearchPanel
+from reversi_ex.presentation.research_graph import draw_graph
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Skin, Viewport
 from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
 from reversi_ex.storage.study_records import load_study, load_study_analysis
@@ -347,6 +348,44 @@ class StudyResearchTest(unittest.TestCase):
                 self.assertTrue(panel.handle(pygame.event.Event(pygame.KEYDOWN, key=key)))
                 self.assertEqual(doc.selected_node, expected)
 
+    def test_staged_pv_steps_back_across_a_pass_without_changing_the_tree(self):
+        with TemporaryDirectory() as directory:
+            moves = "d3c3b3b2b1a1c4c1c2d2d1e1a2a3f5e2f1g1f2"
+            doc = parse_standard_transcript(moves)
+            pass_index = next(index for index, node in enumerate(doc.mainline)
+                              if node.passed is not None and doc.mainline[index - 1].move == (6, 0))
+            panel = ResearchPanel(doc, RecordedRuntime(), save_dir=Path(directory))
+            panel.select_node(doc.mainline[pass_index - 2].node_id)
+            root = doc.selected_node
+            original = doc.nodes
+            pv = ((6, 0), (5, 1))
+            panel._step_pv(pv, True)
+            self.assertEqual(doc.preview_progress, (1, 2))
+            self.assertIsNotNone(doc.preview_node.passed)
+            panel._step_pv(pv, True)
+            self.assertEqual(doc.preview_progress, (2, 2))
+            panel._step_pv(pv, False)
+            self.assertIsNotNone(doc.preview_node.passed)
+            panel._step_pv(pv, False)
+            self.assertEqual(doc.displayed_node, root)
+            self.assertIsNone(doc.origin().preview_move)
+            panel._step_pv(pv, True)
+            self.assertEqual(doc.preview_progress, (1, 2))
+            self.assertEqual(doc.nodes, original)
+
+    def test_graph_click_uses_node_id_even_without_an_evaluation(self):
+        self.open_display()
+        surface = pygame.Surface(CANVAS_SIZE)
+        skin = Skin(language="en")
+        line = tuple(replace(node, node_id=(node.node_id + 1) * 10)
+                     for node in parse_standard_transcript("f5d6").mainline)
+        selected = []
+        skin.begin((-1, -1))
+        draw_graph(surface, skin, pygame.Rect(740, 300, 448, 165), (), line, 30, selected.append)
+        button = next(button for button in skin.buttons if button.key == "research-graph-20")
+        self.assertTrue(skin.click(button.rect.center))
+        self.assertEqual(selected, [20])
+
     def test_failed_native_request_keeps_choice_until_explicit_ex_switch(self):
         self.open_display()
         surface = pygame.Surface(CANVAS_SIZE)
@@ -390,8 +429,9 @@ class StudyResearchTest(unittest.TestCase):
                     self.assertTrue(skin.click(button.rect.center))
 
                 short, standard, long = master_ms_options(config.profile.engine_id)
+                click("master-budget")
                 for budget in (long, short, standard):
-                    click("master-budget")
+                    click(f"budget-{budget}")
                     self.assertEqual(runtime.submitted[-1].profile, replace(config.profile, budget_ms=budget))
                     self.assertEqual(runtime.submitted[-1].scoring_id, scoring)
                 if engine == "egaroucid":
@@ -475,11 +515,15 @@ class StudyResearchTest(unittest.TestCase):
 
                 labels = draw()
                 if engine == "ex":
-                    self.assertTrue(any("1. " in label and "+4 discs" in label for label in labels), labels)
-                    self.assertTrue(any("2. " in label and "+10 pt" in label for label in labels), labels)
+                    self.assertIn("+4 discs", labels)
+                    self.assertIn("+10 pt", labels)
+                    self.assertIn("Exact", labels)
+                    self.assertIn("Estimate", labels)
+                    self.assertIn("Gap", labels)
                     self.assertTrue(any("+4 Actual discs in resolved line" in label for label in labels), labels)
                 else:
-                    self.assertTrue(any("+4 discs · Book" in label for label in labels), labels)
+                    self.assertIn("+4 discs", labels)
+                    self.assertIn("≥+10 discs", labels)
                     self.assertIn("PV (Book)  D3", labels)
                     self.assertIn(f"Assets {asset}", labels)
                     search_button = next(button for button in skin.buttons if button.key == f"research-candidate-{second.move}")

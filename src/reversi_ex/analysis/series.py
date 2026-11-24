@@ -179,19 +179,22 @@ class Improvement:
 
 def improvements(document: StudyDocument, evaluations: tuple[NodeEvaluation, ...]) -> tuple[Improvement, ...]:
     line = document.mainline
-    played_moves = {parent.node_id: child.move for parent, child in zip(line, line[1:]) if child.move is not None}
+    played_moves = {
+        parent.node_id: (parent, child.move)
+        for parent, child in zip(line, line[1:]) if child.move is not None
+    }
     suggestions = []
     for entry in evaluations:
         result = entry.result
-        played = played_moves.get(entry.node_id)
+        current = played_moves.get(entry.node_id)
         if (
-            played is None or result.bound not in ("exact", "unreported") or result.source != "search"
+            current is None or result.bound not in ("exact", "unreported") or result.source != "search"
             or result.depth is None or result.score is None or result.value_kind not in _UNITS
             or score_unit(result) == "wdl"
             or not getattr(result, "all_candidates", True)
         ):
             continue
-        node = line[entry.node_id]
+        node, played = current
         if entry.position_hash != node.position.position_hash:
             continue
         if entry.profile.engine_id is EngineId.EX and not ex_all_candidates(node.position, result):
