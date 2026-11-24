@@ -41,6 +41,9 @@ class SearchMetrics:
     aspiration_fail_high: int = 0
     endgame_nodes: int = 0
     endgame_stable_cutoffs: int = 0
+    wide_root_orderings: int = 0
+    lmr_trials: int = 0
+    lmr_cuts: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +56,8 @@ class SearchExperiment:
     aspiration_window: bool = False
     budget_depth: bool = False
     endgame_solver: bool = False
+    wide_root_ordering: bool = False
+    late_move_reductions: bool = False
 
     def __post_init__(self) -> None:
         if self.table_bytes is not None and not 0 <= self.table_bytes <= 128 * 1024 * 1024:
@@ -81,6 +86,7 @@ class _Entry(NamedTuple):
     terminal: bool
     solved: bool
     generation: int
+    selective: bool = False
 
 
 class _Table:
@@ -212,10 +218,12 @@ class _Search:
         self.nodes = 0
         self.tt_cutoffs = 0
         self.endgame_nodes = self.endgame_stable_cutoffs = 0
+        self.wide_root_orderings = self.lmr_trials = self.lmr_cuts = 0
         self.endgame_odd: int | None = None
         self.endgame_capacity = 0
         self.descend = self.negamax
         self.board = BitBoard(position, check_stop=self.check_stop)
+        self.lmr_enabled = self.wide_root_enabled = self.lmr_trial = False
         capacity = _TABLE_BOARD_BYTES
         default_limit = _TABLE_LIMIT
         if experiment is not None and experiment.table_bytes is not None:
@@ -278,6 +286,8 @@ class _Search:
         metrics.tt_cutoffs = self.tt_cutoffs
         metrics.endgame_nodes = self.endgame_nodes
         metrics.endgame_stable_cutoffs = self.endgame_stable_cutoffs
+        metrics.wide_root_orderings = self.wide_root_orderings
+        metrics.lmr_trials, metrics.lmr_cuts = self.lmr_trials, self.lmr_cuts
 
     def ordered(self, moves: int, first: int = 0) -> Iterator[int]:
         first &= moves
@@ -344,6 +354,49 @@ class _Search:
         for _, move in ranked:
             yield move
 
+    def ordered_wide_root(self, moves: int, side: Color) -> tuple[int, ...]:
+        """Rank broad first iterations by local geometry in one bounded pass."""
+        self.wide_root_orderings += 1
+        board = self.board
+        geometry = board.geometry
+        _, theirs = board.discs(side)
+        empty_anchors = board.empty & geometry.anchors
+        least = self.victory is Victory.LEAST
+        ranked = []
+        for index, move in enumerate(self.ordered(moves)):
+            if index % 32 == 0:
+                self.check_stop()
+            adjacent = geometry.adjacent[move.bit_length() - 1]
+            potential_replies = (adjacent & board.empty).bit_count()
+            near_theirs = (adjacent & theirs).bit_count()
+            if least:
+                # More opposing neighbors can mean a larger forced capture.
+                priority = potential_replies - 2 * near_theirs - 12 * bool(move & geometry.anchors)
+            else:
+                priority = (16 * bool(move & geometry.anchors) + 5 * bool(move & geometry.edges)
+                            - 6 * bool(adjacent & empty_anchors) - potential_replies)
+            ranked.append((priority, move))
+        ranked.sort(key=lambda item: -item[0])
+        return tuple(move for _, move in ranked)
+
+    def reduced_scout(self, move: int, side: Color, other: Color, depth: int, alpha: int, beta: int) -> _Line | None:
+        board = self.board
+        undo = board.make(side, move, board.flips(side, move))
+        try:
+            replies = board.legal(other)
+            if not replies:
+                return None
+            self.lmr_trial = True
+            self.lmr_trials += 1
+            trial = self.negamax(other, depth - 2, -beta, -alpha, replies)
+        finally:
+            self.lmr_trial = False
+            board.unmake(undo)
+        if not trial.terminal and -trial.utility <= alpha:
+            self.lmr_cuts += 1
+            return _Line(-trial.utility, _Variation(move.bit_length() - 1, trial.pv), False, False, False)
+        return None
+
     def play(self, move: int, side: Color, other: Color, depth: int, alpha: int, beta: int) -> _Line:
         board = self.board
         undo = board.make(side, move, board.flips(side, move))
@@ -365,13 +418,14 @@ class _Search:
         entry = self.table.get(key) if key is not None else None
         # Read stored values on scouts; on the PV, search a full window to
         # retain a legal continuation. Ordering can use a different depth.
-        if (entry is not None and entry.depth == depth and beta - alpha == 1
+        if (entry is not None and not entry.selective and entry.depth == depth and beta - alpha == 1
                 and (entry.bound == "exact"
                      or entry.bound == "lower" and entry.utility >= beta
                      or entry.bound == "upper" and entry.utility <= alpha)):
             self.tt_cutoffs += 1
             return _Line(entry.utility, _Variation(entry.square, None), entry.terminal, entry.solved, False)
 
+        after_pass = moves is not None
         if moves is None:
             moves = board.legal(side)
         if not moves:
@@ -384,13 +438,28 @@ class _Search:
             return _Line(self.eval.score(side, moves, board.legal(other)), None, False, False, True)
 
         original_alpha = alpha
+        original_lmr_cuts = self.lmr_cuts
         best = _Line(-_INFINITY, None, False, True, True)
         solved = True
         first = 1 << entry.square if entry is not None else 0
         ordered = (self.ordered(moves, first) if self.history is None
                    else self.ordered_adaptively(moves, first, side, other, depth))
+        can_reduce = (self.lmr_enabled and not self.lmr_trial and not after_pass and depth >= 4 and beta - alpha == 1
+                      and moves.bit_count() >= 6 and board.empty.bit_count() >= max(16, depth + 6)
+                      and -2048 < alpha < 2048)
+        if can_reduce:
+            # Protect anchors and the squares next to an empty anchor.
+            anchors = board.geometry.anchors
+            must_search = anchors | board.geometry.neighbors(anchors & board.empty)
+        move_number = 0
         for move in ordered:
-            line = self.pvs(move, side, other, depth, alpha, beta, best.pv is None)
+            line = None
+            if can_reduce:
+                move_number += 1
+                if move_number > 3 and not move & must_search:
+                    line = self.reduced_scout(move, side, other, depth, alpha, beta)
+            if line is None:
+                line = self.pvs(move, side, other, depth, alpha, beta, best.pv is None)
             if line.utility > best.utility:
                 best = line
             solved &= line.solved
@@ -407,7 +476,7 @@ class _Search:
             assert best.pv is not None
             self.table.put(_Entry(
                 key, depth, best.utility, best.pv.square, _bound(best.utility, original_alpha, beta),
-                best.terminal, solved, self.table.generation,
+                best.terminal, solved, self.table.generation, self.lmr_cuts != original_lmr_cuts,
             ))
         return best._replace(solved=solved) if solved != best.solved else best
 
@@ -533,6 +602,8 @@ class _Search:
         self.table.generation += 1
         if self.endgame_odd is not None:
             order = tuple(self.ordered_endgame(moves, previous[0] if previous else 0))
+        elif self.wide_root_enabled and not previous and moves.bit_count() >= 80:
+            order = self.ordered_wide_root(moves, side)
         else:
             order = previous or tuple(self.ordered(moves))
         lines = []
@@ -586,7 +657,7 @@ def _bound(value: int, alpha: int, beta: int) -> str:
 
 
 def _root_candidate(
-    line: _Line, search: _Search, depth: int, sign: int,
+    line: _Line, search: _Search, depth: int, sign: int, selective: bool = False,
 ) -> ExCandidate:
     geometry = search.board.geometry
     tail = line.pv
@@ -597,7 +668,7 @@ def _root_candidate(
     if search.wdl:
         kind, scoring_id, score = "win_draw_loss", _WDL_SCORING, line.utility
     elif line.terminal:
-        kind = "exact_disc_difference" if line.solved else "terminal_line_disc_difference"
+        kind = "exact_disc_difference" if line.solved and not selective else "terminal_line_disc_difference"
         scoring_id = _DISC_SCORING
         score = line.utility
         if score:
@@ -608,23 +679,24 @@ def _root_candidate(
         kind, scoring_id, score = "ex_points", search.eval.scoring_id, line.utility
     return ExCandidate(
         pv[0], sign * score, tuple(pv), value_kind=kind, scoring_id=scoring_id, depth=depth,
-        bound="exact" if line.solved or not line.terminal else None,
-        completeness="exact" if line.solved else "estimated", pv_complete=line.pv_complete,
+        bound="exact" if not selective and (line.solved or not line.terminal) else None,
+        completeness="exact" if line.solved and not selective else "estimated", pv_complete=line.pv_complete,
     )
 
 
 def _iteration_result(
     lines: list[_Line], depth: int, solved: bool, position: Position, passed: Color | None,
     search: _Search, requested_scoring: str | None, candidate_range: CandidateRange, legal_count: int,
+    *, selective: bool = False,
 ) -> EngineResult:
     sign = -1 if passed is not None else 1
-    candidates = tuple(_root_candidate(line, search, depth, sign) for line in lines)
+    candidates = tuple(_root_candidate(line, search, depth, sign, selective) for line in lines)
     best = candidates[0]
     kind, scoring, score, bound = best.value_kind, best.scoring_id, best.score, best.bound
     if kind == "exact_disc_difference" and not solved:
         kind, bound = "terminal_line_disc_difference", None
     status = "complete"
-    completeness = "exact" if solved else "estimated"
+    completeness = "exact" if solved and not selective else "estimated"
     if requested_scoring in (_DISC_SCORING, _WDL_SCORING) and scoring != requested_scoring:
         status = "incomplete"
         kind, scoring, score, bound, completeness = "uncomputed", requested_scoring, None, None, "uncomputed"
@@ -635,6 +707,7 @@ def _iteration_result(
         score=score, passed=passed, bound=bound, completeness=completeness,
         asset_id=search.eval.asset_id,
         candidate_range=candidate_range, legal_count=legal_count, pv_complete=best.pv_complete,
+        selective=selective,
     )
 
 
@@ -756,6 +829,11 @@ def search_ex(
             and candidate_range is CandidateRange.BEST_MOVE and 2 <= legal_count <= 64
         )
         use_endgame = experiment is not None and experiment.endgame_solver
+        game_estimate = scoring_id is None and candidate_range is CandidateRange.BEST_MOVE
+        search.wide_root_enabled = game_estimate and experiment is not None and experiment.wide_root_ordering
+        use_lmr = (game_estimate and adaptive and experiment is not None and experiment.late_move_reductions
+                   and position.victory is Victory.MOST and board.geometry.width == board.geometry.height == 8
+                   and board.geometry.playable.bit_count() == 64)
         master = profile.difficulty_id is DifficultyId.MASTER
         depth, previous, previous_nodes = 1, (), 0
         previous_estimate, estimate_delta = None, 0
@@ -767,6 +845,8 @@ def search_ex(
             exact_attempt = next_scale is not None
             current_depth = empties if exact_attempt else depth
             iteration_start, before_nodes = monotonic(), search.nodes
+            before_lmr_cuts = search.lmr_cuts
+            search.lmr_enabled = use_lmr and not exact_attempt and current_depth < empties
             # A forecast can underestimate the cost on a wider endgame.
             # Preserve most of the budget for iterative deepening unless a
             # WDL certificate already guarantees the applied move.
@@ -793,7 +873,7 @@ def search_ex(
             finally:
                 search.probe_deadline = None
             output = _iteration_result(lines, current_depth, solved, position, passed, search, scoring_id,
-                                       candidate_range, legal_count)
+                                       candidate_range, legal_count, selective=search.lmr_cuts != before_lmr_cuts)
             completed_at = monotonic()
             if completed_at >= deadline:
                 raise _SearchStopped("timeout")

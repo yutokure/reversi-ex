@@ -219,3 +219,56 @@ class NextSearchTests(unittest.TestCase):
                 self.assertEqual((result.value_kind, result.completeness), ("win_draw_loss", "exact"))
                 self.assertEqual(result.score, 1 if victory is Victory.MOST else -1)
                 self.assertGreater(metrics.endgame_stable_cutoffs, 0)
+
+    def test_wide_root_ordering_keeps_all_candidates_and_does_not_change_fixed_depth_values(self):
+        text = "\n".join(["BW.#" * 16, "#" * 64] * 8)
+        profile = resolve_profile("ex", "very_hard")
+        option = SearchExperiment(wide_root_ordering=True, late_move_reductions=True)
+        for victory in Victory:
+            board = parse_legacy_board(text, victory=victory)
+            baseline = search_ex(board, profile, fixed_depth=1)
+            for purpose in CandidateRange:
+                with self.subTest(victory=victory, purpose=purpose):
+                    metrics = SearchMetrics()
+                    result = search_ex(board, profile, fixed_depth=1, candidate_range=purpose,
+                                       experiment=option, metrics=metrics)
+                    self.assertEqual((result.depth, result.legal_count, result.score),
+                                     (1, 128, baseline.score))
+                    self.assertFalse(result.selective)
+                    self.assertEqual(metrics.lmr_trials, 0)
+                    if purpose is CandidateRange.BEST_MOVE:
+                        self.assertEqual(metrics.wide_root_orderings, 1)
+                        self.assertEqual(len(result.candidates), 1)
+                    else:
+                        self.assertEqual(metrics.wide_root_orderings, 0)
+                        self.assertEqual(result.candidates, baseline.candidates)
+
+    def test_reduced_search_disables_proofs_and_fixed_depth_search_keeps_its_semantics(self):
+        fixture = Path(__file__).parent / "fixtures" / "exai" / "tuning.json"
+        record = next(case for case in loads(fixture.read_text()) if case["id"] == "tuning-standard-mid-most-mid-1")
+        position = parse_legacy_board("\n".join(record["rows"]), side_to_move=Cell[record["turn"].upper()])
+        profile = resolve_profile("ex", "very_hard")
+        purpose = CandidateRange.BEST_MOVE
+        experiment = SearchExperiment(late_move_reductions=True)
+        metrics = SearchMetrics()
+        published = []
+
+        def publish(_stamp, result):
+            published.append(result)
+
+        with patch("reversi_ex.ai.search.monotonic", return_value=0):
+            result = search_ex(position, profile, candidate_range=purpose, experiment=experiment,
+                               metrics=metrics, cancelled=lambda: bool(published and published[-1].depth == 7),
+                               retain_completed_on_cancel=True, on_checkpoint=publish)
+        self.assertEqual(result.depth, 7)
+        self.assertGreater(metrics.lmr_cuts, 0)
+        self.assertTrue(result.selective)
+        self.assertEqual((result.completeness, result.bound), ("estimated", None))
+        self.assertEqual((result.candidates[0].completeness, result.candidates[0].bound), ("estimated", None))
+
+        metrics = SearchMetrics()
+        expected = search_ex(position, profile, fixed_depth=5, candidate_range=purpose)
+        fixed = search_ex(position, profile, fixed_depth=5, candidate_range=purpose,
+                          experiment=experiment, metrics=metrics)
+        self.assertEqual(metrics.lmr_trials, 0)
+        self.assertEqual(fixed, expected)
