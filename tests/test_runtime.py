@@ -1,6 +1,7 @@
 import importlib
 import multiprocessing
 import os
+import struct
 from dataclasses import replace
 from functools import partial
 from hashlib import blake2b
@@ -78,6 +79,12 @@ def ex_hangs_after_progress(request, _resolution, _deadline, _stopped, connectio
         sleep(30)
 
 
+def ex_hangs_mid_frame(request, _resolution, _deadline, _stopped, connection):
+    Path(request.document_id).write_text(str(os.getpid()), encoding="ascii")
+    os.write(connection.fileno(), struct.pack("!i", 100) + b"a")
+    sleep(30)
+
+
 def ex_interrupt_final_send(request, resolution, deadline, stopped, connection, *, marker, stall):
     class InterruptedConnection:
         def send(self, message):
@@ -94,6 +101,30 @@ def ex_interrupt_final_send(request, resolution, deadline, stopped, connection, 
 
 
 class RuntimeTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX connection framing")
+    def test_ex_watchdog_reaps_a_worker_stuck_in_a_partial_frame(self):
+        board = initial_position()
+        profile = resolve_profile("ex", "very_easy")
+        with TemporaryDirectory() as directory:
+            marker = Path(directory) / "worker"
+            request = SearchRequest(SearchKind.GAME, str(marker), 0, 0, board, profile, 0, board.side_to_move)
+            with patch.object(search_runtime, "_ex_worker", ex_hangs_mid_frame):
+                runtime = SearchRuntime()
+                try:
+                    self.assertTrue(runtime.submit(request))
+                    deadline = monotonic() + 2
+                    reply = None
+                    while reply is None and monotonic() < deadline:
+                        reply = runtime.poll(request)
+                        if reply is None:
+                            sleep(0.005)
+                    self.assertIsNotNone(reply)
+                    self.assertEqual(reply.status, "timeout")
+                    self.assertNotIn(int(marker.read_text()), [child.pid for child in multiprocessing.active_children()])
+                finally:
+                    runtime.close()
+                    self.assertTrue(runtime.wait_closed(2))
+
     def test_ex_worker_reuses_process_and_recovers_from_exit(self):
         board = initial_position()
         profile = resolve_profile("ex", "very_easy")

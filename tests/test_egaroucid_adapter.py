@@ -391,7 +391,8 @@ if stay_open:
             return SearchReply(request, "complete")
 
         with self.assert_runtime(BRIDGE) as runtime:
-            with (patch.object(runtime._native, "warm", side_effect=warm),
+            with (patch.object(runtime, "native_profile_status", return_value=None),
+                  patch.object(runtime._native, "warm", side_effect=warm),
                   patch.object(runtime._native, "ready_for", side_effect=lambda _: warmed.is_set()),
                   patch("reversi_ex.ai.runtime._guarded_search", side_effect=execute),
                   patch.object(runtime, "_run_ex", side_effect=lambda job, _: execute(job.request))):
@@ -580,7 +581,8 @@ if stay_open:
             return SearchReply(job.request, "complete")
 
         with self.assert_runtime(BRIDGE) as runtime:
-            with (patch.object(runtime._native, "warm", side_effect=warm),
+            with (patch.object(runtime, "native_profile_status", return_value=None),
+                  patch.object(runtime._native, "warm", side_effect=warm),
                   patch.object(runtime, "_run_ex", side_effect=execute)):
                 self.assertEqual(runtime.prepare_native(current), "native_preparing")
                 self.assertTrue(warming.wait(3))
@@ -609,7 +611,8 @@ if stay_open:
                     self.assertTrue(ready.is_set())
                     return SearchReply(request, "complete")
 
-                with (patch.object(runtime._native, "warm", side_effect=warm) as measure_warm,
+                with (patch.object(runtime, "native_profile_status", return_value=None),
+                      patch.object(runtime._native, "warm", side_effect=warm) as measure_warm,
                       patch.object(runtime._native, "ready_for", side_effect=lambda _: ready.is_set()),
                       patch.object(runtime._native, "close", side_effect=ready.clear),
                       patch.object(runtime, "_run_ex", side_effect=execute_game),

@@ -6,6 +6,7 @@ from enum import IntEnum
 from multiprocessing import get_context
 from multiprocessing.connection import Connection
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from threading import Condition, Event, Thread
 from time import monotonic
 from uuid import uuid4
@@ -233,15 +234,25 @@ class _ExProcess:
         self.connection, child = context.Pipe()
         self.ready = context.Event()
         self.stopped = context.Event()
+        self.messages: SimpleQueue[tuple[float | None, SearchReply] | None] = SimpleQueue()
+        self._reader = Thread(target=self._read, name="reversi-ex-replies", daemon=True)
         self.process = context.Process(
             target=_ex_worker_loop, args=(child, self.ready, self.stopped, _ex_worker),
         )
         try:
             with child:
                 self.process.start()
+            self._reader.start()
         except BaseException:
             self.close()
             raise
+
+    def _read(self) -> None:
+        try:
+            while True:
+                self.messages.put(self.connection.recv())
+        except (EOFError, OSError):
+            self.messages.put(None)
 
     def close(self) -> None:
         self.connection.close()
@@ -251,6 +262,8 @@ class _ExProcess:
                 self.process.kill()
                 self.process.join()
         self.process.close()
+        if self._reader.ident is not None:
+            self._reader.join(0.05)
 
 
 @dataclass(slots=True)
@@ -638,9 +651,13 @@ class SearchRuntime:
                     reap_by = min(reap_by, cancel_by)
                 if now >= reap_by:
                     return interrupted_reply()
-                if not worker.connection.poll(min(0.005, reap_by - now)):
+                try:
+                    message = worker.messages.get(timeout=min(0.005, reap_by - now))
+                except Empty:
                     continue
-                completed_at, reply = worker.connection.recv()
+                if message is None:
+                    raise EOFError
+                completed_at, reply = message
                 received_at = monotonic()
                 if received_at >= reap_by:
                     return interrupted_reply()
