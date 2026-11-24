@@ -17,7 +17,7 @@ from .table_view import (
     DIFFICULTY_LABELS, ENGINE_LABELS, SIDE, SIDE_LEFT, SIDE_RIGHT,
     color_label, draw_compact_scores, draw_recent, draw_scores, evaluation_label, outcome_label, profile_label,
 )
-from .widgets import dialog_panel, panel
+from .widgets import dialog_panel, distribute, panel, split_layout
 
 if TYPE_CHECKING:
     from .game import GameUI
@@ -526,86 +526,106 @@ def _draw_picker(surface: pygame.Surface, game: "GameUI") -> None:
 def _draw_preferences(surface: pygame.Surface, game: "GameUI") -> None:
     s = game.skin
     t = s.language
-    prefs = game.preferences
-    dialog_panel(surface, s, (239, 103, 802, 594))
-    s.text(surface, t("設定", "Settings"), (275, 126), size=29, bold=True)
-    s.button(surface, "preferences-close", t("閉じる", "Close"), (880, 127, 125, 42), game.close_preferences)
-    s.button(surface, "preferences-display", t("画面と音", "Display and sound"), (275, 185, 210, 40),
-             lambda: setattr(game, "preferences_controls", False), selected=not game.preferences_controls)
-    s.button(surface, "preferences-controls", t("評価表示とキー", "Analysis and keys"), (496, 185, 210, 40),
-             lambda: setattr(game, "preferences_controls", True), selected=game.preferences_controls)
+    dialog = pygame.Rect(184, 103, 912, 594)
+    content = dialog.inflate(-72, -48)
+    dialog_panel(surface, s, dialog, identifier="preferences")
+    s.text(surface, t("設定", "Settings"), content.topleft, size=29, bold=True)
+    close = pygame.Rect(content.right - 146, content.top, 146, s.control_height(min_height=42))
+    s.button(surface, "preferences-close", t("閉じる", "Close"), close, game.close_preferences, shortcut="Esc")
+    tabs = pygame.Rect(content.left, dialog.top + 82, content.width, s.control_height(min_height=40))
+    display_tab, controls_tab = distribute(tabs, 2)
+    s.tab(surface, "preferences-display", t("画面と音", "Display and sound"), display_tab,
+          lambda: setattr(game, "preferences_controls", False), selected=not game.preferences_controls)
+    s.tab(surface, "preferences-controls", t("評価表示とキー", "Analysis and keys"), controls_tab,
+          lambda: setattr(game, "preferences_controls", True), selected=game.preferences_controls)
+    form = pygame.Rect(content.left, tabs.bottom + 26, content.width, 318)
+    rows = distribute(form, 5, gap=22, vertical=True)
     if game.preferences_controls:
-        _draw_control_preferences(surface, game)
+        _draw_control_preferences(surface, game, rows)
     else:
-        _draw_display_preferences(surface, game)
+        _draw_display_preferences(surface, game, rows)
     if game.preferences_error:
         message = t(f"設定ファイルのエラー。 {game.preferences_error}", f"Settings file error. {game.preferences_error}")
-        s.paragraph(surface, message, pygame.Rect(275, 621, 729, 61), color=palette.NOTICE)
+        s.status(surface, message, pygame.Rect(content.left, 614, content.width, 60))
 
 
-def _draw_display_preferences(surface: pygame.Surface, game: "GameUI") -> None:
+def _draw_display_preferences(surface: pygame.Surface, game: "GameUI", rows: tuple[pygame.Rect, ...]) -> None:
     s = game.skin
     t = s.language
     prefs = game.preferences
 
-    for field, label, value, choices, y in (
-        ("language", t("言語", "Language"), prefs.language, (("ja", "日本語"), ("en", "English")), 252),
+    fields = (
+        ("language", t("言語", "Language"), prefs.language, (("ja", "日本語"), ("en", "English"))),
         ("text_scale", t("文字サイズ", "Text size"), prefs.text_scale,
-         tuple((scale / 100, f"{scale}%") for scale in (100, 115, 130, 150)), 320),
+         tuple((scale / 100, f"{scale}%") for scale in (100, 115, 130, 150))),
         ("motion", t("演出", "Animation"), prefs.motion, (
             (MotionMode.NORMAL, t("通常", "Normal")), (MotionMode.FAST, t("高速", "Fast")),
             (MotionMode.REDUCED, t("軽減", "Reduced")), (MotionMode.NONE, t("なし", "Off")),
-        ), 388),
-    ):
-        s.text(surface, label, (275, y + 20), size=19, align="midleft", width=174)
-        for index, (choice, caption) in enumerate(choices):
+        )),
+    )
+    for row, (field, label, value, choices) in zip(rows, fields):
+        heading, options = split_layout(row, 240)
+        s.text(surface, label, heading.midleft, size=19, align="midleft", width=heading.width)
+        for (choice, caption), bounds in zip(choices, distribute(options, 4)):
             suffix = round(choice * 100) if field == "text_scale" else choice
-            s.button(surface, f"pref-{field}-{suffix}", caption, (456 + index * 139, y, 132, 42),
+            s.button(surface, f"pref-{field}-{suffix}", caption, bounds,
                      lambda field=field, choice=choice: game.change_preferences(**{field: choice}),
                      selected=choice == value)
 
-    text = t("動きを減らす", "Reduce motion")
-    s.text(surface, text, (275, 477), size=19, align="midleft", width=174)
-    for index, (value, label) in enumerate(((False, t("オフ", "Off")), (True, t("オン", "On")))):
-        s.button(surface, f"pref-reduce-{index}", label, (456 + index * 139, 456, 132, 42),
+    heading, options = split_layout(rows[3], 240)
+    s.text(surface, t("動きを減らす", "Reduce motion"), heading.midleft, size=19, align="midleft", width=heading.width)
+    for index, bounds in enumerate(distribute(options, 4)[:2]):
+        value = bool(index)
+        label = t("オン", "On") if value else t("オフ", "Off")
+        s.button(surface, f"pref-reduce-{index}", label, bounds,
                  lambda value=value: game.change_preferences(reduce_motion=value), selected=prefs.reduce_motion is value)
 
     volume = round(prefs.volume * 100)
-    s.text(surface, t("音量", "Volume"), (275, 545), size=19, align="midleft")
-    s.button(surface, "pref-volume-down", "−", (456, 524, 63, 42),
-             lambda: game.change_preferences(volume=max(0, volume - 10) / 100), enabled=volume > 0)
-    s.text(surface, f"{volume}%", (585, 545), size=20, align="center")
-    s.button(surface, "pref-volume-up", "+", (651, 524, 63, 42),
-             lambda: game.change_preferences(volume=min(100, volume + 10) / 100), enabled=volume < 100)
+    heading, options = split_layout(rows[4], 240)
+    down, amount, up = distribute(options, 4)[:3]
+    s.text(surface, t("音量", "Volume"), heading.midleft, size=19, align="midleft", width=heading.width)
+    s.button(surface, "pref-volume-down", "−", down,
+             lambda: game.change_preferences(volume=max(0, volume - 10) / 100), enabled=volume > 0,
+             tooltip=t("音量を下げる", "Lower volume"))
+    s.text(surface, f"{volume}%", amount.center, size=20, align="center")
+    s.button(surface, "pref-volume-up", "+", up,
+             lambda: game.change_preferences(volume=min(100, volume + 10) / 100), enabled=volume < 100,
+             tooltip=t("音量を上げる", "Raise volume"))
 
 
-def _draw_control_preferences(surface: pygame.Surface, game: "GameUI") -> None:
+def _draw_control_preferences(surface: pygame.Surface, game: "GameUI", rows: tuple[pygame.Rect, ...]) -> None:
     s = game.skin
     t = s.language
-    for index, (field, label) in enumerate((
+    fields = (
         ("show_match_analysis", t("新しい対局の評価表示", "Analysis in new matches")),
-        ("show_study_analysis", t("新しい研究の自動評価", "Auto analysis in new studies")),
-    )):
-        y = 252 + index * 68
-        s.text(surface, label, (275, y + 21), size=19, align="midleft", width=390)
-        for option, value in enumerate((False, True)):
+        ("show_study_analysis", t("新しい研究の自動評価", "Auto-analyze new studies")),
+    )
+    for row, (field, label) in zip(rows, fields):
+        heading, options = split_layout(row, 420)
+        s.text(surface, label, heading.midleft, size=19, align="midleft", width=heading.width)
+        for option, bounds in enumerate(distribute(options, 2)):
+            value = bool(option)
             caption = t("オン", "On") if value else t("オフ", "Off")
-            s.button(surface, f"pref-{field}-{option}", caption, (681 + option * 139, y, 132, 42),
+            s.button(surface, f"pref-{field}-{option}", caption, bounds,
                      lambda field=field, value=value: game.change_preferences(**{field: value}),
                      selected=getattr(game.preferences, field) is value)
 
     legal = game.key_for("legal_move")
-    s.text(surface, t("次の合法手へ", "Cycle legal moves"), (275, 409), size=19, align="midleft")
-    for index, key in enumerate((pygame.K_l, pygame.K_n)):
+    heading, options = split_layout(rows[2], 420)
+    s.text(surface, t("次の合法手へ", "Cycle legal moves"), heading.midleft, size=19, align="midleft", width=heading.width)
+    for key, bounds in zip((pygame.K_l, pygame.K_n), distribute(options, 2)):
         caption = pygame.key.name(key).upper()
-        s.button(surface, f"pref-legal-{caption}", caption, (681 + index * 139, 388, 132, 42),
+        s.button(surface, f"pref-legal-{caption}", caption, bounds,
                  lambda key=key: game.bind_key("legal_move", key), selected=key == legal)
 
     history = game.key_for("history_first"), game.key_for("history_latest")
-    s.text(surface, t("棋譜の最初・最新", "First and latest in history"), (275, 477), size=19, align="midleft")
-    for index, (pair, caption) in enumerate((
+    heading, options = split_layout(rows[3], 420)
+    s.text(surface, t("棋譜の最初・最新", "First and latest in history"),
+           heading.midleft, size=19, align="midleft", width=heading.width)
+    bindings = (
         ((pygame.K_HOME, pygame.K_END), "Home / End"),
         ((pygame.K_PAGEUP, pygame.K_PAGEDOWN), "PgUp / PgDn"),
-    )):
-        s.button(surface, f"pref-history-{index}", caption, (681 + index * 139, 456, 132, 42),
+    )
+    for index, ((pair, caption), bounds) in enumerate(zip(bindings, distribute(options, 2))):
+        s.button(surface, f"pref-history-{index}", caption, bounds,
                  lambda pair=pair: game.bind_history(*pair), selected=pair == history)
