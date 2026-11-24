@@ -13,7 +13,9 @@ from typing import Literal
 import pygame
 
 from reversi_ex.ai.native import check_native_installation
-from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile, set_ex_experiment
+from reversi_ex.ai.profiles import (
+    DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile, set_ex_experiment, set_native_ex,
+)
 from reversi_ex.ai.runtime import SearchReply, SearchRequest, SearchRuntime, capability_reason
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
 from reversi_ex.application.dungeon import DungeonReply, DungeonRequest, DungeonRuntime
@@ -27,7 +29,7 @@ from reversi_ex.editor import BoardDraft, DraftState, GenerationSource, TrialSta
 from reversi_ex.generation import DungeonProvenance
 from reversi_ex.storage.board_records import BoardLibrary, BoardRecord
 from reversi_ex.storage.match_records import (
-    ExpLedger, TerminalMatchConflict, load_match, load_match_by_id, load_mode_setups, match_record_path,
+    ExpLedger, TerminalMatchConflict, hide_match_archive, load_match, load_match_by_id, load_mode_setups, match_record_path,
     save_match_by_id, save_mode_setups, settle_match_by_id,
 )
 from reversi_ex.storage.study_records import StudyLibrary, StudySummary, load_study
@@ -44,8 +46,9 @@ from .home_view import draw_home
 from .library_view import HomeLibrary
 from .motion import MoveAnimation, make_move_animation
 from .research import ResearchPanel
-from .table_view import BOARD_AREA, MINIMAP_AREA, WIDE_BOARD_AREA, WIDE_MINIMAP_AREA, color_label, profile_label
+from .table_view import BOARD_AREA, color_label, profile_label
 from .widgets import CANVAS_SIZE, Skin, Viewport, dialog_panel
+from .workspace_layout import WorkspaceLayout, workspace_layout
 
 
 @dataclass(slots=True)
@@ -167,7 +170,7 @@ class GameUI:
         topology = self.session.displayed.position.topology
         self._match_board_focus: Coordinate = (topology.width // 2 - 1, topology.height // 2 - 1)
         self._study_board_focus: Coordinate = (3, 3)
-        self._compact = False
+        self._viewport = Viewport.fit(CANVAS_SIZE)
         self._info_open: bool | None = None
         self.match_tools_open = False
         self._match_camera = BoardCamera(BOARD_AREA, topology)
@@ -251,9 +254,8 @@ class GameUI:
 
     @property
     def camera(self) -> BoardCamera:
-        area = BOARD_AREA if self.info_open else WIDE_BOARD_AREA
         camera = self._study_camera if self.in_study else self._match_camera
-        camera.configure(area, self.display.position.topology)
+        camera.configure(self.workspace.board, self.display.position.topology)
         return camera
 
     @property
@@ -273,17 +275,36 @@ class GameUI:
 
     @property
     def minimap_area(self) -> pygame.Rect:
-        return MINIMAP_AREA if self.info_open else WIDE_MINIMAP_AREA
+        return self.workspace.overview
+
+    @property
+    def compact(self) -> bool:
+        bounds = self._viewport.window_rect
+        return bounds.width < 1120 or (
+            self._viewport.adaptive and (bounds.width * 100 < bounds.height * 136
+                                         or (bounds.width < 1200 and self.skin.text_scale >= 1.3))
+        )
 
     @property
     def info_open(self) -> bool:
-        return self._info_open if self._info_open is not None else not self._compact
+        return self._info_open if self._info_open is not None else not self.compact
+
+    @property
+    def workspace(self) -> WorkspaceLayout:
+        return workspace_layout(
+            self._viewport.canvas_size, compact=self.compact, info_open=self.info_open, adaptive=self._viewport.adaptive,
+        )
 
     def update_layout(self, viewport: Viewport) -> None:
-        self._compact = viewport.window_rect.width < 1120
+        if self._viewport != viewport:
+            self.skin.cancel_press()
+            self._pan_button = self._pan_point = None
+            self._viewport = viewport
 
     def toggle_info(self) -> None:
         self._info_open = not self.info_open
+        if self.workspace.panel_page and self.skin.focus == "board":
+            self.skin.focus = "show-info"
 
     def animation_for_display(self, now_ms: int) -> MoveAnimation | None:
         if not self.in_study:
@@ -823,6 +844,11 @@ class GameUI:
             profile, target = self.picker
             self.picker = set_ex_experiment(profile, enabled), target
 
+    def pick_ex_native(self) -> None:
+        if self.picker is not None:
+            profile, target = self.picker
+            self.picker = set_native_ex(profile), target
+
     def _profile_position(self) -> Position | None:
         dialog = self.settings
         if dialog is not None and not dialog.live:
@@ -1337,6 +1363,11 @@ class GameUI:
     def preview_library_match(self, path: Path) -> Position:
         return self._library_match(path, animate=False).displayed.position
 
+    def remove_library_match(self, match_id: str) -> None:
+        if self.has_match and self.session.match_id == match_id:
+            raise ValueError(self.skin.language("現在の対局は削除できません。", "The current match cannot be deleted."))
+        hide_match_archive(self.save_dir, match_id)
+
     def open_saved_record(self, path: Path) -> None:
         try:
             match = self._library_match(path)
@@ -1726,15 +1757,16 @@ class GameUI:
             return
         if self.in_study and not modal and self.research.handle(event, viewport):
             return
+        board_visible = not (modal or self.in_home or self.workspace.panel_page)
         if event.type == pygame.MOUSEBUTTONUP and event.button == self._pan_button:
             self.skin.cancel_press()
             self._pan_button = self._pan_point = None
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-            if not self.skin.press(viewport.logical(event.pos)) and not (modal or self.in_home):
+            if not self.skin.press(viewport.logical(event.pos)) and board_visible:
                 self._handle_camera_input(event, viewport)
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             point = viewport.logical(event.pos)
-            if not self.skin.click(point) and not (modal or self.in_home):
+            if not self.skin.click(point) and board_visible:
                 if self.camera.minimap_click(point, self.minimap_area):
                     return
                 if (square := self.camera.square_at(point)) is not None:
@@ -1745,7 +1777,7 @@ class GameUI:
             self._handle_key(event.key, getattr(event, "mod", 0))
         elif event.type == pygame.WINDOWFOCUSLOST:
             self._pan_point = None
-        elif not (modal or self.in_home):
+        elif board_visible:
             self._handle_camera_input(event, viewport)
 
     def _handle_camera_input(self, event: pygame.event.Event, viewport: Viewport) -> None:
@@ -1781,8 +1813,9 @@ class GameUI:
         workspace = not (self.in_home or self.preferences_open or self.settings is not None or
                          self.picker is not None or self.match_study_dialog is not None or self.legacy_export is not None
                          or self.dungeon_details_open)
+        board_visible = workspace and not self.workspace.panel_page
         if key == pygame.K_TAB:
-            self.skin.cycle_focus(bool(mods & pygame.KMOD_SHIFT), board=workspace)
+            self.skin.cycle_focus(bool(mods & pygame.KMOD_SHIFT), board=board_visible)
             if self.skin.focus == "board":
                 self.camera.reveal(self.board_focus)
         elif key == pygame.K_ESCAPE:
@@ -1808,11 +1841,11 @@ class GameUI:
         elif key in _ARROWS and self.skin.focus_direction(_ARROWS[key]):
             return
         elif workspace:
-            if key in _ARROWS:
+            if key in _ARROWS and board_visible:
                 self._move_focus(_ARROWS[key])
-            elif key == self.key_for("legal_move"):
+            elif key == self.key_for("legal_move") and board_visible:
                 self._cycle_legal(bool(mods & pygame.KMOD_SHIFT))
-            elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            elif key in (pygame.K_RETURN, pygame.K_KP_ENTER) and board_visible:
                 self._activate_square()
             elif key == pygame.K_SPACE:
                 self._space_held = True
@@ -1897,14 +1930,29 @@ def run_game() -> int:
     try:
         window = pygame.display.set_mode(CANVAS_SIZE, pygame.RESIZABLE)
         pygame.display.set_caption("リバーシEX")
-        canvas = pygame.Surface(CANVAS_SIZE)
         game = GameUI(runtime, data_directory(), dungeon=dungeon, start_home=True)
         clock = pygame.time.Clock()
+        viewport = None
+        canvas = scaled = None
+
+        def fit_window() -> None:
+            nonlocal window, viewport, canvas, scaled
+            surface = pygame.display.get_surface()
+            fitted = Viewport.responsive(surface.get_size(), window_size=pygame.display.get_window_size())
+            if fitted != viewport or window is not surface:
+                window = surface
+                viewport = fitted
+                game.update_layout(viewport)
+                canvas = pygame.Surface(viewport.canvas_size).convert(window)
+                scaled = None
+                if viewport.rect.size != viewport.canvas_size:
+                    scaled = (window if viewport.rect == window.get_rect()
+                              else pygame.Surface(viewport.rect.size).convert(window))
+
+        fit_window()
         draw_game(canvas, game, (-1, -1), 0)
         while True:
-            window = pygame.display.get_surface()
-            viewport = Viewport.fit(window.get_size(), window_size=pygame.display.get_window_size())
-            game.update_layout(viewport)
+            fit_window()
             now = pygame.time.get_ticks()
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
@@ -1922,17 +1970,22 @@ def run_game() -> int:
                     pygame.WINDOWRESIZED, pygame.WINDOWSIZECHANGED,
                 ):
                     if event.type in (pygame.WINDOWRESIZED, pygame.WINDOWSIZECHANGED):
-                        window = pygame.display.get_surface()
-                        viewport = Viewport.fit(window.get_size(), window_size=pygame.display.get_window_size())
-                        game.update_layout(viewport)
+                        fit_window()
+                        draw_game(canvas, game, viewport.logical(pygame.mouse.get_pos()), now)
                     game.handle(event, viewport)
                     if event.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONUP, pygame.WINDOWRESIZED, pygame.WINDOWSIZECHANGED):
                         draw_game(canvas, game, viewport.logical(pygame.mouse.get_pos()), now)
             game.update(now)
             draw_game(canvas, game, viewport.logical(pygame.mouse.get_pos()), now)
-            window.fill(palette.BACKGROUND)
-            image = canvas if viewport.rect.size == CANVAS_SIZE else pygame.transform.smoothscale(canvas, viewport.rect.size)
-            window.blit(image, viewport.rect)
+            if viewport.rect != window.get_rect():
+                window.fill(palette.BACKGROUND)
+            if scaled is None:
+                window.blit(canvas, viewport.rect)
+            else:
+                scale = pygame.transform.scale if viewport.integer_upscale else pygame.transform.smoothscale
+                scale(canvas, viewport.rect.size, scaled)
+                if scaled is not window:
+                    window.blit(scaled, viewport.rect)
             pygame.display.flip()
             clock.tick(60)
     finally:

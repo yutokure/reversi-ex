@@ -3,7 +3,10 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Thread
 from typing import TYPE_CHECKING, Literal
 from unicodedata import normalize
 
@@ -11,7 +14,7 @@ import pygame
 
 from reversi_ex.domain import Coordinate, Mode, Position, Victory
 from reversi_ex.storage.board_records import BoardLibrary
-from reversi_ex.storage.match_records import load_match_summary, match_record_path
+from reversi_ex.storage.match_records import load_match_summary, match_record_path, visible_match_archives
 from reversi_ex.storage.study_records import StudyLibrary, StudySummary
 
 from . import palette
@@ -37,6 +40,8 @@ _RULE_LABELS = {Victory.MOST: ("多数勝利", "Most discs"), Victory.LEAST: ("�
 _CATEGORY_LABELS: dict[Category, tuple[str, str]] = {
     "all": ("すべて", "All"), "match": ("棋譜", "Records"), "study": ("研究", "Studies"), "board": ("盤面", "Boards"),
 }
+_IMMEDIATE_RECORDS = 48
+_IMMEDIATE_BYTES = 128 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +83,9 @@ class LibraryEntry:
         return self.name or skin.language("無題", "Untitled")
 
 
+type Catalog = tuple[tuple[LibraryEntry, ...], int]
+
+
 class HomeLibrary:
     def __init__(self, root: Path, studies: StudyLibrary) -> None:
         self._root = root
@@ -92,7 +100,11 @@ class HomeLibrary:
         self._editing = False
         self._search_rect: pygame.Rect | None = None
         self._list_rect = pygame.Rect(0, 0, 0, 0)
+        self._entries: tuple[LibraryEntry, ...] = ()
         self._matching: tuple[LibraryEntry, ...] = ()
+        self._unreadable = 0
+        self._scan: Queue[Catalog | OSError | ValueError] | None = None
+        self._scan_cancelled: Event | None = None
         self._page = 0
         self._page_count = 1
         self._selected: LibraryEntry | None = None
@@ -102,18 +114,75 @@ class HomeLibrary:
         self._refresh()
 
     def _refresh(self) -> None:
-        boards, self._unreadable = self._boards.summaries()
+        self._cancel_scan()
+        if not self._large_catalog():
+            self._set_catalog(self._read_catalog())
+            return
+        replies = self._scan = Queue(maxsize=1)
+        cancelled = self._scan_cancelled = Event()
+        Thread(target=self._scan_catalog, args=(replies, cancelled), name="reversi-ex-library", daemon=True).start()
+
+    def _large_catalog(self) -> bool:
+        files = chain(
+            (self._root / name for name in ("match.json", "study.json", "study.rexstudy.json")),
+            *((self._root / group).glob("*.json") for group in ("matches", "studies", "boards")),
+        )
+        count = total = 0
+        for path in files:
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+            count += 1
+            if count > _IMMEDIATE_RECORDS or total >= _IMMEDIATE_BYTES:
+                return True
+        return False
+
+    def _scan_catalog(self, replies: Queue[Catalog | OSError | ValueError], cancelled: Event) -> None:
+        try:
+            result = self._read_catalog(cancelled)
+        except (OSError, ValueError) as error:
+            result = error
+        if not cancelled.is_set():
+            replies.put_nowait(result)
+
+    def _cancel_scan(self) -> None:
+        if self._scan_cancelled is not None:
+            self._scan_cancelled.set()
+        self._scan_cancelled = self._scan = None
+
+    def _receive_catalog(self, skin: Skin) -> None:
+        if self._scan is None:
+            return
+        try:
+            result = self._scan.get_nowait()
+        except Empty:
+            return
+        self._cancel_scan()
+        if isinstance(result, (OSError, ValueError)):
+            self._notice = skin.language(f"ライブラリを読み込めませんでした。 {result}", f"Could not load the library. {result}")
+        else:
+            self._set_catalog(result)
+
+    def _set_catalog(self, catalog: Catalog) -> None:
+        self._entries, self._unreadable = catalog
+        self._apply_filters()
+
+    def _read_catalog(self, cancelled: Event | None = None) -> Catalog:
+        boards, unreadable = self._boards.summaries()
         entries = [LibraryEntry("board", record.record_id, record.name, Mode.SANDBOX,
                                 record.victory, record.size, record.saved_at_ns) for record in boards]
+        if cancelled is not None and cancelled.is_set():
+            return (), unreadable
         entries.extend(LibraryEntry("study", summary.document_id, summary.name, summary.mode,
                                     summary.victory, summary.size, summary.saved_at_ns, study=summary)
                        for summary in self._studies.search())
         checkpoint = self._root / "match.json"
         current_id = None
-        paths = sorted((self._root / "matches").glob("*.json"))
-        if checkpoint.is_file():
-            paths.insert(0, checkpoint)
+        paths = chain((checkpoint,) if checkpoint.is_file() else (), visible_match_archives(self._root))
         for path in paths:
+            if cancelled is not None and cancelled.is_set():
+                return (), unreadable
             try:
                 summary = load_match_summary(path)
                 if path == checkpoint:
@@ -123,13 +192,12 @@ class HomeLibrary:
                 elif summary.match_id == current_id:
                     continue
             except (OSError, ValueError):
-                self._unreadable += 1
+                unreadable += 1
                 continue
             key = "current" if path == checkpoint else path.stem
             entries.append(LibraryEntry("match", key, summary.match_id, summary.mode, summary.victory,
                                         summary.size, summary.saved_at_ns, match_path=path))
-        self._entries = tuple(entries)
-        self._apply_filters()
+        return tuple(entries), unreadable
 
     def _apply_filters(self) -> None:
         terms = tuple(normalize("NFKC", self._query.text).casefold().split())
@@ -162,11 +230,15 @@ class HomeLibrary:
         skin.focus = "home-library-search"
         pygame.key.start_text_input()
 
-    def close(self) -> None:
+    def _stop_search(self) -> None:
         if self._editing:
             self._editing = False
             self._query.composition = ""
             pygame.key.stop_text_input()
+
+    def close(self) -> None:
+        self._stop_search()
+        self._cancel_scan()
 
     def handle(self, event: pygame.event.Event, viewport: Viewport) -> bool:
         if self._editing:
@@ -183,10 +255,10 @@ class HomeLibrary:
             if event.type == pygame.KEYDOWN:
                 if event.key in (pygame.K_ESCAPE, pygame.K_RETURN, pygame.K_KP_ENTER):
                     if not self._query.composition:
-                        self.close()
+                        self._stop_search()
                     return True
                 if event.key == pygame.K_TAB and not self._query.composition:
-                    self.close()
+                    self._stop_search()
                     return False
                 self._query.key(event)
                 self._apply_filters()
@@ -194,7 +266,7 @@ class HomeLibrary:
             if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and (
                 self._search_rect is None or not self._search_rect.collidepoint(viewport.logical(event.pos))
             ):
-                self.close()
+                self._stop_search()
             if event.type == pygame.WINDOWFOCUSLOST:
                 self._query.composition = ""
         if self._delete_requested and event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
@@ -224,19 +296,29 @@ class HomeLibrary:
         except (OSError, ValueError) as error:
             self._notice = str(error)
 
-    def _remove(self, skin: Skin) -> None:
+    def _remove(self, game: "GameUI") -> None:
+        skin = game.skin
         entry = self._selected
+        if entry is None:
+            self._delete_requested = False
+            return
         try:
-            if entry.kind == "board":
+            if entry.kind == "match":
+                game.remove_library_match(entry.name)
+                self._notice = skin.language("棋譜をライブラリから削除しました。", "Match removed from the library.")
+            elif entry.kind == "board":
                 self._boards.delete(entry.key)
             else:
                 self._studies.delete(entry.key)
-            self._notice = skin.language("保存データを削除しました。", "Saved item deleted.")
+            if entry.kind != "match":
+                self._notice = skin.language("保存データを削除しました。", "Saved item deleted.")
         except (OSError, ValueError) as error:
             self._notice = str(error)
+        else:
+            self._entries = tuple(item for item in self._entries if item != entry)
+            self._apply_filters()
         finally:
             self._delete_requested = False
-            self._refresh()
 
     def _export_board(self, skin: Skin) -> None:
         try:
@@ -248,7 +330,10 @@ class HomeLibrary:
     def draw(self, surface: pygame.Surface, game: "GameUI") -> None:
         skin = game.skin
         t = skin.language
-        bounds = pygame.Rect(73, 49, 1134, 702)
+        self._receive_catalog(skin)
+        available = surface.get_rect().inflate(-48, -36)
+        bounds = pygame.Rect(0, 0, min(1134, available.width), min(702, available.height))
+        bounds.center = available.center
         dialog_panel(surface, skin, bounds, identifier="home-library")
         inner = bounds.inflate(-48, -38)
         heading, content = split_layout(inner, 49, vertical=True)
@@ -296,7 +381,7 @@ class HomeLibrary:
                     lambda: game.open_library_import(board=board_import), text_size=15,
                     tooltip=t("対応形式の読み込みと書き出し", "Import and export supported file formats"))
         if self._delete_requested:
-            self._draw_delete(surface, skin)
+            self._draw_delete(surface, game)
 
     def _draw_filters(self, surface: pygame.Surface, skin: Skin, content: pygame.Rect) -> pygame.Rect:
         height = skin.control_height(15, min_height=32)
@@ -334,8 +419,9 @@ class HomeLibrary:
         self._step_page(0)
         start = self._page * per_page
         if not count:
-            skin.paragraph(surface, t("該当する保存データはありません。", "No saved items match these filters."),
-                           rows, size=19)
+            message = (t("保存データを読み込み中…", "Loading saved items…") if self._scan is not None
+                       else t("該当する保存データはありません。", "No saved items match these filters."))
+            skin.paragraph(surface, message, rows, size=19)
         for index, entry in enumerate(self._matching[start:start + per_page]):
             row = pygame.Rect(rows.x, rows.y + index * (height + 6), rows.width, height)
             preview, action = split_layout(row, row.width - 106)
@@ -390,7 +476,7 @@ class HomeLibrary:
             buttons.append(("study-board", t("局面を研究", "Study"), lambda: game.study_library_board(entry.key), True))
         buttons.append(("export", t("盤面を書出", "Export"), lambda: self._export_board(skin),
                         self._position is not None))
-        if entry.kind != "match":
+        if entry.kind != "match" or entry.key != "current":
             buttons.append(("remove", t("削除", "Delete"), lambda: setattr(self, "_delete_requested", True), True))
         for (key, text, action, enabled), rect in zip(buttons, distribute(actions, len(buttons))):
             skin.button(surface, f"home-library-{key}", text, rect, action, enabled=enabled,
@@ -398,19 +484,29 @@ class HomeLibrary:
                         tooltip=t("盤面を旧EX形式で書き出す", "Export the displayed board as EX text")
                         if key == "export" else None)
 
-    def _draw_delete(self, surface: pygame.Surface, skin: Skin) -> None:
+    def _draw_delete(self, surface: pygame.Surface, game: "GameUI") -> None:
+        skin = game.skin
         t = skin.language
-        bounds = pygame.Rect(310, 269, 660, 262)
+        bounds = pygame.Rect(0, 0, 680, 300)
+        bounds.center = surface.get_rect().center
         dialog_panel(surface, skin, bounds, identifier="home-library-delete")
         inside = bounds.inflate(-46, -40)
         text, actions = split_layout(inside, inside.height - skin.control_height() - 12, vertical=True)
-        title = t("保存データを削除しますか？", "Delete this saved item?")
+        entry = self._selected
+        title = (t("棋譜を一覧から削除？", "Remove this match?") if entry.kind == "match"
+                 else t("保存データを削除しますか？", "Delete this saved item?"))
         skin.text(surface, title, text.topleft, size=24, bold=True, width=text.width)
         text.y += skin.font(24, True).get_height() + 12
         text.height -= skin.font(24, True).get_height() + 12
-        skin.paragraph(surface, self._selected.label(skin), text, size=18)
+        summary = entry.label(skin)
+        if entry.kind == "match":
+            width, height = entry.size
+            summary += f"  ·  {width}×{height}  ·  {entry.key[:12]}"
+            summary += "\n" + t("研究・試遊への復帰に必要な棋譜とEXPの履歴は保持されます。",
+                                "Studies, play tests and EXP history keep access to the match record.")
+        skin.paragraph(surface, summary, text, size=18)
         cancel, delete = distribute(actions, 2)
         skin.button(surface, "home-library-delete-cancel", t("キャンセル", "Cancel"), cancel,
                     lambda: setattr(self, "_delete_requested", False), shortcut="Esc")
         skin.button(surface, "home-library-delete-confirm", t("削除する", "Delete"), delete,
-                    lambda: self._remove(skin), danger=True)
+                    lambda: self._remove(game), danger=True)

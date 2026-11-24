@@ -75,7 +75,7 @@ class _Dialog:
 
 
 class EditorScreen:
-    """Render and operate a draft on the shared 1280×800 logical canvas.
+    """Render and operate a draft in logical window points.
 
     Keep the draft and screen alive while playing the trial. The caller owns
     match settings, starting a GameSession, replay and trial match records.
@@ -104,6 +104,7 @@ class EditorScreen:
         self._pointer = (-1, -1)
         self._space = False
         self._dialog: _Dialog | None = None
+        self._workspace = _WORKSPACE.copy()
         self.board = EditorBoard(draft, self._board_layout(self._panes()[0])[0])
         self._viewport: Viewport | None = None
         self._records: tuple[BoardRecord, ...] = ()
@@ -184,8 +185,8 @@ class EditorScreen:
                            if record.record_id == record_id), self._page)
 
     def _dialog_field(self, index: int) -> pygame.Rect:
-        area = pygame.Rect(_WORKSPACE.right - _SIDEBAR_WIDTH + 16, _WORKSPACE.y + 122,
-                           _SIDEBAR_WIDTH - 32, self.skin.control_height())
+        _, sidebar = self._panes()
+        area = pygame.Rect(sidebar.x + 16, sidebar.y + 122, sidebar.width - 32, self.skin.control_height())
         return distribute(area, len(self._dialog.fields))[index]
 
     def _set_dialog(self, dialog: _Dialog | None) -> None:
@@ -434,6 +435,8 @@ class EditorScreen:
         """Consume editor input. Mouse positions are logical if no viewport is supplied."""
         if self.draft.in_trial:
             return False
+        if viewport is not None:
+            self._resize_workspace(viewport.canvas_size)
         if viewport != self._viewport and self._dialog is not None and self._dialog.focused is not None:
             position_text_input(self._dialog_field(self._dialog.focused), viewport)
         self._viewport = viewport
@@ -505,8 +508,18 @@ class EditorScreen:
 
     def _panes(self) -> tuple[pygame.Rect, pygame.Rect]:
         if self._panel_open or self._dialog is not None:
-            return split_layout(_WORKSPACE, _WORKSPACE.width - _SIDEBAR_WIDTH - PANEL_GAP)
-        return _WORKSPACE.copy(), pygame.Rect(0, 0, 0, 0)
+            sidebar = min(420, max(_SIDEBAR_WIDTH, self._workspace.width * _SIDEBAR_WIDTH // _WORKSPACE.width))
+            return split_layout(self._workspace, self._workspace.width - sidebar - PANEL_GAP)
+        return self._workspace.copy(), pygame.Rect(0, 0, 0, 0)
+
+    def _resize_workspace(self, size: tuple[int, int]) -> None:
+        resized = pygame.Rect(32, 103, size[0] - 64, size[1] - 163)
+        if resized != self._workspace:
+            self._workspace = resized
+            self._pan_from = None
+            self.draft.finish_stroke()
+            self._stroke_point = self._pressed_control = None
+            self.skin.cancel_press()
 
     @staticmethod
     def _board_layout(pane: pygame.Rect) -> tuple[pygame.Rect, pygame.Rect]:
@@ -541,13 +554,14 @@ class EditorScreen:
         widths = [max(78, skin.font(17, primary).size(label)[0] + 24)
                   for _, label, _, _, primary, _ in controls]
         height = skin.control_height(min_height=44)
-        x = _WORKSPACE.right - sum(widths) - 8 * (len(widths) - 1)
-        title_width = x - _WORKSPACE.x - 20
-        skin.text(surface, t("盤面作成", "Board editor"), (_WORKSPACE.x, 24),
+        area = self._workspace
+        x = area.right - sum(widths) - 8 * (len(widths) - 1)
+        title_width = x - area.x - 20
+        skin.text(surface, t("盤面作成", "Board editor"), (area.x, 24),
                   size=31, bold=True, width=title_width)
         if self.draft.dirty:
             skin.status(surface, t("未保存の変更", "Unsaved changes"),
-                        (_WORKSPACE.x, 72, title_width, 28))
+                        (area.x, 72, title_width, 28))
         for (key, label, action, enabled, primary, shortcut), width in zip(controls, widths):
             skin.button(surface, key, label, (x, 29, width, height), action, enabled=enabled,
                         primary=primary, shortcut=shortcut)
@@ -768,6 +782,7 @@ class EditorScreen:
     def draw(self, surface: pygame.Surface, pointer: tuple[int, int] = (-1, -1), *, finish: bool = True) -> None:
         """Draw the editor and register controls for the next input frame."""
         self._pointer = pointer
+        self._resize_workspace(surface.get_size())
         self.skin.begin(pointer)
         surface.fill(palette.BACKGROUND)
         self._draw_toolbar(surface)
@@ -780,6 +795,7 @@ class EditorScreen:
             else:
                 self._draw_dialog(surface, sidebar)
         if self._dialog is None:
-            self.skin.status(surface, self.notice, (_WORKSPACE.x, _WORKSPACE.bottom + 7, _WORKSPACE.width, 52))
+            area = self._workspace
+            self.skin.status(surface, self.notice, (area.x, area.bottom + 7, area.width, 52))
         if finish:
             self.skin.finish(surface)

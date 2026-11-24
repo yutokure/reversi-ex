@@ -1,0 +1,116 @@
+"""Input and layout regressions when the window and drawable have different sizes."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import pygame
+
+from reversi_ex.ai.runtime import SearchRuntime
+from reversi_ex.application.configuration import MatchSettings
+from reversi_ex.application.game import GameSession
+from reversi_ex.domain import legal_moves
+from reversi_ex.presentation.editor_fields import position_text_input
+from reversi_ex.presentation.game import GameUI, draw_game
+from reversi_ex.presentation.widgets import Viewport
+from tests.pygame_support import init_dummy_display
+
+
+class ResponsiveUITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        init_dummy_display()
+        pygame.font.init()
+        pygame.display.set_mode((8, 8))
+
+    @classmethod
+    def tearDownClass(cls):
+        pygame.quit()
+
+    def setUp(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        runtime = SearchRuntime()
+        self.addCleanup(runtime.wait_closed, 4)
+        self.addCleanup(runtime.close)
+        self.game = GameUI(runtime, directory, session=GameSession.start(settings=MatchSettings(white=None)))
+
+    def resize(self, size, *, ratio=1):
+        drawable = tuple(round(value * ratio) for value in size)
+        self.viewport = Viewport.responsive(drawable, window_size=size)
+        self.game.update_layout(self.viewport)
+        self.canvas = pygame.Surface(self.viewport.canvas_size)
+        self.draw()
+
+    def draw(self):
+        draw_game(self.canvas, self.game, (-1, -1), 0)
+        self.controls = {button.key: button.rect for button in self.game.skin.buttons}
+
+    def click(self, bounds):
+        point = self.viewport.window_bounds(bounds).center
+        for kind in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP):
+            self.game.handle(pygame.event.Event(kind, pos=point, button=1), self.viewport)
+        self.draw()
+
+    def key(self, key):
+        self.game.handle(pygame.event.Event(pygame.KEYDOWN, key=key, mod=0), self.viewport)
+        self.draw()
+
+    def test_compact_details_preserve_board_camera_and_keyboard_move(self):
+        self.game.skin.language_id = "en"
+        self.game.skin.text_scale = 1.5
+        self.resize((800, 500), ratio=2)
+        self.assertFalse(self.game.info_open)
+        before = self.game.geometry
+        self.game.camera.zoom(before.rect.center, 1)
+        before = self.game.geometry
+        self.click(self.controls["show-info"])
+        self.assertTrue(self.game.workspace.panel_page)
+        self.assertNotIn("board-fit", self.controls)
+        self.assertIn("match-tools", self.controls)
+        self.key(self.game.key_for("legal_move"))
+        self.key(pygame.K_RETURN)
+        self.assertEqual(self.game.session.latest.sequence, 0)
+        self.assertNotEqual(self.game.skin.focus, "board")
+
+        self.game.skin.focus = "show-info"
+        self.key(pygame.K_RETURN)
+        self.assertFalse(self.game.info_open)
+        self.assertEqual(self.game.geometry, before)
+        self.key(self.game.key_for("legal_move"))
+        self.key(pygame.K_RETURN)
+        self.assertEqual(self.game.session.latest.sequence, 1)
+
+    def test_wide_layout_expands_board_and_uses_real_dpi_for_controls_and_ime(self):
+        self.resize((1280, 800))
+        original = self.game.workspace
+        self.resize((1600, 900), ratio=1.5)
+        self.assertEqual(self.viewport.canvas_size, (1600, 900))
+        self.assertEqual(self.viewport.rect.size, (2400, 1350))
+        self.assertTrue(self.game.info_open)
+        self.assertGreater(self.game.workspace.board.width, original.board.width)
+        self.assertGreater(self.game.workspace.info.width, original.info.width)
+        self.assertTrue(all(self.canvas.get_rect().contains(bounds) for bounds in self.controls.values()))
+
+        move = legal_moves(self.game.display.position)[0].coordinate
+        self.click(self.game.geometry.bounds(move))
+        self.assertEqual(self.game.session.latest.last_move.move.coordinate, move)
+
+        self.click(self.controls["editor-tab"])
+        self.click(self.controls["save"])
+        field = self.controls["dialog-field-0"]
+        expected = self.viewport.window_bounds(field)
+        with patch("pygame.key.set_text_input_rect") as set_input_rect:
+            position_text_input(field, self.viewport)
+        set_input_rect.assert_called_once_with(expected)
+        point = self.viewport.logical(expected.center)
+        self.assertTrue(field.collidepoint(point))
+
+    def test_exact_4k_replication_across_os_display_scales(self):
+        for points in ((3840, 2160), (1920, 1080)):
+            with self.subTest(points=points):
+                viewport = Viewport.responsive((3840, 2160), window_size=points)
+                self.assertEqual(viewport.canvas_size, (1920, 1080))
+                self.assertEqual(viewport.window_rect.size, points)
+                self.assertTrue(viewport.integer_upscale)
+        self.assertFalse(Viewport.responsive((2560, 1440)).integer_upscale)

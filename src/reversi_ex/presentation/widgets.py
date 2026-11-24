@@ -99,26 +99,64 @@ def _wrap(font: pygame.font.Font, label: str, width: int, lines: int) -> tuple[s
 class Viewport:
     rect: pygame.Rect
     window_rect: pygame.Rect
+    canvas_size: tuple[int, int] = CANVAS_SIZE
+    adaptive: bool = False
 
     @classmethod
     def fit(cls, size: tuple[int, int], *, window_size: tuple[int, int] | None = None) -> "Viewport":
+        return cls._fit(size, window_size, CANVAS_SIZE, adaptive=False)
+
+    @classmethod
+    def responsive(cls, size: tuple[int, int], *, window_size: tuple[int, int] | None = None) -> "Viewport":
+        """Use window points to choose the canvas and drawable pixels to present it."""
+        width, height = window_size or size
+        # A readable minimum keeps the full controls available on smaller screens.
+        # Enlarged desktops get a larger layout without allocating a 4K canvas.
+        scale = min(1.0, max(1, width) / 1100, max(1, height) / 800)
+        canvas_size = (min(1920, round(max(1, width) / scale)), min(1080, round(max(1, height) / scale)))
+        return cls._fit(size, window_size, canvas_size, adaptive=True)
+
+    @classmethod
+    def _fit(
+        cls, size: tuple[int, int], window_size: tuple[int, int] | None,
+        canvas_size: tuple[int, int], *, adaptive: bool,
+    ) -> "Viewport":
         width, height = size
-        scale = min(width / CANVAS_SIZE[0], height / CANVAS_SIZE[1])
-        fitted = pygame.Rect(0, 0, max(1, int(CANVAS_SIZE[0] * scale)), max(1, int(CANVAS_SIZE[1] * scale)))
+        scale = min(width / canvas_size[0], height / canvas_size[1])
+        size_of = round if adaptive else int
+        fitted = pygame.Rect(0, 0, max(1, size_of(canvas_size[0] * scale)), max(1, size_of(canvas_size[1] * scale)))
         fitted.center = (width // 2, height // 2)
         if window_size is None or min(size) <= 0:
-            return cls(fitted, fitted.copy())
+            return cls(fitted, fitted.copy(), canvas_size, adaptive)
         window_width, window_height = window_size
         left, right = (round(x * window_width / width) for x in (fitted.left, fitted.right))
         top, bottom = (round(y * window_height / height) for y in (fitted.top, fitted.bottom))
-        return cls(fitted, pygame.Rect(left, top, max(1, right - left), max(1, bottom - top)))
+        return cls(fitted, pygame.Rect(left, top, max(1, right - left), max(1, bottom - top)), canvas_size, adaptive)
+
+    @property
+    def integer_upscale(self) -> bool:
+        width, height = self.canvas_size
+        factor, remainder = divmod(self.rect.width, width)
+        return factor > 1 and remainder == 0 and self.rect.height == height * factor
 
     def logical(self, point: tuple[int, int]) -> tuple[int, int]:
         x, y = point
         rect = self.window_rect
+        width, height = self.canvas_size
         return (
-            (x - rect.x) * CANVAS_SIZE[0] // rect.width,
-            (y - rect.y) * CANVAS_SIZE[1] // rect.height,
+            (x - rect.x) * width // rect.width,
+            (y - rect.y) * height // rect.height,
+        )
+
+    def window_bounds(self, bounds: pygame.Rect) -> pygame.Rect:
+        """Map logical controls to window points for SDL input and IME."""
+        view = self.window_rect
+        width, height = self.canvas_size
+        return pygame.Rect(
+            view.x + bounds.x * view.width // width,
+            view.y + bounds.y * view.height // height,
+            max(1, bounds.width * view.width // width),
+            max(1, bounds.height * view.height // height),
         )
 
 

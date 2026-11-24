@@ -9,11 +9,19 @@ from .configuration import AiSeatConfig
 
 
 @dataclass(frozen=True, slots=True)
+class SearchTrace:
+    engine_version: str
+    backend: str
+    asset_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class MoveApplied:
     match_id: str
     sequence: int
     color: Color
     move: Move
+    search: SearchTrace | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,13 +93,13 @@ def _starting_entries(match_id: str, initial_position: Position) -> tuple[Histor
 
 
 def _move_entries(
-    match_id: str, previous: HistoryEntry, coordinate: Coordinate
+    match_id: str, previous: HistoryEntry, coordinate: Coordinate, search: SearchTrace | None = None,
 ) -> tuple[HistoryEntry, ...]:
     if previous.result is not None:
         raise MatchStateError("The match has ended.")
     position, move = apply_move(previous.position, coordinate)
     sequence = previous.sequence + 1
-    applied = MoveApplied(match_id, sequence, previous.position.side_to_move, move)
+    applied = MoveApplied(match_id, sequence, previous.position.side_to_move, move, search)
     entry = HistoryEntry(sequence, position, applied, applied, position_revision=previous.position_revision + 1)
     return entry, *_resolve_entry(match_id, entry)
 
@@ -127,7 +135,7 @@ def replay_history(
             continue
         if not isinstance(event, MoveApplied):
             raise ValueError(f"Expected a move at event {offset + 1}.")
-        new_entries = _move_entries(match_id, entries[-1], event.move.coordinate)
+        new_entries = _move_entries(match_id, entries[-1], event.move.coordinate, event.search)
         end = offset + len(new_entries)
         if recorded[offset:end] != _events(new_entries):
             raise ValueError(f"Recorded events do not match the move at event {offset + 1}.")
@@ -200,11 +208,11 @@ class MatchSession:
     def at_latest(self) -> bool:
         return self._display_sequence == self.latest.sequence
 
-    def submit_move(self, coordinate: Coordinate) -> tuple[MatchEvent, ...]:
+    def submit_move(self, coordinate: Coordinate, *, search: SearchTrace | None = None) -> tuple[MatchEvent, ...]:
         """Commit the move and forced follow-up before returning events for presentation."""
         if not self.at_latest:
             raise MatchStateError("Return to the latest position before submitting a move.")
-        new_entries = _move_entries(self.match_id, self.latest, coordinate)
+        new_entries = _move_entries(self.match_id, self.latest, coordinate, search)
         self._entries.extend(new_entries)
         self._display_sequence = self.latest.sequence
         return _events(new_entries)

@@ -5,7 +5,8 @@ from collections.abc import Callable
 import pygame
 
 from reversi_ex.ai.profiles import (
-    EX_EXPERIMENTAL_VERSION, DifficultyId, EngineId, EngineProfile, resolve_profile, supports_ex_experiment,
+    EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION, DifficultyId, EngineId, EngineProfile, resolve_profile,
+    supports_ex_experiment,
 )
 
 from .table_view import DIFFICULTY_LABELS, ENGINE_LABELS
@@ -50,14 +51,21 @@ def profile_description(skin: Skin, profile: EngineProfile) -> str:
 
 def draw_ex_experiment(
     surface: pygame.Surface, skin: Skin, area: pygame.Rect, profile: EngineProfile,
-    change: Callable[[bool], None], *, key_prefix: str = "",
+    change: Callable[[bool], None], *, key_prefix: str = "", choose_native: Callable[[], None] | None = None,
 ) -> None:
     if not supports_ex_experiment(profile):
         return
     t = skin.language
-    enabled = profile.engine_version == EX_EXPERIMENTAL_VERSION
-    labels = (t("EX 標準", "Standard EX"), t("EX v5 実験版", "Experimental EX v5"))
-    for trial, label, bounds in zip((False, True), labels, distribute(area, 2)):
-        skin.button(surface, key_prefix + ("ex-experiment" if trial else "ex-standard"), label, bounds,
-                    lambda trial=trial: change(trial), selected=trial is enabled, text_size=15,
-                    tooltip=t("学習評価と新しい探索を試す", "Try learned evaluation and new search") if trial else None)
+    version = profile.engine_version
+    settings = [
+        ("ex-standard", t("EX v3 参照", "EX v3 reference"), lambda: change(False),
+         version not in (EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION), None),
+        ("ex-experiment", t("EX v5 実験", "EX v5 trial"), lambda: change(True), version == EX_EXPERIMENTAL_VERSION,
+         t("学習評価と新しい探索を試す", "Try learned evaluation and new search")),
+    ]
+    if choose_native is not None:
+        settings.append(("ex-native", t("EX v6 ネイティブ", "Native EX v6"), choose_native,
+                         version == EX_NATIVE_VERSION,
+                         t("中盤からC++で探索します。", "Searches from the midgame in C++.")))
+    for (key, label, action, selected, tooltip), bounds in zip(settings, distribute(area, len(settings))):
+        skin.button(surface, key_prefix + key, label, bounds, action, selected=selected, text_size=15, tooltip=tooltip)

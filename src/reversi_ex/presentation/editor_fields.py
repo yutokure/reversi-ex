@@ -5,18 +5,12 @@ from dataclasses import dataclass, field
 import pygame
 
 from . import palette
-from .widgets import CANVAS_SIZE, Skin, Viewport
+from .widgets import Skin, Viewport
 
 
 def position_text_input(bounds: pygame.Rect, viewport: Viewport | None) -> None:
     if viewport is not None:
-        view = viewport.window_rect
-        bounds = pygame.Rect(
-            view.x + bounds.x * view.width // CANVAS_SIZE[0],
-            view.y + bounds.y * view.height // CANVAS_SIZE[1],
-            max(1, bounds.width * view.width // CANVAS_SIZE[0]),
-            max(1, bounds.height * view.height // CANVAS_SIZE[1]),
-        )
+        bounds = viewport.window_bounds(bounds)
     pygame.key.set_text_input_rect(bounds)
 
 

@@ -8,6 +8,7 @@ import unittest
 from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 from unittest.mock import patch
 
@@ -15,15 +16,18 @@ import pygame
 
 from reversi_ex.ai.profiles import EX_EXPERIMENTAL_VERSION, DifficultyId, EngineId, resolve_profile
 from reversi_ex.ai.runtime import SearchRuntime
-from reversi_ex.application.game import MatchPhase
+from reversi_ex.application.game import GameSession, MatchPhase
 from reversi_ex.domain import Mode, Victory, initial_position
 from reversi_ex.editor import BoardDraft
+from reversi_ex.presentation.camera import BoardGeometry
 from reversi_ex.presentation.editor_fields import position_text_input
 from reversi_ex.presentation.game import GameUI, draw_game, run_game
+from reversi_ex.presentation.library_view import HomeLibrary
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
+from reversi_ex.presentation.workspace_layout import toolbar_controls, workspace_layout
 from reversi_ex.storage.board_records import BoardLibrary
 from reversi_ex.storage.legacy_board import parse_legacy_board
-from reversi_ex.storage.match_records import load_match, match_record_path
+from reversi_ex.storage.match_records import load_match, match_record_path, save_match, save_match_by_id
 from reversi_ex.storage.study_records import StudyLibrary
 from reversi_ex.storage.view_preferences import MotionMode, load_view_preferences
 from reversi_ex.study import StudyDocument, StudyMetadata
@@ -222,6 +226,69 @@ class HomeUITests(unittest.TestCase):
         archive = match_record_path(self.directory, original.match_id)
         self.assertEqual(load_match(archive).history, original.history)
 
+    def test_library_archive_removal_preserves_the_study_source_and_final_reward(self):
+        source = GameSession.start(
+            parse_legacy_board(".WB#\n####\n####\n####"), mode=Mode.SANDBOX, animate=False,
+        )
+        source.submit_move((0, 0))
+        self.assertGreater(source.reward.exp, 0)
+        save_match_by_id(self.directory, source, ledger=self.game.ledger, settle=True)
+        archive = match_record_path(self.directory, source.match_id)
+        study = StudyDocument.from_match(source)
+        StudyLibrary(self.directory).save(study)
+        initial_bytes = archive.read_bytes(), (self.directory / "exp.json").read_bytes()
+        self.game.skin.language_id = "en"
+        self.game.skin.text_scale = 1.5
+        self.click("home-records")
+        self.click("home-library-match")
+        self.click(f"home-library-preview-{archive.stem}")
+        self.click("home-library-remove")
+        self.key(pygame.K_ESCAPE)
+        self.assertIn(f"home-record-{archive.stem}", self.buttons())
+        self.click("home-library-remove")
+        self.click("home-library-delete-confirm")
+        self.assertNotIn(f"home-record-{archive.stem}", self.buttons())
+        self.assertEqual((archive.read_bytes(), (self.directory / "exp.json").read_bytes()), initial_bytes)
+
+        cold = GameUI(self.runtime, self.directory, start_home=True)
+        self.game = cold
+        self.click("home-records")
+        self.assertNotIn(f"home-record-{archive.stem}", self.buttons())
+        self.click(f"home-record-study-{study.document_id}")
+        self.click("research-return-source")
+        self.assertEqual(cold.session.history, source.history)
+        self.assertEqual(cold.ledger.total, source.reward.exp)
+
+    def test_library_reading_large_catalog_leaves_filters_and_close_available(self):
+        archive = match_record_path(self.directory, "large-library-match")
+        save_match(archive, GameSession.start(match_id="large-library-match"))
+        for index in range(50):
+            (archive.parent / f"bad-{index}.json").write_text("{", encoding="utf-8")
+        entered, release = Event(), Event()
+        original = HomeLibrary._read_catalog
+
+        def delayed_scan(library, cancelled=None):
+            entered.set()
+            release.wait(2)
+            return original(library, cancelled)
+
+        with patch.object(HomeLibrary, "_read_catalog", delayed_scan):
+            try:
+                self.click("home-records")
+                self.assertTrue(entered.wait(0.5))
+                self.assertNotIn(f"home-record-{archive.stem}", self.buttons())
+                self.click("home-library-filters")
+                self.assertIn("home-library-mode-normal", self.buttons())
+                release.set()
+                deadline = monotonic() + 2
+                while f"home-record-{archive.stem}" not in self.buttons() and monotonic() < deadline:
+                    sleep(0.01)
+                self.assertIn(f"home-record-{archive.stem}", self.buttons())
+                self.click("home-records-close")
+                self.assertIsNone(self.game.home_records)
+            finally:
+                release.set()
+
     def test_match_analysis_selection_survives_home_restart_and_mode_changes(self):
         self.click("home-play")
         self.click("human-2")
@@ -361,8 +428,8 @@ class WindowsHomeSmoke(unittest.TestCase):
             return rect.right, rect.bottom
 
         def click(x, y):
-            rect = Viewport.fit(client_size()).window_rect
-            x, y = rect.x + x * rect.width // CANVAS_SIZE[0], rect.y + y * rect.height // CANVAS_SIZE[1]
+            viewport = Viewport.responsive(client_size())
+            x, y = viewport.window_bounds(pygame.Rect(x, y, 1, 1)).topleft
             location = x | y << 16
             post(window, 0x0200, 0, location)
             post(window, 0x0201, 1, location)
@@ -382,8 +449,11 @@ class WindowsHomeSmoke(unittest.TestCase):
         self.assertTrue(user32.SetWindowPos(window, None, 0, 0, 1052, 758, 0x0016))
         self.wait_for(lambda: client_size()[0] < 1120)
         sleep(.2)
-        click(609, 325)  # D3 on the board after automatic folding
-        click(909, 42)  # Save match
+        canvas_size = Viewport.responsive(client_size()).canvas_size
+        layout = workspace_layout(canvas_size, compact=True, info_open=False, adaptive=True)
+        geometry = BoardGeometry.fit(initial_position().topology, layout.board)
+        click(*geometry.bounds((3, 2)).center)
+        click(*toolbar_controls(canvas_size[0])[5].center)  # Save match
         match_path = data / "match.json"
         self.wait_for(match_path.is_file)
         match = load_match(match_path)
