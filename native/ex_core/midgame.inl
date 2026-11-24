@@ -5,7 +5,8 @@ constexpr int utility_infinity = 16384;
 constexpr int adaptive_move_order = 1;
 constexpr int ranked_table = 2;
 constexpr int parallel_root = 4;
-constexpr int midgame_policy_mask = adaptive_move_order | ranked_table | parallel_root;
+constexpr int late_move_reductions = 8;
+constexpr int midgame_policy_mask = adaptive_move_order | ranked_table | parallel_root | late_move_reductions;
 constexpr std::uint32_t terminal_line = 1;
 constexpr std::uint32_t solved_line = 2;
 constexpr std::uint32_t full_pv = 4;
@@ -36,6 +37,9 @@ struct MidgameSnapshot {
     std::uint64_t tt_cutoffs;
     std::uint64_t mobility_probes;
     std::uint32_t threads;
+    std::uint32_t selective;
+    std::uint64_t reduction_trials;
+    std::uint64_t reduction_cuts;
 };
 
 using MidgameCheckpoint = void (*)(const MidgameSnapshot*, void*);
@@ -166,11 +170,13 @@ class MidgameSearch {
     MidgameControl& control;
     const bool least;
     const bool adaptive_order;
+    const bool allow_reductions;
     const std::size_t ways;
     std::unique_ptr<Entry[]> table;
     std::size_t table_mask = 0;
     std::uint8_t generation = 0;
     std::array<std::array<std::uint8_t, 4096>, 2> history{};
+    bool inside_reduction = false;
 
     Entry* slot(int side, int depth) const noexcept {
         if (!table || depth < 2) return nullptr;
@@ -251,11 +257,33 @@ class MidgameSearch {
         return value;
     }
 
+    bool reduced_fail_low(int square, int side, int depth, int alpha, SearchLine& line, int& value) noexcept {
+        const auto flips = board.flips(side, square);
+        const int count = board.play(side, square, flips);
+        const auto replies = board.legal(side ^ 1);
+        SearchLine trial;
+        if (replies.any()) {
+            ++reduction_trials;
+            inside_reduction = true;
+            value = -visit(side ^ 1, depth - 2, -alpha - 1, -alpha, trial, &replies);
+            inside_reduction = false;
+        }
+        board.undo(side, square, flips, count);
+        if (!replies.any() || control.status != complete || value > alpha || (trial.flags & terminal_line)) {
+            return false;
+        }
+        ++reduction_cuts;
+        line.prepend(square, trial);
+        line.flags &= ~(solved_line | full_pv);
+        return true;
+    }
+
 public:
     MidgameSearch(Board<Words>& board, EvaluationV3<Words>& evaluation,
                   MidgameControl& control, bool least, int policies) noexcept
         : board(board), evaluation(evaluation), control(control), least(least),
-          adaptive_order((policies & adaptive_move_order) != 0), ways((policies & ranked_table) ? 2 : 1) {
+          adaptive_order((policies & adaptive_move_order) != 0),
+          allow_reductions((policies & late_move_reductions) != 0), ways((policies & ranked_table) ? 2 : 1) {
         // Bound memory by full keys, including the largest wall topologies.
         constexpr std::size_t cap = (2 * 1024 * 1024) / sizeof(Entry);
         constexpr std::size_t count = std::bit_floor(std::min<std::size_t>(8192, cap));
@@ -266,6 +294,8 @@ public:
     std::uint64_t tt_hits = 0;
     std::uint64_t tt_cutoffs = 0;
     std::uint64_t mobility_probes = 0;
+    std::uint64_t reduction_trials = 0;
+    std::uint64_t reduction_cuts = 0;
 
     void new_depth() noexcept { ++generation; }
 
@@ -343,20 +373,38 @@ public:
 
         int best = -utility_infinity;
         const int original_alpha = alpha;
+        const std::uint64_t original_cuts = reduction_cuts;
         bool solved = true;
         auto order = ordered(moves, first);
+        const int branches = adaptive_order || allow_reductions ? moves.count() : 0;
         if (adaptive_order && depth >= 2) {
-            const int branches = moves.count();
             if (branches >= 2 && branches <= 12) {
                 const bool mobility = Words <= 2 && depth >= (least ? 5 : 4);
                 order.rank(moves, [&](int square) { return move_priority(side, square, mobility); });
                 if (control.status != complete) return 0;
             }
         }
+        const bool reduce = allow_reductions && !inside_reduction && !passed_moves && depth >= 5 && branches >= 6 &&
+            beta - alpha == 1 && -2048 < alpha && alpha < 2048 && board.empty.count() >= std::max(18, depth + 6);
+        Set protected_moves;
+        if (reduce) {
+            protected_moves = evaluation.anchors();
+            const Set open_anchors = protected_moves & board.empty;
+            for (std::size_t direction = 0; direction < 8; ++direction) {
+                protected_moves |= board.advance(open_anchors, direction);
+            }
+        }
+        int searched = 0;
         for (int square = order.next(); square != no_square; square = order.next()) {
             SearchLine candidate;
-            const int value = pvs(square, side, depth, alpha, beta, best == -utility_infinity, candidate);
+            int value = 0;
+            const bool reduced = reduce && searched >= 3 && !protected_moves.has(square) &&
+                reduced_fail_low(square, side, depth, alpha, candidate, value);
+            if (!reduced && control.status == complete) {
+                value = pvs(square, side, depth, alpha, beta, searched == 0, candidate);
+            }
             if (control.status != complete) return 0;
+            ++searched;
             solved &= (candidate.flags & solved_line) != 0;
             if (value > best) {
                 best = value;
@@ -373,7 +421,12 @@ public:
             }
         }
         if (!solved) line.flags &= ~solved_line;
-        remember(bucket, side, depth, best, line.pv[0], line.flags, best <= original_alpha ? upper : best >= beta ? lower : exact);
+        if (reduction_cuts == original_cuts) {
+            remember(bucket, side, depth, best, line.pv[0], line.flags,
+                     best <= original_alpha ? upper : best >= beta ? lower : exact);
+        } else {
+            line.flags &= ~(solved_line | full_pv);
+        }
         return best;
     }
 };
@@ -404,7 +457,7 @@ Status run_midgame(Board<Words>& board, int width, int height, const Byte* walls
     if (!moves.any()) {
         if (!replies.any()) {
             const int diff = board.counts[original] - board.counts[original ^ 1];
-            const MidgameSnapshot snapshot{0, 0, 0, 1, terminal_utility(diff, least), 0, 0, nullptr, 0, 0, 0, 1};
+            const MidgameSnapshot snapshot{0, 0, 0, 1, terminal_utility(diff, least), 0, 0, nullptr, 0, 0, 0, 1, 0, 0, 0};
             callback(&snapshot, user);
             return complete;
         }
@@ -421,6 +474,11 @@ Status run_midgame(Board<Words>& board, int width, int height, const Byte* walls
     const int legal_count = moves.count();
     if (cap == 0 || legal_count == 0) return invalid_input;
 
+    if ((policies & late_move_reductions) &&
+        (width != 8 || height != 8 || fixed || all_candidates || passed || least || control.limit ||
+         std::any_of(walls, walls + board.squares, [](Byte wall) { return wall != 0; }))) {
+        policies &= ~late_move_reductions;
+    }
     MidgameSearch<Words> search(board, evaluation, control, least, policies);
     std::unique_ptr<RootWorker<Words>> helper;
     if constexpr (Words <= 2) {
@@ -478,6 +536,7 @@ Status run_midgame(Board<Words>& board, int width, int height, const Byte* walls
 
     bool allow_helper = helper != nullptr;
     for (int depth = fixed ? cap : 1; depth <= cap; ++depth) {
+        const std::uint64_t previous_cuts = search.reduction_cuts;
         RootValue second;
         std::thread thread;
         if (allow_helper && depth >= 3) {
@@ -493,7 +552,8 @@ Status run_midgame(Board<Words>& board, int width, int height, const Byte* walls
         if (parallel) thread.join();
         if (control.stop()) return control.status;
         if (helper && helper->control.status != complete) return helper->control.status;
-        const bool solved = first.solved && second.solved;
+        const bool selective = search.reduction_cuts != previous_cuts;
+        const bool solved = first.solved && second.solved && !selective;
         const int best = std::max(first.best, second.best);
         if (all_candidates) {
             std::sort(candidates.get(), candidates.get() + legal_count, [](const CandidateLine& left, const CandidateLine& right) {
@@ -507,7 +567,8 @@ Status run_midgame(Board<Words>& board, int width, int height, const Byte* walls
                                        candidates.get(), search.tt_hits + (helper ? helper->search.tt_hits : 0),
                                        search.tt_cutoffs + (helper ? helper->search.tt_cutoffs : 0),
                                        search.mobility_probes + (helper ? helper->search.mobility_probes : 0),
-                                       parallel ? 2U : 1U};
+                                       parallel ? 2U : 1U, selective ? 1U : 0U,
+                                       search.reduction_trials, search.reduction_cuts};
         callback(&snapshot, user);
         if (solved || fixed) return complete;
         if (control.stop()) return control.status;

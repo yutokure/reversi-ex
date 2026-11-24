@@ -1,5 +1,6 @@
 """One supervised search slot shared by games and analysis."""
 
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
@@ -11,10 +12,10 @@ from threading import Condition, Event, Thread
 from time import monotonic
 from uuid import uuid4
 
-from reversi_ex.domain import Cell, Color, MatchResult, Position, TurnResolution, Victory, resolve_turn
+from reversi_ex.domain import Cell, Color, Coordinate, MatchResult, Position, TurnResolution, Victory, apply_move, resolve_turn
 
 from . import native
-from .profiles import EX_ENGINE_VERSIONS, DifficultyId, EngineId, EngineProfile, resolve_profile
+from .profiles import EX_ENGINE_VERSIONS, EX_NATIVE_VERSION, DifficultyId, EngineId, EngineProfile, resolve_profile
 from .result import CandidateRange, EngineResult
 
 RULES_ID = "reversi-ex-v1"
@@ -142,6 +143,7 @@ def _execute(
     bridge: native.NativeBridge | None, deadline: float | None,
     checkpoint_cutoff: Callable[[], float | None],
     on_checkpoint: Callable[[float, SearchReply], None] | None,
+    native_preferred: Coordinate | None,
 ) -> SearchReply:
     if request.profile.engine_id is EngineId.EX:
         def publish(completed_at: float, result: EngineResult) -> None:
@@ -149,12 +151,13 @@ def _execute(
             on_checkpoint(completed_at, _result_reply(request, resolution, result))
 
         publish_checkpoint = publish if on_checkpoint is not None else None
-        if request.kind == SearchKind.GAME:
+        if request.kind == SearchKind.GAME or request.profile.engine_version == EX_NATIVE_VERSION:
             from .search import search_ex
 
             result = search_ex(
                 resolution.position, request.profile, cancelled=cancelled, on_checkpoint=publish_checkpoint,
                 candidate_range=request.candidate_range, scoring_id=request.scoring_id, deadline=deadline,
+                retain_completed_on_cancel=request.kind != SearchKind.GAME, native_preferred=native_preferred,
             )
         else:
             from .worker import search_ex_checkpoint
@@ -199,23 +202,79 @@ def _guarded_search(
     bridge: native.NativeBridge | None = None, deadline: float | None = None,
     checkpoint_cutoff: Callable[[], float | None] = lambda: None,
     on_checkpoint: Callable[[float, SearchReply], None] | None = None,
+    native_preferred: Coordinate | None = None,
 ) -> SearchReply:
     try:
-        return _execute(request, resolution, cancelled, bridge, deadline, checkpoint_cutoff, on_checkpoint)
+        return _execute(request, resolution, cancelled, bridge, deadline, checkpoint_cutoff, on_checkpoint,
+                        native_preferred)
     except Exception as exc:
         return SearchReply(request, "failed", error=f"{type(exc).__name__}: {exc}")
+
+
+class _NativeOrder:
+    """Bounded move hints scoped to one owner, profile, rule set and candidate purpose."""
+
+    def __init__(self) -> None:
+        self.hints: OrderedDict[tuple, dict[str, Coordinate]] = OrderedDict()
+
+    @staticmethod
+    def _scope(request: SearchRequest) -> tuple:
+        return (request.kind, request.document_id, request.profile, request.settings_revision,
+                request.rules_id, request.scoring_id)
+
+    def preferred(self, request: SearchRequest) -> Coordinate | None:
+        scope = self._scope(request)
+        if scope not in self.hints:
+            return None
+        self.hints.move_to_end(scope)
+        return self.hints[scope].get(request.position_hash)
+
+    def update(self, reply: SearchReply) -> None:
+        request, result = reply.request, reply.result
+        if (result is None or result.backend not in ("ex-native-generic-v2", "ex-native-avx2-v2")
+                or not result.candidates or result.legal_count is None or result.legal_count > 32
+                or len(request.position.stones) > 512):
+            return
+        position = request.position
+        hints = {}
+        try:
+            for index, move in enumerate(result.candidates[0].pv[:3]):
+                current = resolve_turn(position)
+                if current.result is not None:
+                    break
+                hints[position.position_hash] = move
+                if current.passed is not None:
+                    hints[current.position.position_hash] = move
+                if index < 2:
+                    position = apply_move(current.position, move)[0]
+        except ValueError:
+            return
+        scope = self._scope(request)
+        self.hints[scope] = hints
+        self.hints.move_to_end(scope)
+        if len(self.hints) > 16:
+            self.hints.popitem(last=False)
+
+
+_NATIVE_ORDER = _NativeOrder()
 
 
 def _ex_worker(request, resolution, deadline, stopped, connection) -> None:
     def publish(completed_at: float, reply: SearchReply) -> None:
         connection.send((completed_at, reply))
 
-    reply = _guarded_search(request, resolution, stopped.is_set, deadline=deadline, on_checkpoint=publish)
+    native = request.profile.engine_version == EX_NATIVE_VERSION
+    preferred = _NATIVE_ORDER.preferred(request) if native else None
+    reply = _guarded_search(
+        request, resolution, stopped.is_set, deadline=deadline, on_checkpoint=publish, native_preferred=preferred,
+    )
     connection.send((None, reply))
+    if native and not stopped.is_set():
+        _NATIVE_ORDER.update(reply)
 
 
 def _ex_worker_loop(connection: Connection, ready, stopped, run_request) -> None:
-    """Serve one job at a time. Only the bounded immutable geometry cache persists."""
+    """Serve one job at a time with bounded geometry and native move-order hints."""
     from . import search  # Load before reporting readiness.
 
     with connection:
