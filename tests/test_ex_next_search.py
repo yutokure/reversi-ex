@@ -4,11 +4,12 @@ from dataclasses import replace
 from json import loads
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from reversi_ex.ai.profiles import resolve_profile
 from reversi_ex.ai.result import CandidateRange
-from reversi_ex.ai.search import SearchExperiment, _Entry, _Table, search_ex
-from reversi_ex.domain import Cell, Victory, apply_move, resolve_turn
+from reversi_ex.ai.search import SearchExperiment, SearchMetrics, _Entry, _Search, _Table, search_ex
+from reversi_ex.domain import Cell, Victory, apply_move, initial_position, resolve_turn
 from reversi_ex.storage.legacy_board import parse_legacy_board
 from tests.test_ex_v3 import exact_moves
 
@@ -73,3 +74,82 @@ class NextSearchTests(unittest.TestCase):
         table.put(recent)
         self.assertIsNone(table.get(old_key))
         self.assertEqual(table.get(new_key), recent)
+
+    def test_aspiration_failures_retry_at_the_same_depth_before_publication(self):
+        position = initial_position()
+        profile = resolve_profile("ex", "very_hard")
+        kwargs = {"fixed_depth": 4, "candidate_range": CandidateRange.BEST_MOVE}
+        expected = search_ex(position, profile, **kwargs)
+        original = _Search.root
+        for fail_high in (False, True):
+            with self.subTest(fail_high=fail_high):
+                calls, publications = [], []
+
+                def root(search, moves, side, other, depth, purpose, previous, *, window=None):
+                    calls.append((depth, window))
+                    lines, order, solved = original(search, moves, side, other, depth, purpose, previous, window=window)
+                    if window is not None:
+                        bound = window[1] if fail_high else window[0]
+                        return [lines[0]._replace(utility=bound)], order, solved
+                    return lines, order, solved
+
+                metrics = SearchMetrics()
+                with patch.object(_Search, "root", root):
+                    result = search_ex(
+                        position, profile, **kwargs, metrics=metrics,
+                        experiment=SearchExperiment(aspiration_window=True),
+                        on_checkpoint=lambda _stamp, checkpoint: publications.append(checkpoint.depth),
+                    )
+                self.assertEqual((result.depth, result.score), (expected.depth, expected.score))
+                self.assertEqual(publications, [1, 2, 3, 4])
+                self.assertIsNotNone(calls[-2][1])
+                self.assertEqual(calls[-1], (4, None))
+                self.assertEqual((metrics.aspiration_attempts, metrics.aspiration_fail_low,
+                                  metrics.aspiration_fail_high), (1, int(not fail_high), int(fail_high)))
+
+    def test_aspiration_timeout_during_research_keeps_last_completed_depth(self):
+        position = initial_position()
+        profile = resolve_profile("ex", "very_hard")
+        original = _Search.root
+        clock = 0.0
+
+        def root(search, moves, side, other, depth, purpose, previous, *, window=None):
+            nonlocal clock
+            lines, order, solved = original(search, moves, side, other, depth, purpose, previous, window=window)
+            if window is not None:
+                clock = 3.0
+                return [lines[0]._replace(utility=window[0])], order, solved
+            return lines, order, solved
+
+        with (patch.object(_Search, "root", root),
+              patch("reversi_ex.ai.search.monotonic", side_effect=lambda: clock)):
+            result = search_ex(
+                position, profile, fixed_depth=4, candidate_range=CandidateRange.BEST_MOVE,
+                experiment=SearchExperiment(aspiration_window=True),
+            )
+        self.assertEqual((result.status, result.depth), ("timeout", 3))
+
+    def test_time_based_depth_option_does_not_extend_lower_difficulty_caps(self):
+        position = initial_position()
+        profile = resolve_profile("ex", "hard")
+        result = search_ex(position, profile, experiment=SearchExperiment(budget_depth=True))
+        self.assertEqual((result.status, result.depth), ("complete", profile.level))
+
+    def test_time_based_depth_option_can_cross_very_hard_cap_before_deadline(self):
+        position = initial_position()
+        profile = resolve_profile("ex", "very_hard")
+        original = _Search.root
+        clock = 0.0
+
+        def root(search, moves, side, other, depth, purpose, previous):
+            return original(search, moves, side, other, 1, purpose, previous)
+
+        def publish(_stamp, result):
+            nonlocal clock
+            if result.depth >= 13:
+                clock = 3.0
+
+        with (patch.object(_Search, "root", root),
+              patch("reversi_ex.ai.search.monotonic", side_effect=lambda: clock)):
+            result = search_ex(position, profile, on_checkpoint=publish, experiment=SearchExperiment(budget_depth=True))
+        self.assertEqual((result.status, result.depth), ("timeout", 13))

@@ -36,6 +36,9 @@ class SearchMetrics:
     preprocess_ms: float = 0
     completed_ms: float | None = None
     tt_cutoffs: int = 0
+    aspiration_attempts: int = 0
+    aspiration_fail_low: int = 0
+    aspiration_fail_high: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +48,8 @@ class SearchExperiment:
     adaptive_ordering: bool = False
     table_bytes: int | None = None
     depth_preferred_tt: bool = False
+    aspiration_window: bool = False
+    budget_depth: bool = False
 
     def __post_init__(self) -> None:
         if self.table_bytes is not None and not 0 <= self.table_bytes <= 128 * 1024 * 1024:
@@ -392,22 +397,25 @@ class _Search:
 
     def root(
         self, moves: int, side: Color, other: Color, depth: int,
-        candidate_range: CandidateRange, previous: tuple[int, ...],
+        candidate_range: CandidateRange, previous: tuple[int, ...], *,
+        window: tuple[int, int] | None = None,
     ) -> tuple[list[_Line], tuple[int, ...], bool]:
         self.table.generation += 1
         order = previous or tuple(self.ordered(moves))
         lines = []
-        alpha = -_INFINITY
+        alpha, beta = (-_INFINITY, _INFINITY) if window is None else window
         best_move = candidate_range is CandidateRange.BEST_MOVE
         for move in order:
             self.check_stop()
             if best_move:
-                line = self.pvs(move, side, other, depth, alpha, _INFINITY, not lines)
+                line = self.pvs(move, side, other, depth, alpha, beta, not lines)
                 alpha = max(alpha, line.utility)
             else:
                 line = self.play(move, side, other, depth, -_INFINITY, _INFINITY)
             lines.append(line)
-        solved = all(line.solved for line in lines)
+            if alpha >= beta:
+                break
+        solved = len(lines) == len(order) and all(line.solved for line in lines)
         # In best-move mode a tied fail-low may only have an upper bound.
         ranked = sorted(zip(order, lines), key=lambda item: -item[1].utility)
         subsequent = tuple(move for move, _ in ranked)
@@ -415,6 +423,27 @@ class _Search:
             return [ranked[0][1]], subsequent, solved
         lines = [line for _, line in sorted(ranked, key=lambda item: (-item[1].utility, item[0]))]
         return lines, subsequent, solved
+
+    def root_iteration(
+        self, moves: int, side: Color, other: Color, depth: int, candidate_range: CandidateRange,
+        previous: tuple[int, ...], window: tuple[int, int] | None, metrics: SearchMetrics | None,
+    ) -> tuple[list[_Line], tuple[int, ...], bool]:
+        if window is not None:
+            if metrics is not None:
+                metrics.aspiration_attempts += 1
+            lines, rank, solved = self.root(moves, side, other, depth, candidate_range, previous, window=window)
+            low, high = window
+            utility = lines[0].utility
+            if low < utility < high:
+                return lines, rank, solved
+            if metrics is not None:
+                if utility <= low:
+                    metrics.aspiration_fail_low += 1
+                else:
+                    metrics.aspiration_fail_high += 1
+        # A failed window only established a bound. Repeat the entire root at
+        # the same depth before exposing candidates or a new checkpoint.
+        return self.root(moves, side, other, depth, candidate_range, previous)
 
 
 def _bound(value: int, alpha: int, beta: int) -> str:
@@ -497,6 +526,11 @@ def _endgame_scale(
     return None
 
 
+def _aspiration_window(previous_estimate: int, estimate_delta: int) -> tuple[int, int]:
+    width = min(384, max(96, 32 + 2 * abs(estimate_delta)))
+    return previous_estimate - width, previous_estimate + width
+
+
 def _terminal(position: Position, candidate_range: CandidateRange, difference: int) -> EngineResult:
     return EngineResult(
         (), "terminal_disc_difference", position.side_to_move, _DISC_SCORING, "rules", "complete", 0,
@@ -574,15 +608,23 @@ def search_ex(
         first = board.geometry.coordinates(next(search.ordered(moves)).bit_length() - 1)
         search.eval = Evaluation(board, position.victory, version, moves, opposing, check_stop=search.check_stop)
         empties = (board.empty & search.eval.active).bit_count()
-        cap = min(empties, fixed_depth or profile.level or 80, _MAX_DEPTH)
         preset = resolve_profile(profile.engine_id, profile.difficulty_id)
         adaptive = (
             fixed_depth is None and profile.engine_version == EX_ENGINE_VERSION
             and profile.difficulty_id in _UPPER and profile.level == preset.level
             and profile.search_mode == preset.search_mode and scoring_id != _WDL_SCORING
         )
+        depth_limit = fixed_depth or profile.level or 80
+        if adaptive and experiment is not None and experiment.budget_depth:
+            depth_limit = _MAX_DEPTH
+        cap = min(empties, depth_limit, _MAX_DEPTH)
+        use_aspiration = (
+            experiment is not None and experiment.aspiration_window and scoring_id is None
+            and candidate_range is CandidateRange.BEST_MOVE and 2 <= legal_count <= 64
+        )
         master = profile.difficulty_id is DifficultyId.MASTER
         depth, previous, previous_nodes = 1, (), 0
+        previous_estimate, estimate_delta = None, 0
         adaptive_attempted = False
         next_scale = _WDL_SCORING if scoring_id == _WDL_SCORING and empties <= cap else None
         if metrics is not None:
@@ -600,8 +642,14 @@ def search_ex(
             if exact_attempt and not direct and not has_wdl and scoring_id != _WDL_SCORING:
                 available = deadline - iteration_start
                 search.probe_deadline = iteration_start + min(0.3, 0.15 * available)
+            window = None
+            if (use_aspiration and not exact_attempt and previous_estimate is not None
+                    and 4 <= current_depth < empties):
+                window = _aspiration_window(previous_estimate, estimate_delta)
             try:
-                lines, previous, solved = search.root(moves, side, other, current_depth, candidate_range, previous)
+                lines, previous, solved = search.root_iteration(
+                    moves, side, other, current_depth, candidate_range, previous, window, metrics,
+                )
             except _SearchStopped as stop:
                 if stop.args[0] != "probe_timeout":
                     raise
@@ -614,6 +662,12 @@ def search_ex(
             completed_at = monotonic()
             if completed_at >= deadline:
                 raise _SearchStopped("timeout")
+            if use_aspiration:
+                estimate = lines[0].utility if output.value_kind == "ex_points" else None
+                estimate_delta = (
+                    estimate - previous_estimate if estimate is not None and previous_estimate is not None else 0
+                )
+                previous_estimate = estimate
             if not (search.wdl and not solved):
                 last = output
                 if metrics is not None:
