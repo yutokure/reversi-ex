@@ -9,13 +9,14 @@ from shutil import which
 from subprocess import run
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 
 from reversi_ex.ai.bitboard import BitBoard
 from reversi_ex.ai.ex_core import NativeExCore
-from reversi_ex.ai.profiles import ex_evaluation_asset, resolve_profile, set_ex_experiment
+from reversi_ex.ai.profiles import ex_evaluation_asset, python_ex_profile, resolve_profile, set_ex_experiment
 from reversi_ex.ai.result import CandidateRange
 from reversi_ex.ai.runtime import SearchKind, SearchRequest, SearchRuntime
 from reversi_ex.ai.search import SearchExperiment, SearchMetrics, search_ex
@@ -84,6 +85,47 @@ class GenericNativeCoreTests(unittest.TestCase):
             check=True, timeout=60)
         cls.library = library
         cls.core = NativeExCore(library)
+
+    def test_default_upper_profiles_use_native_midgame_for_both_candidate_ranges(self):
+        self.assertTrue(self.core.has_midgame)
+        position = initial_position(Mode.CORNER_WALLS, 7, 9, victory=Victory.LEAST)
+        for level in ("very_hard", "master"):
+            profile = resolve_profile("ex", level)
+            reference = search_ex(position, python_ex_profile(profile), fixed_depth=3)
+            with patch.dict(os.environ, {"REVERSI_EX_NATIVE_CORE": str(self.library)}):
+                for scope in CandidateRange:
+                    candidate = search_ex(position, profile, fixed_depth=3, candidate_range=scope)
+                    self.assertEqual(candidate.backend, f"ex-native-{self.core.variant}-v2")
+                    self.assertEqual((candidate.score, candidate.scoring_id), (reference.score, "ex_pt_v6_least"))
+                    self.assertEqual(candidate.legal_count, len(legal_moves(position)))
+                    if scope is CandidateRange.ALL_CANDIDATES:
+                        self.assertEqual({item.move: item.score for item in candidate.candidates},
+                                         {item.move: item.score for item in reference.candidates})
+                    self.assertEqual(candidate.asset_id, ex_evaluation_asset(profile))
+
+    def test_missing_midgame_core_uses_separate_python_fallback_scale(self):
+        with patch("reversi_ex.ai.native_search.available_core", return_value=None):
+            result = search_ex(initial_position(), resolve_profile("ex", "very_hard"), fixed_depth=1)
+        self.assertEqual((result.backend, result.scoring_id, result.asset_id),
+                         ("ex-python-fallback", "ex_pt_v3_most", "ex-v3-geometry-1"))
+
+    def test_native_midgame_cancels_between_completed_checkpoints(self):
+        cancelled = Event()
+        depths = []
+
+        def receive(_when, snapshot):
+            depths.append(snapshot.depth)
+            cancelled.set()
+
+        start = monotonic()
+        status = self.core.search_midgame(
+            initial_position(), deadline=start + 3, depth_limit=30, all_candidates=True,
+            on_snapshot=receive, cancelled=cancelled.is_set,
+        )
+        self.assertEqual(status, "cancelled")
+        self.assertEqual(depths, list(range(1, len(depths) + 1)))
+        self.assertGreater(len(depths), 0)
+        self.assertLess(monotonic() - start, 1.5)
 
     def assert_rule_parity(self, position):
         topology = position.topology
@@ -185,7 +227,7 @@ class GenericNativeCoreTests(unittest.TestCase):
                     expected = self.core.solve_exact(position, budget_ms=500)
                     best = search_ex(position, profile, candidate_range=CandidateRange.BEST_MOVE)
                     self.assertEqual((best.backend, best.score, best.value_kind),
-                                     ("ex-native-generic-v1", expected.score, "exact_disc_difference"))
+                                     (expected.backend, expected.score, "exact_disc_difference"))
                     self.assertEqual(best.asset_id, ex_evaluation_asset(profile))
                     self.assertEqual(best.passed, Cell.WHITE if side is Cell.WHITE else None)
                     self.assertEqual(best.candidates[0].pv, tuple(move for move in expected.pv if move is not None))
@@ -197,7 +239,7 @@ class GenericNativeCoreTests(unittest.TestCase):
 
     def test_bad_or_missing_native_proofs_keep_python_results_and_checkpoints(self):
         position = _position(("#BW.#BW.", "########", "########", "########"))
-        profile = resolve_profile("ex", "very_hard")
+        profile = python_ex_profile(resolve_profile("ex", "very_hard"))
         experiment = SearchExperiment(native_exact=True)
         purpose = CandidateRange.BEST_MOVE
         valid = self.core.solve_exact(position, budget_ms=500)
@@ -235,7 +277,7 @@ class GenericNativeCoreTests(unittest.TestCase):
             runtime = SearchRuntime()
             try:
                 for kind, scope, backend in (
-                    (SearchKind.GAME, CandidateRange.BEST_MOVE, "ex-native-generic-v1"),
+                    (SearchKind.GAME, CandidateRange.BEST_MOVE, expected.backend),
                     (SearchKind.ANALYSIS, CandidateRange.ALL_CANDIDATES, "ex-python"),
                 ):
                     request = SearchRequest(kind, "native-scope", 0, 0, position, profile, 0, Cell.WHITE)

@@ -1,18 +1,22 @@
 """Headless EX check for the Windows freeze and its source snapshot."""
 
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic, sleep
 
-from ..domain import Position, Victory
+from ..domain import Mode, Position, Victory, initial_position
 from ..storage.json_files import write_json
 from ..storage.legacy_board import parse_legacy_board
 from .ex_core import available_core
-from .profiles import DifficultyId, EngineId, EngineProfile, ex_evaluation_asset, resolve_profile, set_ex_experiment
+from .profiles import (
+    DifficultyId, EngineId, EngineProfile, ex_evaluation_asset, python_ex_profile, resolve_profile,
+    set_ex_experiment, set_native_ex,
+)
 from .result import CandidateRange, EngineResult
 from .runtime import SearchKind, SearchRequest, SearchRuntime
 
 
-def _verify_request(
+def _request(
     runtime: SearchRuntime, position: Position, profile: EngineProfile, kind: SearchKind,
 ) -> EngineResult:
     request = SearchRequest(kind, "distribution", 0, 0, position, profile, 0, position.side_to_move)
@@ -24,7 +28,13 @@ def _verify_request(
     if reply is None or reply.result is None:
         raise RuntimeError(f"No EX result for {kind.name}: {reply!r}")
 
-    result = reply.result
+    return reply.result
+
+
+def _verify_request(
+    runtime: SearchRuntime, position: Position, profile: EngineProfile, kind: SearchKind,
+) -> EngineResult:
+    result = _request(runtime, position, profile, kind)
     game = kind is SearchKind.GAME
     scope = CandidateRange.BEST_MOVE if game else CandidateRange.ALL_CANDIDATES
     if (result.candidate_range != scope or result.legal_count != 3
@@ -36,7 +46,7 @@ def _verify_request(
 
 def write_ex_verification(path: Path) -> None:
     profiles = {difficulty: resolve_profile(EngineId.EX, difficulty) for difficulty in DifficultyId}
-    profile = profiles[DifficultyId.VERY_HARD]
+    profile = python_ex_profile(profiles[DifficultyId.VERY_HARD])
     # This edited 7×9 least-discs board has five empties and three black moves.
     # The independent terminal margins are 0, 0 and -4.
     position = parse_legacy_board(
@@ -58,6 +68,7 @@ def write_ex_verification(path: Path) -> None:
     runtime = SearchRuntime()
     checks = {}
     backends = {}
+    native_midgame = None
     try:
         for kind in (SearchKind.GAME, SearchKind.ANALYSIS):
             result = _verify_request(runtime, position, profile, kind)
@@ -71,6 +82,19 @@ def write_ex_verification(path: Path) -> None:
             if trial.asset_id != asset_id or trial.backend != expected_backend:
                 raise RuntimeError(f"Unexpected EX experimental backend or evaluation asset: {trial!r}")
             backends[kind.name.lower()] = trial.backend
+        if core is not None and core.has_midgame:
+            opening = initial_position(Mode.CORNER_WALLS, 7, 9, victory=Victory.LEAST)
+            profile_v6 = replace(set_native_ex(profile), level=3)
+            expected_backend = f"ex-native-{core.variant}-v2"
+            native_midgame = {"asset_id": ex_evaluation_asset(profile_v6), "backend": expected_backend}
+            for kind in (SearchKind.GAME, SearchKind.ANALYSIS):
+                score = _request(runtime, opening, profile_v6, kind)
+                expected_count = 1 if kind is SearchKind.GAME else 4
+                if (score.backend != expected_backend or score.asset_id != native_midgame["asset_id"]
+                        or score.scoring_id != "ex_pt_v6_least" or score.depth != 3 or score.score != 109
+                        or len(score.candidates) != expected_count):
+                    raise RuntimeError(f"Unexpected native EX middle-game result: {score!r}")
+                native_midgame[kind.name.lower()] = {"depth": 3, "score": 109, "candidates": expected_count}
     finally:
         runtime.close()
         if not runtime.wait_closed(4):
@@ -83,4 +107,5 @@ def write_ex_verification(path: Path) -> None:
         "checks": checks,
         "experimental": {"engine_version": experimental.engine_version, "asset_id": asset_id, "backends": backends},
         "native_core": native,
+        "native_midgame": native_midgame,
     })

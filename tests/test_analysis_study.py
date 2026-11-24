@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from reversi_ex.ai.native import NativeResult
-from reversi_ex.ai.profiles import ex_evaluation_asset, legacy_ex_profile, resolve_profile
+from reversi_ex.ai.profiles import EX_ENGINE_VERSION, ex_evaluation_asset, legacy_ex_profile, resolve_profile
 from reversi_ex.ai.result import Candidate, CandidateRange, EngineResult, ExCandidate
 from reversi_ex.ai.runtime import RULES_ID, SearchKind, SearchReply
 from reversi_ex.analysis import StudyAnalysis
@@ -462,7 +462,7 @@ class StudyAnalysisTest(unittest.TestCase):
         self.assertTrue(self.analysis.start_current())
         request = self.runtime.submitted[-1]
         self.assertEqual((request.profile.budget_ms, request.profile.engine_version, request.candidate_range),
-                         (1745, resolve_profile("ex", "very_hard").engine_version, CandidateRange.ALL_CANDIDATES))
+                         (1745, EX_ENGINE_VERSION, CandidateRange.ALL_CANDIDATES))
         upgraded = replace(result, candidate_range=CandidateRange.ALL_CANDIDATES,
                            legal_count=len(result.candidates), scoring_id="ex_pt_v3_most",
                            asset_id=ex_evaluation_asset(request.profile))

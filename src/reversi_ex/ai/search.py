@@ -13,7 +13,7 @@ from .evaluation import Evaluation
 from .profiles import (
     EX_ENGINE_VERSION, EX_ENGINE_VERSIONS, EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION,
     DifficultyId, EngineId, EngineProfile,
-    ex_evaluation_version, resolve_profile,
+    ex_evaluation_version, python_ex_profile,
 )
 from .result import EX_POINT_LIMIT, Candidate, CandidateRange, EngineResult, ExCandidate
 
@@ -894,8 +894,7 @@ def search_ex(
         if result is not None:
             return result
     if native_profile:
-        standard = resolve_profile(EngineId.EX, profile.difficulty_id)
-        profile = replace(standard, budget_ms=profile.budget_ms, engine_version=EX_ENGINE_VERSION)
+        profile = python_ex_profile(profile)
     experimental_profile = profile.engine_version == EX_EXPERIMENTAL_VERSION
     if experimental_profile and experiment is None:
         experiment = _EXPERIMENTAL_PRESET
@@ -922,7 +921,7 @@ def search_ex(
         first = board.geometry.coordinates(next(search.ordered(moves)).bit_length() - 1)
         search.eval = Evaluation(board, position.victory, version, moves, opposing, check_stop=search.check_stop)
         empties = (board.empty & search.eval.active).bit_count()
-        preset = resolve_profile(profile.engine_id, profile.difficulty_id)
+        preset = python_ex_profile(profile)
         adaptive = (
             fixed_depth is None and profile.engine_version in (EX_ENGINE_VERSION, EX_EXPERIMENTAL_VERSION)
             and profile.difficulty_id in _UPPER and profile.level == preset.level
