@@ -8,8 +8,8 @@ from typing import NamedTuple
 
 from ..domain.board import Cell, Color, Coordinate, Position, Victory, opponent
 from ..domain.rules import iter_legal_moves
-from .bitboard import BitBoard
-from .evaluation import WEIGHTS_ID, Evaluation
+from .bitboard import BitBoard, Geometry
+from .evaluation import Evaluation
 from .profiles import (
     EX_ENGINE_VERSION, EX_ENGINE_VERSIONS, DifficultyId, EngineId, EngineProfile, ex_evaluation_version,
     resolve_profile,
@@ -39,6 +39,8 @@ class SearchMetrics:
     aspiration_attempts: int = 0
     aspiration_fail_low: int = 0
     aspiration_fail_high: int = 0
+    endgame_nodes: int = 0
+    endgame_stable_cutoffs: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +52,7 @@ class SearchExperiment:
     depth_preferred_tt: bool = False
     aspiration_window: bool = False
     budget_depth: bool = False
+    endgame_solver: bool = False
 
     def __post_init__(self) -> None:
         if self.table_bytes is not None and not 0 <= self.table_bytes <= 128 * 1024 * 1024:
@@ -176,6 +179,25 @@ def _bits(bits: int) -> Iterator[int]:
         bits ^= bit
 
 
+def _odd_empty_regions(geometry: Geometry, empty: int, check_stop: Callable[[], None]) -> int:
+    """Use odd orthogonally connected regions as ordering hints only."""
+    odd = 0
+    horizontal, reverse_horizontal, vertical, reverse_vertical = geometry.directions[:4]
+    while empty:
+        check_stop()
+        region = frontier = empty & -empty
+        empty ^= frontier
+        while frontier:
+            neighbors = (horizontal.advance(frontier) | reverse_horizontal.advance(frontier)
+                         | vertical.advance(frontier) | reverse_vertical.advance(frontier))
+            frontier = neighbors & empty
+            region |= frontier
+            empty ^= frontier
+        if region.bit_count() % 2:
+            odd |= region
+    return odd
+
+
 class _Search:
     def __init__(
         self, position: Position, deadline: float, cancelled: Callable[[], bool] | None,
@@ -189,6 +211,10 @@ class _Search:
         self.wdl = False
         self.nodes = 0
         self.tt_cutoffs = 0
+        self.endgame_nodes = self.endgame_stable_cutoffs = 0
+        self.endgame_odd: int | None = None
+        self.endgame_capacity = 0
+        self.descend = self.negamax
         self.board = BitBoard(position, check_stop=self.check_stop)
         capacity = _TABLE_BOARD_BYTES
         default_limit = _TABLE_LIMIT
@@ -226,14 +252,19 @@ class _Search:
     def _table_stats(self) -> tuple[int, int, int, int]:
         return (self.table.hits, self.table.replacements, self.table.used, self.table.memory_bytes())
 
-    def set_scale(self, wdl: bool, collect_metrics: bool) -> None:
-        if self.wdl == wdl:
+    def set_scale(self, wdl: bool, collect_metrics: bool, *, endgame: bool = False) -> None:
+        if self.wdl == wdl and (self.endgame_odd is not None) == endgame:
             return
+        empty = self.board.empty & self.eval.active
+        odd = _odd_empty_regions(self.board.geometry, empty, self.check_stop) if endgame else None
         if collect_metrics:
             a, b, c, d = self.previous_tables
             hits, replacements, used, memory = self._table_stats()
             self.previous_tables = a + hits, b + replacements, max(c, used), max(d, memory)
         self.wdl = wdl
+        self.endgame_odd = odd
+        self.endgame_capacity = self.board.black_count + self.board.white_count + empty.bit_count()
+        self.descend = self.solve_endgame if endgame else self.negamax
         self.table = _Table(self.limit, self.depth_preferred)
         if self.history is not None:
             self.history.clear()
@@ -245,6 +276,8 @@ class _Search:
         metrics.tt_hits, metrics.tt_replacements = a + hits, b + replacements
         metrics.tt_entries, metrics.tt_bytes = max(c, used), max(d, memory)
         metrics.tt_cutoffs = self.tt_cutoffs
+        metrics.endgame_nodes = self.endgame_nodes
+        metrics.endgame_stable_cutoffs = self.endgame_stable_cutoffs
 
     def ordered(self, moves: int, first: int = 0) -> Iterator[int]:
         first &= moves
@@ -315,7 +348,7 @@ class _Search:
         board = self.board
         undo = board.make(side, move, board.flips(side, move))
         try:
-            line = self.negamax(other, depth - 1, -beta, -alpha)
+            line = self.descend(other, depth - 1, -beta, -alpha)
         finally:
             board.unmake(undo)
         return _Line(-line.utility, _Variation(move.bit_length() - 1, line.pv),
@@ -346,14 +379,7 @@ class _Search:
             if other_moves:
                 line = self.negamax(other, depth, -beta, -alpha, other_moves)
                 return line._replace(utility=-line.utility)
-            utility = self.disc_difference(side)
-            if self.victory is Victory.LEAST:
-                utility = -utility
-            if self.wdl:
-                utility = (utility > 0) - (utility < 0)
-            elif utility:
-                utility += _WIN_VALUE if utility > 0 else -_WIN_VALUE
-            return _Line(utility, None, True, True, True)
+            return self.terminal_line(self.disc_difference(side))
         if not depth:
             return _Line(self.eval.score(side, moves, board.legal(other)), None, False, False, True)
 
@@ -385,6 +411,110 @@ class _Search:
             ))
         return best._replace(solved=solved) if solved != best.solved else best
 
+    def terminal_utility(self, difference: int) -> int:
+        utility = -difference if self.victory is Victory.LEAST else difference
+        if self.wdl:
+            return (utility > 0) - (utility < 0)
+        return utility if not utility else utility + (_WIN_VALUE if utility > 0 else -_WIN_VALUE)
+
+    def terminal_line(self, difference: int, pv: _Variation | None = None) -> _Line:
+        return _Line(self.terminal_utility(difference), pv, True, True, True)
+
+    def ordered_endgame(self, moves: int, first: int) -> Iterator[int]:
+        first &= moves
+        if first:
+            yield first
+        moves ^= first
+        anchors = moves & self.board.geometry.anchors
+        if self.victory is Victory.MOST:
+            yield from _bits(anchors)
+        moves ^= anchors
+        odd = moves & (self.endgame_odd or 0)
+        yield from _bits(odd)
+        yield from _bits(moves ^ odd)
+        if self.victory is Victory.LEAST:
+            yield from _bits(anchors)
+
+    def last_square(self, side: Color, other: Color) -> _Line:
+        board = self.board
+        empty = board.empty & self.eval.active
+        difference = self.disc_difference(side)
+        own_take = board.flips(side, empty).bit_count()
+        if own_take:
+            return self.terminal_line(difference + 2 * own_take + 1, _Variation(empty.bit_length() - 1, None))
+        other_take = board.flips(other, empty).bit_count()
+        if other_take:
+            return self.terminal_line(difference - 2 * other_take - 1, _Variation(empty.bit_length() - 1, None))
+        return self.terminal_line(difference)
+
+    def stable_cutoff(self, side: Color, alpha: int, beta: int) -> int | None:
+        own, theirs = self.board.discs(side)
+        anchors = self.board.geometry.anchors
+        minimum = 2 * (own & anchors).bit_count() - self.endgame_capacity
+        maximum = self.endgame_capacity - 2 * (theirs & anchors).bit_count()
+        if self.victory is Victory.LEAST:
+            minimum, maximum = maximum, minimum
+        lower, upper = self.terminal_utility(minimum), self.terminal_utility(maximum)
+        if lower >= beta:
+            return lower
+        return upper if upper <= alpha else None
+
+    def solve_endgame(
+        self, side: Color, depth: int, alpha: int, beta: int, moves: int | None = None,
+    ) -> _Line:
+        self.check_stop()
+        self.nodes += 1
+        self.endgame_nodes += 1
+        if depth == 0:
+            return self.terminal_line(self.disc_difference(side))
+        other = opponent(side)
+        if depth == 1:
+            return self.last_square(side, other)
+
+        board = self.board
+        key = board.key(side) if self.table.buckets else None
+        entry = self.table.get(key) if key is not None else None
+        scout = beta - alpha == 1
+        if (entry is not None and entry.depth == depth and scout
+                and (entry.bound == "exact" or entry.bound == "lower" and entry.utility >= beta
+                     or entry.bound == "upper" and entry.utility <= alpha)):
+            self.tt_cutoffs += 1
+            return _Line(entry.utility, _Variation(entry.square, None), True, True, False)
+
+        if moves is None:
+            moves = board.legal(side)
+        if not moves:
+            replies = board.legal(other)
+            if replies:
+                line = self.solve_endgame(other, depth, -beta, -alpha, replies)
+                return line._replace(utility=-line.utility)
+            return self.terminal_line(self.disc_difference(side))
+
+        if scout and depth >= 4 and self.board.geometry.anchors.bit_count() >= 8:
+            limit = self.stable_cutoff(side, alpha, beta)
+            if limit is not None:
+                self.endgame_stable_cutoffs += 1
+                return _Line(limit, _Variation((moves & -moves).bit_length() - 1, None), True, True, False)
+
+        original_alpha = alpha
+        best = _Line(-_INFINITY, None, True, True, True)
+        first = 1 << entry.square if entry is not None else 0
+        for move in self.ordered_endgame(moves, first):
+            if depth <= 4:
+                line = self.play(move, side, other, depth, alpha, beta)
+            else:
+                line = self.pvs(move, side, other, depth, alpha, beta, best.pv is None)
+            if line.utility > best.utility:
+                best = line
+            alpha = max(alpha, best.utility)
+            if alpha >= beta:
+                break
+        if key is not None:
+            assert best.pv is not None
+            self.table.put(_Entry(key, depth, best.utility, best.pv.square, _bound(best.utility, original_alpha, beta),
+                                  True, True, self.table.generation))
+        return best
+
     def pvs(
         self, move: int, side: Color, other: Color, depth: int, alpha: int, beta: int, first: bool,
     ) -> _Line:
@@ -401,7 +531,10 @@ class _Search:
         window: tuple[int, int] | None = None,
     ) -> tuple[list[_Line], tuple[int, ...], bool]:
         self.table.generation += 1
-        order = previous or tuple(self.ordered(moves))
+        if self.endgame_odd is not None:
+            order = tuple(self.ordered_endgame(moves, previous[0] if previous else 0))
+        else:
+            order = previous or tuple(self.ordered(moves))
         lines = []
         alpha, beta = (-_INFINITY, _INFINITY) if window is None else window
         best_move = candidate_range is CandidateRange.BEST_MOVE
@@ -500,7 +633,7 @@ def _iteration_result(
     return EngineResult(
         candidates, kind, position.side_to_move, scoring, "search", status, depth,
         score=score, passed=passed, bound=bound, completeness=completeness,
-        asset_id=WEIGHTS_ID if search.version == 3 else "builtin",
+        asset_id=search.eval.asset_id,
         candidate_range=candidate_range, legal_count=legal_count, pv_complete=best.pv_complete,
     )
 
@@ -622,6 +755,7 @@ def search_ex(
             experiment is not None and experiment.aspiration_window and scoring_id is None
             and candidate_range is CandidateRange.BEST_MOVE and 2 <= legal_count <= 64
         )
+        use_endgame = experiment is not None and experiment.endgame_solver
         master = profile.difficulty_id is DifficultyId.MASTER
         depth, previous, previous_nodes = 1, (), 0
         previous_estimate, estimate_delta = None, 0
@@ -632,7 +766,6 @@ def search_ex(
         while depth <= cap or next_scale is not None:
             exact_attempt = next_scale is not None
             current_depth = empties if exact_attempt else depth
-            search.set_scale(next_scale == _WDL_SCORING, metrics is not None)
             iteration_start, before_nodes = monotonic(), search.nodes
             # A forecast can underestimate the cost on a wider endgame.
             # Preserve most of the budget for iterative deepening unless a
@@ -647,6 +780,8 @@ def search_ex(
                     and 4 <= current_depth < empties):
                 window = _aspiration_window(previous_estimate, estimate_delta)
             try:
+                search.set_scale(next_scale == _WDL_SCORING, metrics is not None,
+                                 endgame=use_endgame and current_depth == empties)
                 lines, previous, solved = search.root_iteration(
                     moves, side, other, current_depth, candidate_range, previous, window, metrics,
                 )

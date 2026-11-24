@@ -1,10 +1,15 @@
 from dataclasses import replace
 from random import Random
 from unittest import TestCase
+from unittest.mock import patch
 
+from reversi_ex.ai import _learned_v4
 from reversi_ex.ai.bitboard import BitBoard, bit_indices
-from reversi_ex.ai.evaluation import Evaluation, V4_FEATURE_NAMES, V4_WEIGHTS_ID, _min_flips, stable_stones
+from reversi_ex.ai.evaluation import Evaluation, V4_FEATURE_NAMES, V4_WEIGHTS_ID, _learned_v4 as load_weights
+from reversi_ex.ai.evaluation import _min_flips, stable_stones
+from reversi_ex.ai.profiles import resolve_profile
 from reversi_ex.ai.result import EX_POINT_LIMIT
+from reversi_ex.ai.search import search_ex
 from reversi_ex.domain import Cell, Victory, apply_move, initial_position, legal_moves, resolve_turn
 from reversi_ex.domain.board import opponent
 from reversi_ex.storage.legacy_board import parse_legacy_board
@@ -215,3 +220,22 @@ class ExEvaluationTest(TestCase):
             self.assertEqual(closed_vector[2:], open_vector[2:])
             self.assertGreater(closed_vector[1], 0)
             self.assertEqual(open_vector[1], 0)
+
+    def test_learned_v4_reports_verified_asset_and_a_distinct_scale(self):
+        profile = resolve_profile("ex", "very_hard")
+        self.assertNotEqual(search_ex(initial_position(), profile, fixed_depth=2).asset_id,
+                            f"sha256:{_learned_v4.SHA256}")
+        for victory in Victory:
+            position = initial_position(victory=victory)
+            learned, black, white = _evaluation(position, 5)
+            self.assertEqual(learned.score(Cell.BLACK, black, white), -learned.score(Cell.WHITE, white, black))
+            result = search_ex(position, profile, fixed_depth=2, evaluation_version=5)
+            self.assertEqual(result.asset_id, f"sha256:{_learned_v4.SHA256}")
+            self.assertEqual(result.scoring_id, f"ex_pt_v5_{victory.value}")
+
+    def test_corrupt_learned_asset_is_reported_instead_of_silently_replaced(self):
+        load_weights.cache_clear()
+        self.addCleanup(load_weights.cache_clear)
+        with patch.object(_learned_v4, "PAYLOAD", _learned_v4.PAYLOAD + b" "):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                _evaluation(initial_position(), 5)

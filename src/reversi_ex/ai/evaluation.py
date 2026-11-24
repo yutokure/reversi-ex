@@ -1,6 +1,9 @@
 """Versioned EX heuristics over the common search board."""
 
 from collections.abc import Callable
+from functools import cache
+from hashlib import sha256
+import json
 from math import isqrt
 
 from ..domain.board import DIRECTIONS, Cell, Color, Victory, opponent
@@ -27,6 +30,34 @@ V4_COEFFICIENTS = {
     Victory.MOST: (470, 1150, 680, 140, -430, 820, 410, -160, -310, 130),
     Victory.LEAST: (-980, -1100, 180, 275, 0, 520, 140, 90),
 }
+
+
+@cache
+def _learned_v4() -> tuple[str, dict[Victory, dict[str, tuple[int, ...]]]]:
+    """Open and validate the opt-in asset once in each worker."""
+    try:
+        from ._learned_v4 import PAYLOAD, SHA256
+    except ImportError as exc:
+        raise ValueError("The learned EX v4 evaluation asset is missing.") from exc
+    digest = sha256(PAYLOAD).hexdigest()
+    if digest != SHA256:
+        raise ValueError("The learned EX v4 evaluation asset failed its SHA-256 check.")
+    asset = json.loads(PAYLOAD)
+    schema = {rule.value: list(features) for rule, features in V4_FEATURE_NAMES.items()}
+    if asset.get("version") != 5 or asset.get("feature_schema") != schema:
+        raise ValueError("The learned EX v4 evaluation asset has an incompatible feature schema.")
+    weights = {}
+    valid_keys = {"all", "0", "1", "2", "0:open", "1:open", "2:open", "0:walls", "1:walls", "2:walls"}
+    for rule in Victory:
+        scopes = asset["weights"].get(rule.value, {})
+        if "all" not in scopes or set(scopes) - valid_keys or any(
+            not isinstance(row, list) or len(row) != len(schema[rule.value])
+            or any(type(weight) is not int or abs(weight) > 8192 for weight in row)
+            for row in scopes.values()
+        ):
+            raise ValueError(f"The learned EX v4 evaluation asset has invalid weights for {rule}.")
+        weights[rule] = {scope: tuple(row) for scope, row in scopes.items()}
+    return f"sha256:{digest}", weights
 
 
 def stable_stones(
@@ -102,7 +133,7 @@ class Evaluation:
     __slots__ = (
         "board", "victory", "version", "scoring_id", "active", "capacity",
         "disc_capacity", "frozen_margin_black", "stable_capacity", "late_scale", "check_stop",
-        "_components", "_fixed_margin_black", "_material_scale",
+        "_components", "_fixed_margin_black", "_material_scale", "_asset_id", "_learned_weights", "_terrain",
     )
 
     def __init__(
@@ -110,7 +141,7 @@ class Evaluation:
         root_legal_black: int, root_legal_white: int,
         *, check_stop: Callable[[], None] | None = None,
     ) -> None:
-        if version not in (1, 2, 3, 4):
+        if version not in (1, 2, 3, 4, 5):
             raise ValueError("Unknown EX evaluation version.")
         self.board = board
         self.victory = victory
@@ -126,24 +157,38 @@ class Evaluation:
         self.stable_capacity = 4 + root_scale
         self.late_scale = max(8, root_scale)
         self.check_stop = check_stop
-        if version == 4:
+        if version >= 4:
             self._components = tuple(
                 (component, component.bit_count()) for component in board.geometry.components
                 if component & self.active
             )
             self._fixed_margin_black = frozen_black - frozen_white
             self._material_scale = 8 * isqrt(self.disc_capacity)
+        if version == 5:
+            self._asset_id, weights = _learned_v4()
+            self._learned_weights = weights[victory]
+            geometry = board.geometry
+            self._terrain = "open" if geometry.playable.bit_count() == geometry.width * geometry.height else "walls"
 
     @property
     def asset_id(self) -> str:
+        if self.version == 5:
+            return self._asset_id
         if self.version == 4:
             return V4_WEIGHTS_ID
         return WEIGHTS_ID if self.version == 3 else "builtin"
 
     def score(self, side: Color, own_moves: int, other_moves: int) -> int:
-        if self.version == 4:
-            features = self._v4_features(side, own_moves, other_moves, include_stability=self.victory is Victory.MOST)
-            weighted = sum(weight * feature for weight, feature in zip(V4_COEFFICIENTS[self.victory], features))
+        if self.version >= 4:
+            weights = V4_COEFFICIENTS[self.victory]
+            if self.version == 5:
+                phase = str(min(2, 3 * (self.capacity - (self.active & self.board.empty).bit_count())
+                                // max(1, self.capacity)))
+                scopes = self._learned_weights
+                weights = scopes.get(f"{phase}:{self._terrain}", scopes.get(phase, scopes["all"]))
+            stability = self.victory is Victory.MOST or bool(weights[4])
+            features = self._v4_features(side, own_moves, other_moves, include_stability=stability)
+            weighted = sum(weight * feature for weight, feature in zip(weights, features))
             value = _normalized(weighted, V4_FEATURE_SCALE, 1)
             return max(-EX_POINT_LIMIT, min(EX_POINT_LIMIT, value))
 
@@ -199,7 +244,7 @@ class Evaluation:
 
     def feature_vector(self, side: Color, own_moves: int, other_moves: int) -> tuple[int, ...]:
         """Return signed v4 features in rule-specific, stable column order."""
-        if self.version != 4:
+        if self.version < 4:
             raise ValueError("Feature vectors require EX evaluation v4.")
         return self._v4_features(side, own_moves, other_moves, include_stability=True)
 

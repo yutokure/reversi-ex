@@ -153,3 +153,69 @@ class NextSearchTests(unittest.TestCase):
               patch("reversi_ex.ai.search.monotonic", side_effect=lambda: clock)):
             result = search_ex(position, profile, on_checkpoint=publish, experiment=SearchExperiment(budget_depth=True))
         self.assertEqual((result.status, result.depth), ("timeout", 13))
+
+    def test_dedicated_endgame_handles_passes_and_inactive_empty_regions(self):
+        terrain = "#BW.#BW.##W..#".ljust(64, "#") + ("\n" + "#" * 64) * 63
+        profile = resolve_profile("ex", "very_hard")
+        for victory in Victory:
+            for turn in (Cell.BLACK, Cell.WHITE):
+                position = parse_legacy_board(terrain, victory=victory, side_to_move=turn)
+                utilities = exact_moves(position)
+                sign = (-1 if victory is Victory.LEAST else 1) * (-1 if turn is Cell.WHITE else 1)
+                for scoring in ("actual_discs", "wdl"):
+                    with self.subTest(victory=victory, turn=turn, scoring=scoring):
+                        metrics = SearchMetrics()
+                        result = search_ex(
+                            position, profile, scoring_id=scoring, metrics=metrics,
+                            experiment=SearchExperiment(endgame_solver=True),
+                        )
+                        if scoring == "wdl":
+                            turn_sign = -1 if turn is Cell.WHITE else 1
+                            scores = {move: turn_sign * ((value > 0) - (value < 0))
+                                      for move, value in utilities.items()}
+                        else:
+                            scores = {move: sign * value for move, value in utilities.items()}
+                        self.assertEqual((result.scoring_id, result.completeness), (scoring, "exact"))
+                        self.assertEqual(result.passed, Cell.WHITE if turn is Cell.WHITE else None)
+                        self.assertEqual({candidate.move: candidate.score for candidate in result.candidates}, scores)
+                        self.assertGreater(metrics.endgame_nodes, 0)
+                        for candidate in result.candidates:
+                            board = position
+                            for move in candidate.pv:
+                                board = apply_move(resolve_turn(board).position, move)[0]
+                            self.assertIsNotNone(resolve_turn(board).result)
+
+    def test_dedicated_endgame_matches_the_independent_full_candidate_reference(self):
+        fixture = Path(__file__).parent / "fixtures" / "exai" / "standard-9-empty.json"
+        rows = loads(fixture.read_text())["rows"]
+        for victory in Victory:
+            position = parse_legacy_board("\n".join(rows), side_to_move=Cell.WHITE, victory=victory)
+            utilities = exact_moves(position)
+            sign = -1 if victory is Victory.LEAST else 1
+            for limit in (0, 1, None):
+                with self.subTest(victory=victory, limit=limit):
+                    result = search_ex(
+                        position, resolve_profile("ex", "very_hard"),
+                        scoring_id="actual_discs", table_limit=limit,
+                        experiment=SearchExperiment(endgame_solver=True),
+                    )
+                    self.assertEqual((result.value_kind, result.score, result.completeness),
+                                     ("exact_disc_difference", sign * max(utilities.values()), "exact"))
+                    self.assertEqual({candidate.move: candidate.score for candidate in result.candidates},
+                                     {move: sign * value for move, value in utilities.items()})
+
+    def test_anchor_stability_can_cut_wdl_scouts_with_disconnected_regions(self):
+        rows = ["#BW." * 5 + "#WB." * 4, "#" * 64, "#B" * 31, "#" * 64]
+        text = "\n".join(row.ljust(64, "#") for row in rows)
+        profile = resolve_profile("ex", "very_hard")
+        for victory in Victory:
+            with self.subTest(victory=victory):
+                board = parse_legacy_board(text, victory=victory)
+                metrics = SearchMetrics()
+                result = search_ex(
+                    board, profile, scoring_id="wdl", metrics=metrics, candidate_range=CandidateRange.BEST_MOVE,
+                    experiment=SearchExperiment(endgame_solver=True),
+                )
+                self.assertEqual((result.value_kind, result.completeness), ("win_draw_loss", "exact"))
+                self.assertEqual(result.score, 1 if victory is Victory.MOST else -1)
+                self.assertGreater(metrics.endgame_stable_cutoffs, 0)
