@@ -83,7 +83,8 @@ class EditorField:
 
     def draw(self, surface: pygame.Surface, skin: Skin, bounds: pygame.Rect, *, focused: bool) -> None:
         if self.label:
-            skin.text(surface, self.label, (bounds.x, bounds.y - 19), size=15, color=palette.TEXT_MUTED)
+            label_y = bounds.y - skin.font(15, False).get_height() - 3
+            skin.text(surface, self.label, (bounds.x, label_y), size=15, color=palette.TEXT_MUTED)
         pygame.draw.rect(surface, palette.CONTROL_HOVER if focused and self.selected else palette.CONTROL,
                          bounds, border_radius=6)
         pygame.draw.rect(surface, palette.ACCENT if focused else palette.EDGE, bounds,
