@@ -135,3 +135,26 @@ ZIP、展開先、対応ソース、全258ファイルのマニフェストを�
 4. EXが思考中の状態で閉じ、子プロセスが終了することを確認する。
 
 候補配布ジョブはステップ記録がない状態で失敗した。Windows実機の実行・操作結果は未検証。 [候補Actions](https://github.com/yutokure/reversi-ex/actions/runs/45410969845)
+
+## EXR07 配布候補と実機確認
+
+EX v6のGeneric単体・AVX2同梱の候補は、`265e554ffe394da68fbc49eb7b06acbef114757e` から、Windows x64用CPython 3.13.7とPyInstaller 6.22.3をWine 10で実行して作成した。MinGWでビルドしたGeneric DLLは両方に入り、対応OS・CPUでのみ同梱AVX2 DLLを選ぶ。配布の `package-manifest.json` にはコンパイルしたソース、各DLL、評価資産と実行照合を記録する。ビルドの自己点検はソース・凍結版から実際のワーカーを起動して、壁付き7×9の少数勝利で固定深さの最善手と全候補、確定石差を照合する。両構成でソースと凍結版の報告が一致し、GenericとAVX2の評価・候補も一致した。
+
+| ローカルの候補ZIP | ファイル数 | サイズ | SHA-256 |
+| --- | ---: | ---: | --- |
+| `dist/EXR07-265e554-Generic-日本語/ReversiEX-windows-x64.zip` | 258 | 94,994,088 bytes | `31e924ef5cbd1720643edfab750961455d2a9490fe472058d3ef935b39827614` |
+| `dist/EXR07-265e554-AVX2-日本語/ReversiEX-windows-x64.zip` | 260 | 96,945,743 bytes | `63ed38638ebd20b98f0951eef2b4d40ccedf1304481c79766bbaf81cfae2bff7` |
+
+Wine上のWindows用Pythonで、同梱したGeneric／AVX2 DLLは各14件成功。AVX2同梱の凍結版は実画面8件に成功し、Very HardとMasterの着手記録で `ex-native-avx2-v2` を確認した。Generic単体ではEX Normal／Very Hard／Master、Egaroucid Very Hardの応手を確認し、Very HardとMasterの記録は `ex-native-generic-v2` だった。両版入りの画面でダンジョン生成、研究の準備中・探索中の停止と再開、終了時の子回収を確認した。停止後に深さ16の完了結果が残った。
+
+Wineで旧版の初回Egaroucid対局を計測し、二つの遅延を観測した。既定の音量ではホストの音声初期化が着手保存前に約8秒を占め、同じ遅延はEX Normalにも出た。一時設定で音量0にすると黒の保存0.065秒、ブリッジ起動0.090秒、探索側の起動観測5.936秒、白の応手保存6.069秒だった。Egaroucidの初期化は着手後の探索と別に計測した。AVX2能力照会の子プロセスは別途0.49〜5.04秒かかり、対応CPUでも1秒の監視でGenericへ切り替わる場合があった。
+
+最終の凍結版では既定音量で黒着手を8.167秒、Egaroucid Genericの応手を12.770秒で保存した。Generic単体の一時ミュート環境では0.242秒と4.926秒。直接起動では最終同梱のEgaroucid Generic・AVX2の双方が初期化し、Normal Lv6・Very Hardで応手した。Wineの実画面では一時ミュート環境で再試行してもEgaroucidはGenericへ切り替わり、AVX2自動選択のアサーションは失敗した。EXは同じ試行でAVX2を使ってVery Hard・Masterの着手を保存した。別にWindowsのCPU照会を非対応と模擬し、同じ配布のGeneric DLLだけがロードされ、AVX2指定がロード前に拒否されることを確認した。
+
+GitHubのWindows候補ジョブは実行ステップが記録されず失敗した。Windows実機、AVX2非対応実機、OS実DPIは今回未検証。 [Windows候補ジョブ](https://github.com/yutokure/reversi-ex/actions/runs/45510664081)
+
+1. ZIPを日本語を含むフォルダーへ展開する。AVX2対応PCでは両版入り、非対応PCでは両版入りで自動切替を確認する。Generic単体でも起動する。
+2. 任意のPowerShellから `Start-Process -FilePath .\ReversiEX.exe -ArgumentList '--verify-ex ex-check.json' -Wait` で自己点検を行う。 `ex-check.json` の `native_midgame.backend` がAVX2対応なら `ex-native-avx2-v2`、Genericなら `ex-native-generic-v2` であることを確認する。両版入りのGeneric経路は `$env:REVERSI_EX_FORCE_GENERIC = '1'` でも確認し、確認後に `Remove-Item Env:REVERSI_EX_FORCE_GENERIC` を実行する。
+3. Very Hard・Masterの対局で応手と保存・再開を確認する。Masterの3・6・10秒を切り替え、壁付き少数勝利も試す。研究では対局と独立にエンジンを切り替え、全候補、全局解析の停止・再開、PV、評価グラフを操作する。
+4. Egaroucidで新規起動直後の応手と保存、準備中／探索中の停止、再試行を確認する。同じ条件で再要求し、初回と再要求の総応答を分けて記録する。ゲームを閉じて子プロセスの終了を確認する。
+5. OS表示倍率100%と150%以上、800×500と広い画面で、日英の最大文字、キーボード、マウス、IMEを確認する。64×64の編集・試遊復帰、研究分岐と棋譜の削除確認、EXP台帳を操作する。

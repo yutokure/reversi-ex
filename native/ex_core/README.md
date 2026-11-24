@@ -1,6 +1,6 @@
-# Generic EX core experiment
+# EX native core
 
-This C++20 library implements the EX board representation and bounded exact search. It uses the same code for standard boards, small or medium rectangles and arbitrary wall topology up to 64×64. Compile without architecture-specific flags. A runtime ISA dispatcher is unnecessary until an optimized variant is available.
+The C++20 core shares move generation, flips and pass handling across standard boards, rectangles and wall topologies up to 64×64. EX v6 uses its v3-equivalent evaluation, iterative deepening, PVS, transposition table and exact endgame search from the supervised worker. Very Hard and Master use v6 by default. Best-move and full-candidate requests have separate search paths through the same core.
 
 On Linux:
 
@@ -19,8 +19,10 @@ set PYTHONPATH=src
 python -m unittest tests.test_ex_native_core
 ```
 
-Load the library with `NativeExCore(path)` from `reversi_ex.ai.ex_core`. The adapter exposes legal destinations, capture bits and exact actual-disc or WDL search. Exact search compares the two sides according to the position's victory condition and records passes in the principal variation. The result identifies the native backend. The adapter reports load, ABI and call errors to its caller.
+Load the library with `NativeExCore(path)` from `reversi_ex.ai.ex_core`. The adapter also exposes legal destinations, capture bits and the legacy exact actual-disc or WDL search. Exact search uses the position's victory condition and records passes in the principal variation. Explicit WDL requests through the product v6 adapter run through the Python reference path. Results identify their backend and whether a value is estimated or proven.
 
-The budget and optional node limit bound each exact request. The deadline starts before native board preparation. Positions with more than 24 empty playable cells are ineligible for the experimental solver. Legal and capture probes support the full size and density range independently of that guard. Interrupted searches have no published score or variation.
+The adapter passes the remaining deadline to the timed native search and checks completed snapshots against the Python rules before publication. Cancellation keeps the last verified iteration when possible. Library errors and unsupported requests use the Python fallback. A fatal worker exit disables the native library in the replacement worker for that runtime.
 
-The opt-in EX v5 profile uses the core for eligible best-move endgames after a Python checkpoint. Midgame evaluation and full candidate analysis use Python. The Windows build stages the Generic DLL under `native/ex_core` and verifies exact play through the same supervised runtime in the source snapshot and frozen distribution.
+The opt-in EX v5 profile continues to use the legacy exact solver for eligible best-move endgames after a Python checkpoint. Its exact solver entry point accepts up to 24 empty playable cells. The v6 midgame entry point supports wider positions.
+
+The Windows distribution always includes a baseline x64 DLL. The dual distribution also includes an AVX2 DLL, selected only after the OS reports AVX2 support. Set `REVERSI_EX_FORCE_GENERIC=1` to exercise the Generic DLL. The package receipt records both variants and their source hashes. See the [Windows distribution guide](../../docs/WINDOWS_DISTRIBUTION.md).
