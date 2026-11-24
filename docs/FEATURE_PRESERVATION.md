@@ -36,3 +36,20 @@
 | `dungeon` | 各8〜40 | 多数／少数 | mixedの床を着手可能地形に変換し、配置を補修 |
 
 中央4石は `(floor(幅/2)−1, floor(高さ/2)−1)` を左上とする。左上と右下が白、右上と左下が黒。通常対局は黒先手、互換試遊の既定はプレイヤー担当色が先手。
+
+## 次世代UI・EXの回帰確認
+
+比較基準は `357adda9761c682a9c930e4b254d8c5e294a0d00`。次の入口とテストを各バッチで確認する。個別の再確認結果は実装状況に記録する。
+
+| 対象 | 製品の入口と確認箇所 |
+| --- | --- |
+| 全6モードとルール、パス、終局 | 新規対局、盤面作成、ダンジョン生成。F01、F03、F17と `test_domain_*` |
+| AI対戦、対人、AI観戦、途中変更、全難易度 | 対局設定、対局中のAI設定、標準8×8の対戦・解析用エンジンの独立選択。 `test_ai_profiles`、`test_game_ui` |
+| ズーム、移動、ミニマップ、キーボード | 対局・研究・盤面作成で8×8と64×64を操作。 `test_board_view`、`test_editor_ui` |
+| 棋譜、現局面・全局解析、候補・PV・評価グラフ | 対局の履歴表示と研究。 `test_ex_analysis`、`test_analysis_study`、`test_study_research` |
+| 分岐、注釈、改善候補 | 研究ツリーで分岐を作成・選択し、棋譜と評価を照合。 `test_study_document`、`test_study_research` |
+| 対称配置、Undo・Redo、試遊、編集中原稿への復帰 | 盤面作成から試遊、編集へ復帰。F06〜F12と `test_editor_draft`、`test_rx09_match_ownership` |
+| 保存、読込、自動復帰、旧データ、入出力 | ホーム、研究・盤面ライブラリ、棋譜・盤面の書出と読込。 `test_match_records`、`test_study_records`、`test_study_egaroucid`、`test_legacy_board` |
+| EXP、報酬、所有権 | 終局、再開、研究や試遊への移動。F16と `test_rx09_match_ownership` |
+| 日本語・英語、音量、演出、文字、キー設定 | 設定、最大文字の各画面、マウスとキーボード。 `test_home_ui`、`test_view_preferences` |
+| Windows配布版 | 候補ビルド、同梱資産の照合、実際の起動と操作。 `test_runtime_windows` |
