@@ -1,4 +1,6 @@
 from dataclasses import replace
+import csv
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,7 +13,9 @@ import pygame
 from reversi_ex.ai.native import NativeCandidate, NativeResult
 from reversi_ex.ai.profiles import master_ms_options
 from reversi_ex.ai.result import CandidateRange, ExCandidate
-from reversi_ex.ai.runtime import SearchReply, SearchRuntime
+from reversi_ex.ai.runtime import RULES_ID, SearchReply, SearchRuntime
+from reversi_ex.analysis.export import export_analysis_csv
+from reversi_ex.analysis.study_analysis import NodeEvaluation
 from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
 from reversi_ex.application.game import GameSession, StudySource
 from reversi_ex.domain import Cell, Mode, Victory, assemble_dungeon_position, initial_position, legal_moves
@@ -19,7 +23,8 @@ from reversi_ex.presentation.research import ResearchPanel
 from reversi_ex.presentation.research_graph import draw_graph
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Skin, Viewport
 from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
-from reversi_ex.storage.study_records import load_study, load_study_analysis
+from reversi_ex.storage.match_records import load_match, save_match
+from reversi_ex.storage.study_records import StudyLibrary, load_study, load_study_analysis
 from reversi_ex.study import StudyDocument
 from reversi_ex.study.openings import OpeningTable
 from reversi_ex.study.standard import (
@@ -347,6 +352,130 @@ class StudyResearchTest(unittest.TestCase):
             for key, expected in ((pygame.K_PAGEUP, doc.mainline[0]), (pygame.K_PAGEDOWN, branch)):
                 self.assertTrue(panel.handle(pygame.event.Event(pygame.KEYDOWN, key=key)))
                 self.assertEqual(doc.selected_node, expected)
+
+    def test_delete_branch_preserves_saved_ids_annotations_cache_and_derived_match(self):
+        window = self.open_display()
+        root = Path(self.enterContext(TemporaryDirectory()))
+        config = AnalysisConfig.choose("ex", "very_easy", visible=True)
+        doc = parse_standard_transcript("f5d6")
+        doc.set_analysis_config(config)
+        mainline = doc.mainline
+        runtime = RecordedRuntime()
+        panel = ResearchPanel(doc, runtime, save_dir=root)
+        doc.select_node(0)
+        doc.preview_move((3, 2))
+        fork = doc.create_branch()
+        doc.select_node(0)
+        doc.preview_move((2, 3))
+        sibling = doc.create_branch()
+        doc.select_node(fork.node_id)
+        doc.preview_move(legal_moves(fork.position)[0].coordinate)
+        child = doc.create_branch()
+        doc.set_annotation("参照元の注釈")
+        origin = doc.origin(for_match=True)
+        match = GameSession.start(
+            origin.position, mode=Mode.NORMAL, study_source=StudySource(origin.document_id, origin.node_id, None),
+        )
+        save_match(root / "derived.json", match)
+
+        old_result = result_for(child.position)
+        cache = NodeEvaluation(child.node_id, child.position.position_hash, config.profile, None, RULES_ID,
+                               "builtin", old_result)
+        native = replace(cache, result=replace(old_result, backend="ex-native-v6-test"))
+        panel.analysis.restore((cache, native))
+        panel.select_node(fork.node_id)
+        stale_request = runtime.submitted[-1]
+        self.assertEqual(stale_request.node_id, fork.node_id)
+        self.assertEqual(doc.history_line_ids, (0, fork.node_id, child.node_id))
+
+        skin = Skin(language="en", text_scale=1.5)
+        canvas = pygame.Surface(CANVAS_SIZE)
+        viewport = Viewport.fit(window.get_size())
+
+        def draw():
+            skin.begin((-1, -1))
+            panel.draw(canvas, skin, pygame.Rect(744, 286, 462, 419))
+            skin.finish(canvas)
+            window.blit(pygame.transform.smoothscale(canvas, viewport.rect.size), viewport.rect)
+            pygame.display.flip()
+            return {button.key: button for button in skin.buttons}
+
+        def click(key):
+            button = draw()[f"research-{key}"]
+            raw = viewport.rect.topleft
+            point = (raw[0] + (button.rect.centerx * viewport.rect.width) // CANVAS_SIZE[0],
+                     raw[1] + (button.rect.centery * viewport.rect.height) // CANVAS_SIZE[1])
+            for kind in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP):
+                event = pygame.event.Event(kind, button=1, pos=point)
+                if not panel.handle(event, viewport):
+                    action = skin.press if kind == pygame.MOUSEBUTTONDOWN else skin.click
+                    self.assertTrue(action(viewport.logical(point)))
+
+        click("timeline")
+        self.assertIn(f"research-graph-{child.node_id}", draw())
+        self.assertEqual({series.backend for series in panel._series}, {None, "ex-native-v6-test"})
+        click("graph-0")
+        self.assertEqual(doc.history_line_ids, (0, fork.node_id, child.node_id))
+        click(f"graph-{fork.node_id}")
+        stale_request = runtime.submitted[-1]
+        click("branches")
+        click("delete-branch")
+        self.assertEqual(set(draw()), {"research-cancel-delete", "research-confirm-delete"})
+        self.assertTrue(panel.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE), viewport))
+        self.assertEqual(doc.visible_branches, (fork, sibling, doc.node_by_id(child.node_id)))
+        click("delete-branch")
+        click("confirm-delete")
+        self.assertIn(stale_request, runtime.cancelled)
+        runtime.complete(stale_request)
+        panel.update()
+        self.assertEqual(panel.analysis.evaluations, (cache, native))
+        self.assertEqual(doc.selected_node, mainline[0])
+        self.assertEqual(doc.visible_branches, (sibling,))
+        self.assertEqual(doc.retired_branch_roots, (fork.node_id,))
+        self.assertNotIn("research-delete-branch", draw())
+        self.assertNotIn(f"research-branch-{fork.node_id}", draw())
+        with self.assertRaises(ValueError):
+            doc.select_node(child.node_id)
+        with self.assertRaises(ValueError):
+            doc.retire_branch(mainline[1].node_id)
+        click("timeline")
+        self.assertNotIn(f"research-graph-{child.node_id}", draw())
+        self.assertFalse(panel._series)
+
+        click("files")
+        click("save")
+        path = root / "study.rexstudy.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["schema_version"], 2)
+        self.assertEqual(saved["retired_branch_roots"], [fork.node_id])
+        self.assertEqual([row["node_id"] for row in saved["branches"]],
+                         [fork.node_id, sibling.node_id, child.node_id])
+        library = StudyLibrary(root)
+        self.assertEqual(library.search()[0].document_id, doc.document_id)
+        loaded = library.load(doc.document_id)
+        self.assertEqual(loaded.mainline, mainline)
+        self.assertEqual(loaded.visible_branches, (sibling,))
+        historical = loaded.node_by_id(load_match(root / "derived.json").study_source.node_id)
+        self.assertEqual(historical.position, match.initial_position)
+        self.assertEqual(historical.annotation, "参照元の注釈")
+        evaluations = load_study_analysis(panel._cache_path, loaded)
+        self.assertEqual(evaluations, (cache, native))
+        export_analysis_csv(root / "analysis.csv", loaded, evaluations)
+        with (root / "analysis.csv").open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual({row["node_id"] for row in rows}, {str(child.node_id)})
+        self.assertEqual({row["branch_retired"] for row in rows}, {"True"})
+        self.assertIn("ex-native-v6-test", {row["backend"] for row in rows})
+
+        loaded.preview_move(fork.move)
+        recreated = loaded.create_branch()
+        self.assertEqual(recreated.node_id, child.node_id + 1)
+        self.assertEqual(recreated.position, fork.position)
+        self.assertTrue(loaded.is_retired(fork.node_id))
+        saved["branches"][0]["node_id"] = child.node_id
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "branch ID"):
+            load_study(path)
 
     def test_staged_pv_steps_back_across_a_pass_without_changing_the_tree(self):
         with TemporaryDirectory() as directory:

@@ -20,6 +20,7 @@ from reversi_ex.storage.legacy_board import legacy_board_size, parse_legacy_boar
 from reversi_ex.study import StudyDocument, StudyMetadata, StudyNode
 
 _SCHEMA_VERSION = 1
+_RETIRED_BRANCH_SCHEMA_VERSION = 2
 _FIXED_STUDY = "study.rexstudy.json"
 _OLD_STUDY = "study.json"
 _STUDY_SUFFIX = ".rexstudy.json"
@@ -47,9 +48,10 @@ def _study_record(document: StudyDocument) -> dict:
     nodes = document.nodes
     mainline = document.mainline
     metadata = document.metadata
+    retired = document.retired_branch_roots
     return {
         "type": "study",
-        "schema_version": _SCHEMA_VERSION,
+        "schema_version": _RETIRED_BRANCH_SCHEMA_VERSION if retired else _SCHEMA_VERSION,
         "rules_id": RULES_ID,
         "document_id": document.document_id,
         "source_match_id": document.source_match_id,
@@ -64,9 +66,13 @@ def _study_record(document: StudyDocument) -> dict:
         },
         "mainline": _mainline_actions(mainline),
         "branches": [
-            {"parent_id": node.parent_id, "move": list(node.move)}
+            {
+                "parent_id": node.parent_id, "move": list(node.move),
+                **({"node_id": node.node_id} if retired else {}),
+            }
             for node in nodes[len(mainline):]
         ],
+        **({"retired_branch_roots": list(retired)} if retired else {}),
         "annotations": [
             {"node_id": node.node_id, "text": node.annotation}
             for node in nodes if node.annotation
@@ -230,7 +236,6 @@ def save_study_analysis(
     path: Path | str, document: StudyDocument, evaluations: tuple[NodeEvaluation, ...],
 ) -> None:
     """Replace an independent analysis cache without touching the study tree."""
-    nodes = document.nodes
     write_json(path, {
         "type": "study_analysis",
         "schema_version": _SCHEMA_VERSION,
@@ -239,7 +244,7 @@ def save_study_analysis(
             {
                 **asdict(replace(entry, result=replace(
                     entry.result,
-                    candidates=legal_candidates(nodes[entry.node_id].position, entry.result),
+                    candidates=legal_candidates(document.node_by_id(entry.node_id).position, entry.result),
                 ))),
                 "profile": {**asdict(entry.profile), "fingerprint": entry.profile.fingerprint},
             }
@@ -255,10 +260,9 @@ def load_study_analysis(path: Path | str, document: StudyDocument) -> tuple[Node
             raise ValueError("Unsupported study analysis schema version.")
         if value["document_id"] != document.document_id:
             raise ValueError("Analysis cache belongs to a different study.")
-        nodes = document.nodes
         entries = {}
         for item in _array(value["evaluations"], "evaluations"):
-            entry = _read_evaluation(_object(item, "evaluation"), nodes)
+            entry = _read_evaluation(_object(item, "evaluation"), document)
             if entry.key in entries:
                 raise ValueError("Duplicate evaluation in the study analysis cache.")
             entries[entry.key] = entry
@@ -397,11 +401,9 @@ def _restore_legacy_ex_scores(position: Position, result: EngineResult) -> Engin
     return replace(result, candidates=candidates, bound=None if result.score == 0 else result.bound)
 
 
-def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation:
+def _read_evaluation(item: dict, document: StudyDocument) -> NodeEvaluation:
     node_id = _integer(item["node_id"], "analysis node")
-    if node_id >= len(nodes):
-        raise ValueError(f"Unknown analysis node: {node_id}.")
-    node = nodes[node_id]
+    node = document.node_by_id(node_id)
     if item["position_hash"] != node.position.position_hash or item["rules_id"] != RULES_ID:
         raise ValueError(f"Analysis identity does not match node {node_id}.")
     saved = _object(item["result"], "engine result")
@@ -493,11 +495,15 @@ def _score(value: object) -> int:
     return value
 
 
-def _check_header(value: dict) -> None:
-    if value["type"] != "study" or _integer(value["schema_version"], "schema_version") != _SCHEMA_VERSION:
+def _check_header(value: dict) -> int:
+    version = _integer(value["schema_version"], "schema_version")
+    if value["type"] != "study" or version not in (_SCHEMA_VERSION, _RETIRED_BRANCH_SCHEMA_VERSION):
         raise ValueError("Unsupported study document type or schema version.")
     if value["rules_id"] != RULES_ID:
         raise ValueError("Unsupported study rules version.")
+    if ("retired_branch_roots" in value) != (version == _RETIRED_BRANCH_SCHEMA_VERSION):
+        raise ValueError("Study tombstones do not match the document version.")
+    return version
 
 
 def _read_metadata(value: dict) -> StudyMetadata:
@@ -520,7 +526,7 @@ def _read_metadata(value: dict) -> StudyMetadata:
 
 
 def _read_study(value: dict) -> StudyDocument:
-    _check_header(value)
+    retired_schema = _check_header(value) == _RETIRED_BRANCH_SCHEMA_VERSION
     initial_position = _read_position(value["initial_position"])
     analysis = _object(value["analysis"], "analysis")
     config = AnalysisConfig(
@@ -557,7 +563,9 @@ def _read_study(value: dict) -> StudyDocument:
         branch = _object(item, "branch")
         document.select_node(branch["parent_id"])
         document.preview_move(_coordinate(branch["move"]))
-        document.create_branch()
+        added = document.create_branch()
+        if retired_schema and added.node_id != _integer(branch["node_id"], "branch node_id"):
+            raise ValueError("Saved branch ID does not match its original append order.")
 
     annotated = set()
     for item in _array(value["annotations"], "annotations"):
@@ -567,6 +575,13 @@ def _read_study(value: dict) -> StudyDocument:
             raise ValueError(f"Duplicate annotation for study node {node_id}.")
         document.set_annotation(annotation["text"], node_id=node_id)
         annotated.add(node_id)
+    if retired_schema:
+        roots = tuple(_integer(root, "retired root ID")
+                      for root in _array(value["retired_branch_roots"], "retired branch roots"))
+        if not roots:
+            raise ValueError("A retired-branch document must have at least one tombstone.")
+        document.select_node(0)
+        document.restore_retired_branches(roots)
     document.select_node(value["selected_node_id"])
     return document
 

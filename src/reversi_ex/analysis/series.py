@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from reversi_ex.ai.profiles import EngineId
 from reversi_ex.ai.result import Candidate, EngineResult, ExCandidate
 from reversi_ex.domain import Cell, Color, IllegalMove, Position, Victory, apply_move, resolve_turn
-from reversi_ex.study import StudyDocument
+from reversi_ex.study import StudyDocument, StudyNode
 
 from .study_analysis import NodeEvaluation, ex_all_candidates
 
@@ -48,6 +48,7 @@ class CandidateEvaluation:
     pv_sources: tuple[str, ...]
     pv_complete: bool | None
     selective: bool
+    backend: str | None = None
 
 
 def candidate_evaluation(result: EngineResult, candidate: Candidate) -> CandidateEvaluation:
@@ -70,6 +71,7 @@ def candidate_evaluation(result: EngineResult, candidate: Candidate) -> Candidat
         pv_sources=getattr(candidate, "pv_sources", (source,) * len(candidate.pv)),
         pv_complete=getattr(candidate, "pv_complete", None),
         selective=result.selective,
+        backend=result.backend,
     )
 
 
@@ -133,18 +135,23 @@ class EvaluationSeries:
     label: str
     unit: str
     points: tuple[EvaluationPoint, ...]
+    backend: str | None = None
+    selective: bool = False
 
 
 def evaluation_series(
     document: StudyDocument, evaluations: tuple[NodeEvaluation, ...], *, view: Color = Cell.BLACK,
+    line: tuple[StudyNode, ...] | None = None,
 ) -> tuple[EvaluationSeries, ...]:
-    mainline = {node.node_id: (index, node) for index, node in enumerate(document.mainline)}
+    if line is None:
+        line = document.mainline
+    positions = {node.node_id: (index, node) for index, node in enumerate(line)}
     grouped = defaultdict(list)
     labels = {}
     for entry in evaluations:
-        if entry.node_id not in mainline:
+        if entry.node_id not in positions:
             continue
-        index, node = mainline[entry.node_id]
+        index, node = positions[entry.node_id]
         result = entry.result
         if (
             entry.position_hash != node.position.position_hash or result.score is None
@@ -159,10 +166,12 @@ def evaluation_series(
             f"{profile.engine_id.value} {profile.difficulty_id.value} · {result.scoring_id} · "
             f"{result.source} · {profile.budget_ms}ms · {profile.engine_version}",
             score_unit(result),
+            result.backend, result.selective,
         )
     return tuple(
-        EvaluationSeries(key, *labels[key], tuple(sorted(points, key=lambda point: point.index)))
-        for key, points in grouped.items()
+        EvaluationSeries(key, label, unit, tuple(sorted(grouped[key], key=lambda point: point.index)),
+                         backend, selective)
+        for key, (label, unit, backend, selective) in labels.items()
     )
 
 
@@ -177,8 +186,11 @@ class Improvement:
     scoring_id: str
 
 
-def improvements(document: StudyDocument, evaluations: tuple[NodeEvaluation, ...]) -> tuple[Improvement, ...]:
-    line = document.mainline
+def improvements(
+    document: StudyDocument, evaluations: tuple[NodeEvaluation, ...], *, line: tuple[StudyNode, ...] | None = None,
+) -> tuple[Improvement, ...]:
+    if line is None:
+        line = document.mainline
     played_moves = {
         parent.node_id: (parent, child.move)
         for parent, child in zip(line, line[1:]) if child.move is not None
@@ -209,7 +221,7 @@ def improvements(document: StudyDocument, evaluations: tuple[NodeEvaluation, ...
         best_value, actual_value = (candidate_evaluation(result, candidate) for candidate in (best, actual))
         # Native roots describe the search mode's completion. Their candidates
         # describe whether each value is estimated or exact.
-        proof = "exact" if result.completeness == "exact" else "estimated"
+        proof = "exact" if result.completeness == "exact" and not result.selective else "estimated"
         if any(
             value.value_kind != result.value_kind or value.scoring_id != result.scoring_id
             or value.bound != result.bound or value.depth != result.depth

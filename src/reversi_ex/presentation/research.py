@@ -10,7 +10,8 @@ from typing import Literal
 import pygame
 
 from reversi_ex.ai.profiles import (
-    EX_EXPERIMENTAL_VERSION, DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile, set_ex_experiment,
+    EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION, DifficultyId, EngineId, EngineProfile, master_ms_options,
+    resolve_profile, set_ex_experiment, set_native_ex,
 )
 from reversi_ex.ai.result import Candidate, EngineResult
 from reversi_ex.ai.runtime import SearchRuntime, capability_reason
@@ -65,6 +66,8 @@ _TERMS = {
     "ex_pt_v4_least": ("EX v4 少数勝利", "EX v4 fewest-discs"),
     "ex_pt_v5_most": ("EX v5 多数勝利", "EX v5 most-discs"),
     "ex_pt_v5_least": ("EX v5 少数勝利", "EX v5 fewest-discs"),
+    "ex_pt_v6_most": ("EX v6 多数勝利", "EX v6 most-discs"),
+    "ex_pt_v6_least": ("EX v6 少数勝利", "EX v6 fewest-discs"),
     "rules": ("ルール", "Rules"), "book": ("定石帳", "Book"), "search": ("探索", "Search"),
     "tt": ("置換表", "Transposition table"),
     "partial": ("完了済みの途中結果", "Completed checkpoint"),
@@ -238,6 +241,7 @@ class ResearchPanel:
         self._series_profiles = {}
         self._improvements = ()
         self._pending_import: StudyDocument | None = None
+        self._pending_retirement: tuple[int, frozenset[int]] | None = None
         self._entry: _TextEntry | None = None
         self._profile_open = False
         self._viewport: Viewport | None = None
@@ -261,6 +265,10 @@ class ResearchPanel:
     def _selection(self) -> tuple[int, int]:
         return self.document.selection_revision, self.document.analysis_revision
 
+    @property
+    def modal_open(self) -> bool:
+        return self._profile_open or self._pending_retirement is not None
+
     def update(self) -> None:
         if self._auto_for != self._selection:
             if self._auto_for is None or self._auto_for[0] != self._selection[0]:
@@ -283,6 +291,7 @@ class ResearchPanel:
         self._auto_for = self._selection
         self._pv_due = None
         self._profile_open = False
+        self._pending_retirement = None
         self.analysis.stop()
         if self._entry is not None:
             self._end_text(save=False)
@@ -322,6 +331,24 @@ class ResearchPanel:
     def create_branch(self) -> None:
         self.document.create_branch()
         self.update()
+
+    def _prepare_branch_retirement(self) -> None:
+        if self._end_text(save=True):
+            node_id = self.document.selected_node.node_id
+            self._pending_retirement = node_id, self.document.branch_subtree(node_id)
+
+    def _confirm_branch_retirement(self) -> None:
+        pending, self._pending_retirement = self._pending_retirement, None
+        if pending is None:
+            return
+        node_id, nodes = pending
+        if self.document.branch_subtree(node_id) != nodes:
+            raise ValueError(self._skin.language("分岐を選び直してください。", "Select the branch again."))
+        self.document.retire_branch(node_id)
+        self.update()
+        self.notice = self._skin.language(
+            "分岐を削除しました。保存で反映します。", "Branch deleted. Save to keep.",
+        )
 
     def _toggle_pv(self, pv: tuple[Coordinate, ...]) -> None:
         if self._pv_due is not None and self._pv_line == pv:
@@ -560,6 +587,8 @@ class ResearchPanel:
     def _escape(self) -> bool:
         if self._profile_open:
             self._profile_open = False
+        elif self._pending_retirement is not None:
+            self._pending_retirement = None
         elif self._pending_import is not None:
             self._pending_import = None
         elif self._pv_due is not None:
@@ -583,7 +612,7 @@ class ResearchPanel:
                 position_text_input(entry.bounds, viewport)
         if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
             return self._escape() or entry is not None
-        if self._profile_open:
+        if self.modal_open:
             skin = self._skin
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_TAB:
@@ -659,7 +688,7 @@ class ResearchPanel:
             return False
         return True
 
-    def draw(self, surface: pygame.Surface, skin: Skin, bounds: pygame.Rect) -> None:
+    def draw(self, surface: pygame.Surface, skin: Skin, bounds: pygame.Rect, *, modal: bool = True) -> None:
         bounds = pygame.Rect(bounds)
         self._skin = skin
         t = skin.language
@@ -705,8 +734,14 @@ class ResearchPanel:
                           "V Eval · A Run · PgUp/PgDn · M Main")
         skin.text(surface, self.notice or help_text, (bounds.x, bounds.bottom - footer_height),
                   size=13, width=bounds.width, color=palette.NOTICE if self.notice else palette.TEXT_MUTED)
+        if modal:
+            self.draw_modal(surface, skin)
+
+    def draw_modal(self, surface: pygame.Surface, skin: Skin) -> None:
         if self._profile_open:
             self._draw_profile_dialog(surface, skin)
+        elif self._pending_retirement is not None:
+            self._draw_branch_retirement_dialog(surface, skin)
 
     def _set_tab(self, tab: str) -> None:
         if not self._end_text(save=True):
@@ -821,6 +856,7 @@ class ResearchPanel:
             draw_ex_experiment(
                 surface, skin, _take_row(area, 38), profile,
                 lambda enabled: self._set_profile(set_ex_experiment(profile, enabled)), key_prefix="research-picker-",
+                choose_native=lambda: self._set_profile(set_native_ex(profile)),
             )
         result, _ = self._candidate_data()
         asset = (result.asset_id if result is not None else None)
@@ -849,7 +885,10 @@ class ResearchPanel:
         switch = (profile.engine_id is EngineId.EGAROUCID and reply is not None
                   and reply.status not in ("complete", "partial", "cancelled", "preempted")
                   and (reply.result is None or reply.result.score is None))
-        engine = "EX v5" if profile.engine_version == EX_EXPERIMENTAL_VERSION else ENGINE_LABELS[profile.engine_id]
+        engine = {
+            EX_EXPERIMENTAL_VERSION: "EX v5",
+            EX_NATIVE_VERSION: "EX v6",
+        }.get(profile.engine_version, ENGINE_LABELS[profile.engine_id])
         self._button_row(surface, skin, first, (
             ("engine", t("EXに変更", "Use EX") if switch else engine,
              self.switch_analysis_to_ex if switch else self._activate_profile),
@@ -1055,9 +1094,9 @@ class ResearchPanel:
         t = skin.language
         preview = self.document.preview_position is not None
         self._buttons(surface, skin, area, offset, (
-            ("branch", t("分岐を作る", "Keep as branch"), self.create_branch, preview),
-            ("clear-preview", t("プレビュー解除", "Clear preview"), self.clear_preview, preview),
-            ("mainline", t("本譜へ戻る", "Return to main line"), self._return_to_mainline),
+            ("branch", t("分岐を作る", "Save branch"), self.create_branch, preview),
+            ("clear-preview", t("PVを解除", "Clear PV"), self.clear_preview, preview),
+            ("mainline", t("本譜へ戻る", "Main line"), self._return_to_mainline),
         ), primary="branch")
         choices = (
             ("edit", t("表示局面を編集", "Edit shown board"), lambda: self._derive(for_match=False),
@@ -1109,18 +1148,22 @@ class ResearchPanel:
         self._center_timeline()
 
     def _center_timeline(self) -> None:
-        identity = self.document.selected_node.node_id
-        index = next((index for index, node in enumerate(self.document.mainline) if node.node_id == identity), 0)
+        index, _ = self.document.history_bounds
         self._timeline_index = index // self._timeline_span()
+
+    def _select_timeline_node(self, node_id: int) -> None:
+        self.document.select_history_node(node_id)
+        self.update()
 
     def _draw_timeline(self, surface, skin, area):
         t = skin.language
-        revision = self.analysis.evaluation_revision, self._view
+        line = self.document.history_line
+        revision = self.analysis.evaluation_revision, self._view, self.document.history_line_ids
         if self._chart_revision != revision:
             evaluations = self.analysis.evaluations
-            self._series = evaluation_series(self.document, evaluations, view=self._view)
+            self._series = evaluation_series(self.document, evaluations, view=self._view, line=line)
             self._series_profiles = {entry.profile.fingerprint: entry.profile for entry in evaluations}
-            self._improvements = improvements(self.document, evaluations)
+            self._improvements = improvements(self.document, evaluations, line=line)
             self._chart_revision = revision
         visible = self.document.analysis_config.visible
         graph_open = self._timeline_view == "graph"
@@ -1129,7 +1172,6 @@ class ResearchPanel:
             head = self._series[self._series_page % len(self._series)]
             second = next((entry for entry in self._series if entry != head and entry.key[2:] == head.key[2:]), None)
             graph_group = (head, second) if second is not None else (head,)
-        line = self.document.mainline
         numbers = move_numbers(line)
         span = self._timeline_span()
         page_count = (len(line) + span - 1) // span
@@ -1160,11 +1202,17 @@ class ResearchPanel:
                 row = _take_row(plot, skin.font(12, False).get_linesize(), gap=1)
                 skin.text(surface, label, row.topleft, size=12, width=row.width, color=color)
                 row = _take_row(plot, skin.font(11, False).get_linesize(), gap=2)
-                legend = f"{_asset_label(skin, asset_id)} · {profile.engine_version} · {profile.budget_ms} ms"
+                terms = [profile.engine_version]
+                if item.backend is not None:
+                    terms.append(item.backend)
+                if item.selective:
+                    terms.append(t("選択探索", "Selective"))
+                terms += [f"{profile.budget_ms} ms", _asset_label(skin, asset_id)]
+                legend = " · ".join(terms)
                 skin.text(surface, legend, row.topleft, size=11, width=row.width, color=color)
             draw_graph(
                 surface, skin, plot, graph_group, line, self.document.selected_node.node_id,
-                self.select_node, start=start, end=end, visible=visible,
+                self._select_timeline_node, start=start, end=end, visible=visible,
             )
         else:
             rows = distribute(plot, span, gap=4, vertical=True)
@@ -1172,14 +1220,12 @@ class ResearchPanel:
                 node = line[index]
                 text = self._move_label(skin, node, numbers[index])
                 skin.button(surface, f"research-move-{node.node_id}", text, rect,
-                            lambda identity=node.node_id: self.select_node(identity), text_size=13,
+                            lambda identity=node.node_id: self._select_timeline_node(identity), text_size=13,
                             selected=node.node_id == self.document.selected_node.node_id)
 
         paging = _take_row(footer, 26)
-        current_index = next((index for index, node in enumerate(line)
-                              if node.node_id == self.document.selected_node.node_id), None)
-        place = (t("分岐を表示中", "Viewing a branch") if current_index is None
-                 else self._move_label(skin, line[current_index], numbers[current_index]))
+        current_index, _ = self.document.history_bounds
+        place = self._move_label(skin, line[current_index], numbers[current_index])
         page_label = f"{place}   ·   {numbers[start]}–{numbers[end - 1]}"
         controls, next_button = split_layout(paging, paging.width - 37, gap=3)
         prev_button, middle = split_layout(controls, 34, gap=3)
@@ -1198,7 +1244,7 @@ class ResearchPanel:
                      f"({suggestion.difference} {_term(skin, suggestion.unit)})")
             detail, button = split_layout(improvement, improvement.width * 3 // 4, gap=4)
             skin.button(surface, "research-improvement", label, detail,
-                        lambda: self.select_node(suggestion.node_id), text_size=13,
+                        lambda: self._select_timeline_node(suggestion.node_id), text_size=13,
                         tooltip=f"{t('改善候補', 'Improvement')} · {label} · {_term(skin, suggestion.scoring_id)}")
             skin.button(surface, "research-next-improvement", t("次の候補", "Next"),
                         button, lambda: setattr(self, "_improvement_page", self._improvement_page + 1),
@@ -1230,12 +1276,14 @@ class ResearchPanel:
         self._draw_annotation(surface, skin, _take_row(area, 30))
         opening = _take_row(area, 54)
         self._draw_openings(surface, skin, opening, 0)
+        if self.document.can_retire_branch(self.document.selected_node.node_id):
+            actions = _take_row(area, skin.control_height(13, min_height=30))
+            skin.button(surface, "research-delete-branch", t("選択した分岐を削除", "Delete selected branch"), actions,
+                        lambda: self._run(self._prepare_branch_retirement), text_size=13, danger=True)
         mainline = self.document.mainline
         mainline_numbers = {node.node_id: number for node, number in zip(mainline, move_numbers(mainline))}
-        nodes = self.document.nodes
-        by_id = {node.node_id: node for node in nodes}
         ancestry = {}
-        for node in nodes[len(mainline):]:
+        for node in self.document.visible_branches:
             ancestry.setdefault(node.parent_id, []).append(node)
         branches = []
         queue = [(child, 0) for parent in reversed(mainline)
@@ -1267,7 +1315,7 @@ class ResearchPanel:
             row = _take_row(area, 27, gap=2)
             row.left += min(depth, 5) * 14
             row.width -= min(depth, 5) * 14
-            parent = by_id[node.parent_id]
+            parent = self.document.node_by_id(node.parent_id)
             parent_number = mainline_numbers.get(parent.node_id)
             parent_text = (t(f"本譜 {parent_number}", f"Main line {parent_number}")
                            if parent_number is not None else f"#{parent.node_id}")
@@ -1277,6 +1325,35 @@ class ResearchPanel:
             skin.button(surface, f"research-branch-{node.node_id}", label, row,
                         lambda identity=node.node_id: self.select_node(identity), text_size=13,
                         selected=node.node_id == self.document.selected_node.node_id)
+
+    def _draw_branch_retirement_dialog(self, surface: pygame.Surface, skin: Skin) -> None:
+        pending = self._pending_retirement
+        assert pending is not None
+        node_id, nodes = pending
+        node = self.document.node_by_id(node_id)
+        assert node.move is not None
+        t = skin.language
+        bounds = pygame.Rect(0, 0, min(surface.get_width() - 32, 665), 278)
+        bounds.center = surface.get_rect().center
+        dialog_panel(surface, skin, bounds, identifier="retire-study-branch")
+        area = bounds.inflate(-48, -38)
+        title = _take_row(area, skin.font(22, True).get_linesize(), gap=8)
+        skin.text(surface, t("分岐を削除", "Delete this branch"), title.topleft, size=22, bold=True, width=title.width)
+        count = len(nodes) - 1
+        move = square_name(node.move)
+        positions = "position" if count == 1 else "positions"
+        target = t(f"#{node_id} {move} と子孫 {count} 局面を分岐一覧から削除します。",
+                   f"Remove #{node_id} {move} and {count} descendant {positions} from the tree.")
+        preservation = t("保存済み参照は有効です。研究を保存すると削除が反映されます。",
+                         "Saved references remain valid. Save the study to keep the deletion.")
+        controls_height = skin.control_height(15)
+        body, controls = split_layout(area, area.height - controls_height - 8, vertical=True, gap=8)
+        skin.paragraph(surface, f"{target}\n\n{preservation}", body, size=15)
+        cancel, delete = distribute(controls, 2)
+        skin.button(surface, "research-cancel-delete", t("取消", "Cancel"), cancel,
+                    lambda: setattr(self, "_pending_retirement", None), text_size=15)
+        skin.button(surface, "research-confirm-delete", t("分岐を削除", "Delete branch"), delete,
+                    lambda: self._run(self._confirm_branch_retirement), text_size=15, danger=True)
 
     def _flip_view(self) -> None:
         self._view = Cell.WHITE if self._view is Cell.BLACK else Cell.BLACK

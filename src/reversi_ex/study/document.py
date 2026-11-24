@@ -95,6 +95,7 @@ class StudyDocument:
         self._analysis_config = analysis_config
         self._analysis_revision = analysis_revision
         self._nodes = [StudyNode(0, None, initial_position, result=opening.result)]
+        self._retired_nodes: set[int] = set()
         self._mainline_count = 1
         self._selected_node_id = 0
         self._history_line: range | tuple[int, ...] = range(1)
@@ -196,7 +197,25 @@ class StudyDocument:
 
     @property
     def nodes(self) -> tuple[StudyNode, ...]:
+        """Return the append-only record, including retired nodes with saved references."""
         return tuple(self._nodes)
+
+    @property
+    def visible_branches(self) -> tuple[StudyNode, ...]:
+        return tuple(node for node in self._nodes[self._mainline_count:] if node.node_id not in self._retired_nodes)
+
+    @property
+    def retired_branch_roots(self) -> tuple[int, ...]:
+        return tuple(node.node_id for node in self._nodes[self._mainline_count:]
+                     if node.node_id in self._retired_nodes and node.parent_id not in self._retired_nodes)
+
+    @property
+    def history_line_ids(self) -> range | tuple[int, ...]:
+        return self._history_line
+
+    @property
+    def history_line(self) -> tuple[StudyNode, ...]:
+        return tuple(self.node_by_id(node_id) for node_id in self._history_line)
 
     @property
     def selected_node(self) -> StudyNode:
@@ -214,7 +233,7 @@ class StudyDocument:
     def displayed_last_move(self) -> Coordinate | None:
         node = self.displayed_node
         while node.move is None and node.parent_id is not None:
-            node = self._node(node.parent_id)
+            node = self.node_by_id(node.parent_id)
         return node.move
 
     @property
@@ -274,7 +293,9 @@ class StudyDocument:
             raise ValueError("Analysis scoring ID must be non-empty text or null.")
 
     def select_node(self, node_id: int) -> StudyNode:
-        node = self._node(node_id)
+        node = self.node_by_id(node_id)
+        if node_id in self._retired_nodes:
+            raise ValueError(f"Study branch {node_id} was deleted.")
         if node_id < self._mainline_count:
             self._history_line = range(self._mainline_count)
         else:
@@ -282,11 +303,12 @@ class StudyDocument:
             parent_id = node.parent_id
             while parent_id is not None:
                 path.append(parent_id)
-                parent_id = self._node(parent_id).parent_id
+                parent_id = self.node_by_id(parent_id).parent_id
             path.reverse()
             children: dict[int | None, list[int]] = {}
             for child in self._nodes[node_id + 1:]:
-                children.setdefault(child.parent_id, []).append(child.node_id)
+                if child.node_id not in self._retired_nodes:
+                    children.setdefault(child.parent_id, []).append(child.node_id)
             while len(next_ids := children.get(path[-1], ())) == 1:
                 path.append(next_ids[0])
             self._history_line = tuple(path)
@@ -297,6 +319,13 @@ class StudyDocument:
         """Indices of the cursor and end of the currently chosen history line."""
         return self._history_line.index(self._selected_node_id), len(self._history_line) - 1
 
+    def select_history_node(self, node_id: int) -> StudyNode:
+        """Select by ID without changing the chosen path at a shared ancestor."""
+        node = self.node_by_id(node_id)
+        if node.node_id not in self._history_line:
+            raise ValueError(f"Study node {node_id} is outside the current history line.")
+        return self._select(node)
+
     def navigate_history(self, direction: Literal["first", "previous", "next", "latest"]) -> StudyNode:
         """Browse the chosen line, keeping its fork choices when stepping back."""
         current, last = self.history_bounds
@@ -304,7 +333,7 @@ class StudyDocument:
                   "next": min(current + 1, last), "latest": last}[direction]
         if target == current:
             return self.selected_node
-        return self._select(self._node(self._history_line[target]))
+        return self._select(self.node_by_id(self._history_line[target]))
 
     def _select(self, node: StudyNode) -> StudyNode:
         if node.node_id != self._selected_node_id:
@@ -316,15 +345,63 @@ class StudyDocument:
     def set_annotation(self, text: str, *, node_id: int | None = None) -> None:
         if node_id is None:
             node_id = self._selected_node_id
-        node = self._node(node_id)
+        node = self.node_by_id(node_id)
+        if node_id in self._retired_nodes:
+            raise ValueError(f"Study branch {node_id} was deleted.")
         if not isinstance(text, str):
             raise ValueError("Study annotation must be text.")
         self._nodes[node_id] = replace(node, annotation=text)
 
-    def _node(self, node_id: int) -> StudyNode:
+    def node_by_id(self, node_id: int) -> StudyNode:
+        """Dereference a persistent ID, even if the branch is hidden from normal browsing."""
         if type(node_id) is not int or not 0 <= node_id < len(self._nodes):
             raise ValueError(f"Unknown study node: {node_id!r}.")
         return self._nodes[node_id]
+
+    def can_retire_branch(self, node_id: int) -> bool:
+        return (type(node_id) is int and self._mainline_count <= node_id < len(self._nodes)
+                and node_id not in self._retired_nodes)
+
+    def is_retired(self, node_id: int) -> bool:
+        return self.node_by_id(node_id).node_id in self._retired_nodes
+
+    def branch_subtree(self, node_id: int) -> frozenset[int]:
+        """IDs of the visible branch and its visible descendants."""
+        if not self.can_retire_branch(node_id):
+            raise ValueError(f"Study node {node_id!r} is not a visible branch.")
+        found = {node_id}
+        for node in self._nodes[node_id + 1:]:
+            if node.parent_id in found and node.node_id not in self._retired_nodes:
+                found.add(node.node_id)
+        return frozenset(found)
+
+    def retire_branch(self, node_id: int) -> None:
+        """Hide a branch subtree while preserving all IDs, positions and annotations."""
+        retired = self.branch_subtree(node_id)
+        parent = self.node_by_id(node_id).parent_id
+        assert parent is not None
+        self._retired_nodes.update(retired)
+        if self._selected_node_id in retired:
+            self.select_node(parent)
+        elif not retired.isdisjoint(self._history_line):
+            self._history_line = tuple(identity for identity in self._history_line if identity not in retired)
+
+    def restore_retired_branches(self, root_ids: tuple[int, ...]) -> None:
+        """Apply saved tombstones after all historical moves and annotations have been replayed."""
+        roots = set(root_ids)
+        if self._retired_nodes or len(roots) != len(root_ids) or any(not self.can_retire_branch(i) for i in roots):
+            raise ValueError("Invalid retired study branch IDs.")
+        retired = set()
+        for node in self._nodes[self._mainline_count:]:
+            if node.parent_id in retired:
+                if node.node_id in roots:
+                    raise ValueError("Retired study roots must not overlap.")
+                retired.add(node.node_id)
+            elif node.node_id in roots:
+                retired.add(node.node_id)
+        if self._selected_node_id in retired or not retired.isdisjoint(self._history_line):
+            raise ValueError("Restore study tombstones before selecting a saved branch.")
+        self._retired_nodes = retired
 
     def preview_move(self, coordinate: Coordinate) -> Position:
         """Preview a legal placement from the selected position, applying forced passes."""

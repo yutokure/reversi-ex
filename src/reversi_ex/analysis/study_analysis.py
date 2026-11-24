@@ -71,7 +71,8 @@ class NodeEvaluation:
         return (
             self.node_id, self.position_hash, self.profile.fingerprint, self.requested_scoring_id,
             self.rules_id, asset, result.value_kind, result.scoring_id, result.source,
-            result.candidate_range, result.selective,
+            result.candidate_range, result.selective, result.backend, result.completeness, result.bound,
+            getattr(result, "mpc_percent", None),
         )
 
 
@@ -405,7 +406,7 @@ class StudyAnalysis:
         previous = self._evaluations.get(entry.key)
         if previous is not None:
             config = self.document.analysis_config
-            node = self.document.nodes[request.node_id]
+            node = self.document.node_by_id(request.node_id)
             if self._completed_for_full(previous.result, config, node) and not self._completed_for_full(result, config, node):
                 return True
         self._evaluations.pop(entry.key, None)

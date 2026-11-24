@@ -24,7 +24,6 @@ def export_analysis_csv(
     path: Path | str, document: StudyDocument, evaluations: tuple[NodeEvaluation, ...],
     *, view: Color = Cell.BLACK,
 ) -> None:
-    nodes = document.nodes
     with Path(path).open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
         writer.writerow((
@@ -33,12 +32,14 @@ def export_analysis_csv(
             "requested_scoring", "scoring", "value_kind", "unit", "perspective", "source",
             "status", "depth", "bound", "completeness", "mpc_percent", "rank", "move", "value", "pv", "pv_sources",
             "candidate_range", "legal_move_count", "pv_complete", "selective", "profile_version",
+            "backend", "branch_retired",
         ))
         for entry in evaluations:
-            node = nodes[entry.node_id]
+            node = document.node_by_id(entry.node_id)
             if entry.position_hash != node.position.position_hash:
                 continue
             profile, result = entry.profile, entry.result
+            retired = document.is_retired(node.node_id)
             metadata = (
                 document.document_id, node.node_id, entry.position_hash, entry.rules_id, node.position.victory.value,
                 profile.engine_id.value, profile.engine_version, entry.asset_id, profile.difficulty_id.value,
@@ -52,6 +53,7 @@ def export_analysis_csv(
                     rank, _coordinate(candidate.move), score_for(value.score, value.perspective, view),
                     " ".join(map(_coordinate, candidate.pv)), " ".join(value.pv_sources),
                     result.candidate_range, result.legal_count, value.pv_complete, value.selective, profile.profile_version,
+                    value.backend, retired,
                 ))
             if result.score is not None:
                 writer.writerow((
@@ -59,4 +61,5 @@ def export_analysis_csv(
                     result.status, result.depth, result.bound, result.completeness, getattr(result, "mpc_percent", None),
                     None, None, score_for(result.score, result.perspective, view), None, None,
                     result.candidate_range, result.legal_count, result.pv_complete, result.selective, profile.profile_version,
+                    result.backend, retired,
                 ))
