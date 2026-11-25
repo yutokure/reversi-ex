@@ -710,6 +710,28 @@ if stay_open:
             result = native.search_native(position(), profile(budget_ms=500))
         self.assertEqual((result.status, result.candidates), ("bridge_exited", ()))
 
+    def test_normal_preliminary_result_can_survive_timeout_but_cannot_complete_level_six(self):
+        setting = profile(DifficultyId.NORMAL, budget_ms=400)
+        normal = LEVEL | {"level": 6}
+        started = STARTED | {"profile": normal}
+        preliminary = COMPLETED | {"profile": normal, "preliminary": True}
+        with self.bridge(started, preliminary, DONE | {"status": "timeout"}):
+            result = native.search_native(position(), setting)
+        self.assertEqual((result.status, result.depth, result.preliminary, result.all_candidates),
+                         ("timeout", 1, True, True))
+        self.assertEqual(result.completeness, "level_6_presearch")
+        self.assertFalse(result.completes_profile(setting))
+        with self.bridge(started, preliminary, DONE):
+            self.assertEqual(native.search_native(position(), setting).status, "protocol_error")
+        with self.bridge(started, preliminary | {"candidates": [ROOT], "all_candidates": False}, DONE):
+            self.assertEqual(native.search_native(position(), setting).status, "protocol_error")
+        target = COMPLETED | {"profile": normal, "depth": 6,
+                              "candidates": [item | {"depth": 6} for item in LISTING]}
+        with self.bridge(started, preliminary, target, DONE):
+            result = native.search_native(position(), setting)
+        self.assertEqual((result.status, result.depth, result.preliminary), ("complete", 6, False))
+        self.assertTrue(result.completes_profile(setting))
+
     def test_master_retains_latest_complete_comparison_and_cancel_discards_it(self):
         setting = profile(DifficultyId.MASTER, budget_ms=500)
         started = STARTED | {"profile": MASTER}

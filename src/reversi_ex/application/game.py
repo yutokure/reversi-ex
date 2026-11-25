@@ -540,6 +540,7 @@ class GameSession:
                 search = SearchTrace(
                     version, result.backend, result.asset_id, result.search_policy, result.search_revision,
                     source=result.source, depth=result.depth, completeness=result.completeness, candidate_range=scope,
+                    preliminary=result.preliminary if isinstance(result, NativeResult) else None,
                 )
             return self._commit_move(coordinate, search)
         return ()

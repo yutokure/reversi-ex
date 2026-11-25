@@ -289,6 +289,8 @@ def _draw_match(surface: pygame.Surface, game: "GameUI", area: pygame.Rect) -> N
     status = game.match_status
     if trace is not None:
         status += "\n" + t(f"最終手の探索 · {trace.backend}", f"Last move · {trace.backend}")
+        if trace.preliminary:
+            status += t(f" · 深さ{trace.depth}の予備比較", f" · Preliminary depth {trace.depth}")
     s.paragraph(surface, status, pygame.Rect(area.x, area.y + 190, area.width - (148 if game.paused else 0), 57),
                 size=15, color=game.match_status_color)
     if game.paused:

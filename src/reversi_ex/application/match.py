@@ -19,6 +19,7 @@ class SearchTrace:
     depth: int | None = None
     completeness: str | None = None
     candidate_range: str | None = None
+    preliminary: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

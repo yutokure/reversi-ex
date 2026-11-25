@@ -164,7 +164,7 @@ class NativeBridgeTest(unittest.TestCase):
 
     def assert_ready(self, probe):
         self.assertEqual(probe.receive(), {
-            "event": "ready", "protocol": 3, "engine_id": "egaroucid",
+            "event": "ready", "protocol": 3, "engine_id": "egaroucid", "search_revision": "egaroucid-bridge-r2",
             "engine_version": self.lock["upstream"]["commit"], "cpu_target": self.cpu_target,
             "levels": [1, 3, 6, 10, 18], "time_iterative": True,
         })
@@ -216,7 +216,15 @@ class NativeBridgeTest(unittest.TestCase):
                 self.assertEqual(set(position["legal_moves"]), set(expected.lower().split()))
             for level in (1, 3, 6, 10):
                 with self.subTest(level=level):
-                    result, comparison = self.search(probe, f"level-{level}", WHITE, "W", level)
+                    stages = self.search(probe, f"level-{level}", WHITE, "W", level)
+                    if level == 6:
+                        shallow, result, comparison = stages
+                        self.assertTrue(shallow["preliminary"])
+                        self.assertEqual((shallow["depth"], shallow["all_candidates"]), (1, True))
+                        self.assertEqual({item["move"]: item["score"]["value"] for item in shallow["candidates"]},
+                                         console_hints(self.console, [f"setboard {WHITE} W", "hint 64"], "-nobook", "-l", "1"))
+                    else:
+                        result, comparison = stages
                     self.assertEqual(result["depth"], level)
                     self.assertEqual(result["mpc_percent"], 100)
                     self.assertTrue(comparison["all_candidates"])

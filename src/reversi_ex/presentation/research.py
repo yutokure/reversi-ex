@@ -118,6 +118,8 @@ _PROFILE_ARROWS = {
 def _term(skin: Skin, value: str | None) -> str:
     if value is None:
         return "–"
+    if value in ("level_6_presearch", "level_18_presearch"):
+        return skin.language("深さ1の予備比較", "Preliminary depth 1")
     return skin.language(*_TERMS[value]) if value in _TERMS else value
 
 

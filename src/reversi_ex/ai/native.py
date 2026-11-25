@@ -599,7 +599,8 @@ def _completed_result(
         or root.move != _coord(message.get("move"))
         or (root.score, root.source, root.depth, root.mpc_percent) != (value, source, depth, mpc)
         or (bound == "exact" and any(candidate.bound != "exact" for candidate in candidates))
-        or (preliminary and (profile.level != 18 or not all_candidates or comparison != {(1, 100)}))
+        or (preliminary and (profile.level not in (6, 18) or not all_candidates or comparison != {(1, 100)}
+                             or bound == "exact" or any(candidate.bound == "exact" for candidate in candidates)))
     ):
         raise _BridgeFailure("protocol_error")
 
@@ -615,7 +616,7 @@ def _completed_result(
         value = -value
     comparison_depth, comparison_mpc = next(iter(comparison), (None, None))
     completeness = (
-        "level_18_presearch" if preliminary else "exact" if bound == "exact" else "book" if source == "book"
+        f"level_{profile.level}_presearch" if preliminary else "exact" if bound == "exact" else "book" if source == "book"
         else "time_iteration" if profile.level is None else f"level_{profile.level}"
     )
     return NativeResult(

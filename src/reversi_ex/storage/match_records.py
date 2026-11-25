@@ -201,6 +201,7 @@ def _read_event(value: object, legacy_ex: bool) -> MatchEvent:
                     "asset_id", "search_policy", "search_revision", "source", "completeness", "candidate_range",
                 )
                    if trace.get(key) is not None},
+                preliminary=None if trace.get("preliminary") is None else _boolean(trace["preliminary"]),
             )
         return MoveApplied(match_id, sequence, color, _read_move(data.get("move")), search)
     if kind == "ai_change":

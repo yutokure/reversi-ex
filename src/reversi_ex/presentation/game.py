@@ -560,7 +560,9 @@ class GameUI:
             details.append(t(f"深さ {result.depth}", f"Depth {result.depth}"))
         if status in {"partial", "timeout"}:
             details.append(t("完了した範囲の評価", "Last completed evaluation"))
-        if result.completeness and result.completeness.startswith("level_"):
+        if getattr(result, "preliminary", False):
+            details.append(t("予備比較", "Preliminary comparison"))
+        elif result.completeness and result.completeness.startswith("level_"):
             details.append(f"Lv{result.completeness.removeprefix('level_')}")
         if result.passed is not None:
             color = color_label(self.skin, result.passed)
