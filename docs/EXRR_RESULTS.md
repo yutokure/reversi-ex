@@ -160,6 +160,8 @@ python tools/benchmark-exai.py games --baseline /tmp/reversi-ex-v6 --baseline-co
 
 終盤では標準8×8・多数勝利の7～10空き、最善手、1,000～4,000ノード指定に限り、証明に使うノードを制御する研究版を採用した。未使用64棋譜・256局面の2,000ノードで石差損失349→251、勝ち逃し5→3、厳密証明148→124。少数勝利と矩形では退化例があった。通常対局の時限探索、明示WDL・確定石差、全候補解析は従来のコントローラーを使う。[適用条件と反例](EXRR_ENDGAME.md)
 
+深さ6教師の品質は、学習分割内の標準多数・序盤12根、中盤12根で別エンジンにも照合した。全242候補のうち、双方が異なる値を付けた候補対の順序一致はEgaroucid Normalで920/1,090、Hardで961/1,121。Hardと最善手を共有した根は16/24にとどまる。深さ6教師の順位を厳密教師と同じ強さに扱う根拠は得られなかった。[教師の固定方法・欠測・局面例](EXRR_EGAROUCID.md)
+
 ### 総応答時間
 
 製品スーパーバイザーを通す6難易度・3局面の交互試験で、通常の共有負荷で暖機後の予算超過は77/144→10/144要求。冷起動を含めると47/72→52/72要求だった。Very Hardは新旧36/36件で首位一致、Masterは32/36件で一致し、残る4件は壁付き少数勝利だった。密64の100msでは同CPUに強い競合があると、返却余裕を0msとしても18/18で深度1の全候補を完成できなかった。4K観戦の画面反映には最大335msのフレームもあり、CPU時間・IPCと画面反映は別に測った。全条件での予算内応答はCR。[P50・P95・最大、全648要求、準備・停止・フレーム](EXRR_LATENCY.md)
@@ -168,7 +170,7 @@ python tools/benchmark-exai.py games --baseline /tmp/reversi-ex-v6 --baseline-co
 
 旧橋では複数要求の間でTTを初期化してからLv6の最初の候補を返していた。400ms・同じCPU上に7つの競合を置く交互試験で、16要求中の合法な着手が10→16、Lv6全候補完了は9→11。新橋の残る5件は深さ1の全候補比較を使った。予備・最終を旧橋の対応レベルと16局面で照合し、強制パス・全滅・早期終局・同率なども別途検証した。
 
-標準8×8の製品時間で2開始・先後交換ずつ。Very Hardは2勝2敗、Masterは3勝1敗。8局すべて初回で完走。Egaroucidは205着手中20手が予備比較で、各難易度のペア単位95%区間はともに0～100%。Egaroucid Normalに対する勝ち越しの立証は研究継続。[初期化・通信・応答と各対戦の測定](EXRR_EGAROUCID.md)
+標準8×8の製品時間で2開始・先後交換ずつ。Very Hardは2勝2敗、Masterは3勝1敗。8局すべて初回で完走。双方400msの追加比較では両難易度とも2勝2敗。Egaroucidの実消費時間の中央値は36～37msである。Egaroucidは205着手中20手が予備比較で、各難易度のペア単位95%区間はともに0～100%。Egaroucid Normalに対する勝ち越しの立証は研究継続。[初期化・通信・応答と各対戦の測定](EXRR_EGAROUCID.md)
 
 ### 同一製品予算での対局
 
@@ -177,3 +179,28 @@ python tools/benchmark-exai.py games --baseline /tmp/reversi-ex-v6 --baseline-co
 候補の凍結後に変わったEX経路は、準備期限の判定、v5および停止したDLLの復旧、Egaroucid準備の優先順位などである。正常なVery Hard／Master同士の8ペアは応答設計の診断として比較する。別の9番目の開始では旧版と配布ソースを直接対戦させた。変更前の同開始での診断も別行で保存した。開始局面が同じ試行を加えて標本数を増やすことはしない。
 
 到達した思考期限と、要求から受領までが予算を超過した手は別々に数えた。時間切れでも有効な完成反復があれば採用する。対局ベンチは結果を受領後、選択された手がその局面で合法か確認してから適用する。画面描画・反転時間は上の観戦測定で扱った。
+
+| 候補 対 相手 | 開始ペア数 | 勝・分・敗 | 得点率 | 候補／相手の総応答予算超過（手） |
+| --- | ---: | ---: | ---: | --- |
+| 応答変更版 Very Hard 対 レビュー版 Very Hard | 8 | 7・0・9 | 43.75% | 35/354 ／ 231/358 |
+| 応答変更版 Master 対 レビュー版 Master | 8 | 7・1・8 | 46.88% | 30/358 ／ 214/354 |
+| 応答変更版内 Very Hard 対 Hard | 2 | 4・0・0 | 100% | 14/96 ／ 7/88 |
+| 応答変更版内 Master 対 Very Hard | 2 | 2・0・2 | 50% | 13/91 ／ 11/93 |
+| 中間版 `16f7a73` 対 レビュー版 Very Hard | 1 | 1・0・1 | 50% | 4/48 ／ 33/48 |
+| 中間版 `16f7a73` 対 レビュー版 Master | 1 | 0・0・2 | 0% | 6/47 ／ 33/49 |
+| 配布ソース `441c756` 対 レビュー版 Very Hard | 1 | 2・0・0 | 100% | 5/48 ／ 33/48 |
+| 配布ソース `441c756` 対 レビュー版 Master | 1 | 1・0・1 | 50% | 4/48 ／ 32/48 |
+
+計48局すべて完走、規則による暫定手とPythonへの代替は0件。未完走を候補0点としても得点率は同じ。主要8ペアの得点分布はVery Hardが0点1ペア・0.5点7ペア、Masterが0点1ペア・0.5点6ペア・0.75点1ペアだった。予定した両側Hoeffding同時95%区間はそれぞれ0～96.08%、0～99.21%。少数ペアの補助比較の区間はいずれも0～100%。両主要比較で優越・非劣化は未立証。主比較の最大応答超過はVery Hardで候補1,239.6ms／相手1,007.4ms、Masterで292.8ms／357.7ms。起動を含む実時間で、共存負荷を含む。[各ペアの石数・版・応答・代替・期限](exf-product-pairs.csv)
+
+再現には、レビュー版と確認対象版のチェックアウトを別々に用意し、各版のGenericコアをビルドする。一例として配布ソースの9番目の開始は下記。主要8開始では候補を `4bf15f1` に固定し、seedを2026112611、indicesを0～7とする。難易度ごとに別チェックポイントを使用する。
+
+```sh
+git worktree add --detach /tmp/exf-compare-base 4fa622f
+git worktree add --detach /tmp/exf-compare-release 441c756
+g++ -std=c++20 -O3 -fPIC -shared -fvisibility=hidden /tmp/exf-compare-base/native/ex_core/ex_core.cpp -o /tmp/exf-base.so
+g++ -std=c++20 -O3 -fPIC -shared -fvisibility=hidden /tmp/exf-compare-release/native/ex_core/ex_core.cpp -o /tmp/exf-release.so
+PYTHONPATH=src python tools/benchmark-exf-matches.py --baseline /tmp/exf-compare-base --baseline-core /tmp/exf-base.so \
+  --candidate /tmp/exf-compare-release --candidate-core /tmp/exf-release.so --level master \
+  --seed 2026112813 --indices 0 --checkpoint /tmp/exf-release-pair.json
+```

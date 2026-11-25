@@ -85,4 +85,4 @@ Wine 10でそれぞれ別の日本語パスへ新規展開し、7項目のWin32�
 
 Egaroucid Very HardのGUIは両版入りで `egaroucid-avx2`、Generic単体で `egaroucid-generic`、両方で `egaroucid-bridge-r2` を棋譜に保存した。両版入りのAVX2ブリッジを壊したコピーはGenericで応じた。標準開始、黒番、Normalレベル6、book無効・400msのプロトコル試験では、各PEが全4候補・深さ1・MPC100の `preliminary=true` に続けて、深さ6の根最善通知、全4候補・深さ6の `preliminary=false` を返した。各評価の境界種別は `unreported`。両版入りのAVX2とGenericは初期化2.725秒・1.137秒、準備後の要求11.85ms・2.74ms。Generic単体は初期化2.352秒、要求12.99ms。各1試行のためCPU種別の速度評価には用いない。固定版公式Consoleとの候補・評価・book比較はGenericとAVX2の2/2（19.506秒）を通過した。
 
-Windows物理機での100・125・150・200%の実DPI、IME、モニター間の移動、非AVX2実CPUは未検証。実機では上表のSHA-256を確認し、窓の大きさと倍率を変えて着手位置・IME・フォーカス復帰を試す。Very Hard、Master、Egaroucidの保存棋譜では白手の `search.backend` と `search.search_revision` を併記できる。[実機確認手順](WINDOWS_DISTRIBUTION.md#exrr10-での確認)
+Windows物理機での100・125・150・200%の実DPI、IME、モニター間の移動、非AVX2実CPUは未検証。実機では上表のSHA-256を確認し、窓の大きさと倍率を変えて着手位置・IME・フォーカス復帰を試す。Very Hard、Master、Egaroucidの保存棋譜では白手の `search.backend` と `search.search_revision` を併記できる。[実機確認手順](WINDOWS_DISTRIBUTION.md#exf-最終候補を手元のwindowsで確認する)
