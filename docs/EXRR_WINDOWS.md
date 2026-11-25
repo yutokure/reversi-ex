@@ -31,13 +31,13 @@ Wine上のWindows用ソース版GUIをXvfbで表示した。Win32メッセージ
 
 この節の結果はWindows用ソースをWine上で動かした範囲である。配布ZIPの結果、Windows実機でのDPI・IME・表示、非対応CPUでの実行については[配布ガイド](WINDOWS_DISTRIBUTION.md)を参照。
 
-## EXRR10 配布用ZIP
+## 先行候補の配布用ZIP（7ee698a）
 
 製品ソースを `7ee698a42ff8cce38191a7aa0ea30d0416c9dccc` に固定し、公式Windows x64 CPython 3.13.7とPyInstaller 6.22.3をWine 10から実行した。固定コミットの `build-windows.ps1` と `package-windows.ps1` をLinux版PowerShell 7.5.4で実行し、ホスト側でWineのパス表現とファイル名の大文字・小文字を合わせた。PSレシピはMinGW-w64 GCC 14.2.0でEXコアおよびEgaroucidの両版をコンパイルする。Gitの対応ソース、固定pygame-ceの配布ソース、ライセンス、ダンジョン生成パック、フォント、4つのEgaroucid資産、静的リンクされたブリッジを照合した。
 
 AVX2同梱ZIPでは、Generic強制と自動選択AVX2で凍結版から常駐ワーカーを起動した。ソース版・凍結版の自己点検JSONのSHA-256が各構成で一致した。壁付き少数勝利のWDLは最善手1候補で +1、研究の全3候補で +1、0、0。Generic・AVX2間でもバックエンド名を正規化した全出力が一致した。
 
-| 候補ZIP（ワークスペースの `dist/` 内） | ファイル数 | バイト数 | SHA-256 |
+| 先行候補ZIP | ファイル数 | バイト数 | SHA-256 |
 | --- | ---: | ---: | --- |
 | `EXRR10-generic-日本語/ReversiEX-windows-x64.zip` | 259 | 95,448,308 | `393059d4051cd2db9d4d6f3c3a98e8f6188ff2f0ab3f1b74feaec9d85a797080` |
 | `EXRR10-dual-日本語/ReversiEX-windows-x64.zip` | 261 | 97,263,656 | `c20dc118288940671d6ef10659b386344ae15e77a9ddbeaeed0d89a110e9a035` |
@@ -45,3 +45,18 @@ AVX2同梱ZIPでは、Generic強制と自動選択AVX2で凍結版から常駐�
 両ZIPで、全ファイルのハッシュ、マニフェスト、対応ソースのコミット、Generic・AVX2 DLLの情報、同梱ライセンスを照合した。両版入りを実際に別フォルダーへ展開してWin32メッセージで操作するデスクトップ7試験は73.821秒で全件成功した。Egaroucid Very HardはD3にC3で応じ、白の着手記録に `egaroucid-avx2` が残った。入力から最初の保存まで0.077秒、白の保存まで6.656秒だった。この時間には起動、着手表示、保存処理も含む。独立したテスト用コピーでは、破損AVX2ブリッジからGenericへ戻り6.502秒で応手を保存した。EXではVery Hard・MasterのAVX2、破損AVX2 DLLからGenericへの切り替えを着手記録で検証した。ほかにダンジョン生成、MiniRacer、起動準備・探索中の解析停止、再起動、子プロセス終了を確認し、解析停止で深さ17の結果を保存した。
 
 Generic単体ZIPも別フォルダーへ展開し、デスクトップ7試験を63.879秒で全件通過した。EX Very HardとMasterはGeneric DLLを使い、Egaroucid Very HardはGenericでD3にC3の応手を5.853秒で保存した。Generic DLLを壊したテスト用コピーでは、Very Hardの保存された白番記録が `ex-python-fallback`、`ex-v3`、`ex-v3-geometry-1` と一致した。解析停止で深さ17の結果を保存した。両セットともWin32によるアプリ終了時に検証対象のワーカー・ブリッジを回収した。Windows物理機での表示倍率、IME、非AVX2 CPUの受入は未検証。
+
+## キャッシュ・停止理由修正後の配布候補（9a3dbfe）
+
+`9a3dbfea10a85554c9f23857f39098213134e1ce` のクリーンなチェックアウトから、上記と同じWindows用ツールチェーン・依存版で2構成を再ビルドした。各ZIPの `package-manifest.json` と同梱 `sources/reversi-ex.zip` のGitコミットがこのSHAと一致した。先行候補から変更された製品コード9ファイルを同梱ソースから読み、DLLのファイル属性によるキャッシュ判定、停止理由の伝搬、保存・表示・CSV出力の変更がGitの各ファイルとバイト単位で一致することも確認した。
+
+| `dist/` 内のZIP | ファイル数 | バイト数 | SHA-256 |
+| --- | ---: | ---: | --- |
+| `EXRR10-generic-日本語/ReversiEX-windows-x64.zip` | 259 | 95,491,091 | `45f206f2612103875ad5e2ba717f18fc9bd8dea8eb68311631d09bfa6acb293a` |
+| `EXRR10-dual-日本語/ReversiEX-windows-x64.zip` | 261 | 97,306,204 | `67e07fbae835088fbca0f2f3c6910c005b027bec99e27bbd05112283c4c5e74a` |
+
+各ZIPを日本語を含む新しいパスに展開し、WineのWin32メッセージで操作した。配布マニフェスト整合1件と、展開したGUIの操作7件は、両版入りで8/8（50.152秒）、Generic単体で8/8（63.022秒）。Egaroucid Very Hardは両版入りで `egaroucid-avx2`、Generic単体で `egaroucid-generic` を棋譜に保存し、黒D3に白C3で応じた。入力から応手保存まで各1.537秒、6.788秒。両版入りの破損テストではEgaroucidとEXがそれぞれGenericへ移り、Generic単体のEX DLL破損時は `ex-python-fallback`、`ex-v3`、`ex-v3-geometry-1` を記録した。ダンジョン、MiniRacer、解析準備中・探索中の停止、再起動と子プロセス回収も通過し、両構成で解析停止後に深さ17を保存した。
+
+追加試験ではWindows版CPythonから各 `ReversiEX.exe` のPyInstallerアーカイブを開き、研究・保存・探索を含む41個の製品モジュールのバイトコードを直接ロードした。同梱Generic DLLを用い、厳密値の再利用、実際のDLL破損からの復旧、推定値の失効、停止直前の深い反復の保持、終局PVとの整合、未証明WDLの停止理由の保存・表示・CSVを確認した。両版入りで6/6（8.384秒）。Generic単体の初回は破損DLL要求の結果が空で1エラー（5/6、3.502秒）。同条件の無計装再実行は6/6（8.258秒）だった。
+
+Genericの破損・復旧を計時して同じ設定で5回繰り返した。ワーカーの準備は2.113～2.888秒（製品の起動期限3秒）、破損時のPython探索は2.4秒の予算で深さ4の完成反復を返し、復旧後はNative Genericで深さ2を5回とも完了した。初回に空の結果が返った要求の終了ステータスは記録されておらず、起動期限やホストの同時負荷との因果関係は未確定である。物理Windowsの実DPI・IME、非AVX2 CPU上での起動は未検証。[実機確認手順](WINDOWS_DISTRIBUTION.md#exrr10-での確認)
