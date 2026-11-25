@@ -197,6 +197,28 @@ class NativeBridgeTest(unittest.TestCase):
             completed.append(result)
         return completed
 
+    def test_normal_preliminary_uses_pinned_one_ply_scores_on_irregular_starts(self):
+        # A pass after f4, a wipeout, a both-colours early ending, and four tied moves.
+        empty = "........"
+        cases = (
+            ([".BB.W...", "W..B....", ".WW.W..."] + [empty] * 5, {"b4": 2, "f4": -2}),
+            (["BW.B...."] + [empty] * 6 + ["B......."], {"c1": 64}),
+            (["BW.B...."] + [empty] * 6 + ["B......W"], {"c1": -1}),
+            (["B.......", empty, empty, "...WB...", "...BW...", empty, empty, ".......B"],
+             {"d3": -2, "c4": -2, "f5": -2, "e6": -2}),
+        )
+        with BridgeProbe(self.bridge) as probe:
+            self.assert_ready(probe)
+            for index, (rows, expected) in enumerate(cases):
+                stages = self.search(probe, f"unusual-{index}", "".join(rows), "B", 6)
+                first, final = stages[0], stages[-1]
+                self.assertTrue(first["preliminary"] and first["all_candidates"])
+                self.assertEqual(first["score"]["bound"], "unreported")
+                self.assertEqual({(c["depth"], c["mpc_percent"]) for c in first["candidates"]}, {(1, 100)})
+                self.assertEqual({c["move"]: c["score"]["value"] for c in first["candidates"]}, expected)
+                self.assertTrue(final["all_candidates"])
+                self.assertFalse(final["preliminary"])
+
     def test_fixed_console_position_search_and_book(self):
         play = [f"play {('black', 'white')[index % 2]} {move}" for index, move in enumerate(WHITE_TRANSCRIPT)]
         replies = gtp(self.console, [
