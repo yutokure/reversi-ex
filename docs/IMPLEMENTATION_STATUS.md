@@ -1,5 +1,9 @@
 # 実装状況
 
+PR #3 は `codex/reversi-ex-next-generation` で更新している。ネイティブEX v6、独立したEgaroucid、UI・保存・復旧の現行状態と、製品採用を見送った研究の判定は [EXF 最終独立レビュー](EXRR_RESULTS.md#exf-最終独立レビュー) を参照。
+
+## 初期開発の記録
+
 - 作業ブランチ `codex/reversi-ex`。基点 `5886fd0a37e372fbab3e561411a1d1ec304a4135`。
 - 原作参照は `465c38e74a9cd9450c31bc2f9a09e75082e7ff6f`。ネイティブエンジンの指定版は `console_v7.8.2`／`0c1b84ef12829b68b6d178deb35e2630e7ab5a18`。
 
