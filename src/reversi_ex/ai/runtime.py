@@ -26,6 +26,7 @@ RULES_ID = "reversi-ex-v1"
 _STOP_GRACE = 0.15
 _EX_STARTUP_TIMEOUT = 3.0
 _EX_RETRY_DELAY = 15.0
+_CORE_PROFILES = (EX_NATIVE_VERSION, EX_EXPERIMENTAL_VERSION)
 
 
 class SearchKind(IntEnum):
@@ -763,7 +764,7 @@ class SearchRuntime:
         self._close_ex()
         if job is not None:
             job.phase = "reconnecting" if self._ex_crashes else "preparing"
-        load_core = profile.engine_version == EX_NATIVE_VERSION
+        load_core = profile.engine_version in _CORE_PROFILES
         worker = self._ex_process = _ExProcess(self._ex_python_only, load_core)
         startup_by = worker.launched_at + _EX_STARTUP_TIMEOUT
         while not worker.ready.is_set():
@@ -771,20 +772,24 @@ class SearchRuntime:
                 return "cancelled", "EX preparation was cancelled."
             if job is None:
                 with self._condition:
-                    if any(p.request.profile.engine_id != EngineId.EX for p in self._pending.values()):
+                    if (self._preparations
+                            or any(p.request.profile.engine_id != EngineId.EX for p in self._pending.values())):
                         return "preempted", "Another engine owns the search slot."
             entered, imported, _ = worker.startup
             phase = "core initialization" if imported else "search import" if entered else "process bootstrap"
-            if not worker.process.is_alive():
-                if imported and load_core and not self._ex_python_only:
-                    self._record_ex_crash()
-                return "failed", f"EX worker exited during {phase} (code {worker.process.exitcode})."
             remaining = startup_by - monotonic()
-            if remaining <= 0:
+            alive = worker.process.is_alive()
+            if not alive or remaining <= 0:
+                if load_core and imported and not self._ex_python_only:
+                    self._record_ex_crash()
+                if not alive:
+                    return "failed", f"EX worker exited during {phase} (code {worker.process.exitcode})."
                 return "startup_timeout", f"EX worker exceeded its startup limit during {phase}."
             worker.ready.wait(min(.005, remaining))
         entered, imported, prepared = worker.startup
         if prepared > startup_by:
+            if load_core and imported <= startup_by and not self._ex_python_only:
+                self._record_ex_crash()
             return "startup_timeout", "EX worker exceeded its startup limit during preparation."
         self.ex_startup_ms = tuple(1000 * (end - start) for start, end in (
             (worker.launched_at, entered), (entered, imported), (imported, prepared), (prepared, monotonic()),
@@ -818,7 +823,7 @@ class SearchRuntime:
 
         reusable = False
         try:
-            if request.profile.engine_version == EX_NATIVE_VERSION:
+            if request.profile.engine_version in _CORE_PROFILES:
                 installation = core_installation()
                 repaired = self._ex_python_only and self._crashed_installation != installation
                 retry = self._ex_python_only and self._ex_crashes < 2 and monotonic() >= self._ex_retry_at
@@ -891,7 +896,7 @@ class SearchRuntime:
                 cutoff = job.checkpoint_cutoff
                 if completed_at is None:
                     reusable = True
-                    if result is not None and result.backend in ("ex-native-generic-v2", "ex-native-avx2-v2"):
+                    if result is not None and result.backend and result.backend.startswith("ex-native-"):
                         self._ex_crashes = 0
                     if reply.status == "timeout" or received_at >= reply_by:
                         cost = max(0., received_at - deadline) + .003
@@ -906,7 +911,7 @@ class SearchRuntime:
             if job.stopped.is_set():
                 return interrupted_reply()
             native_failed = (not self._ex_python_only
-                             and request.profile.engine_version in (EX_NATIVE_VERSION, EX_EXPERIMENTAL_VERSION))
+                             and request.profile.engine_version in _CORE_PROFILES)
             if native_failed:
                 self._record_ex_crash()
             if (request.kind is SearchKind.GAME or native_failed) and checkpoint is not None:

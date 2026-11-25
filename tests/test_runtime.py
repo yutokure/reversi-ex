@@ -142,15 +142,15 @@ class RuntimeTests(unittest.TestCase):
                 engine.close()
                 self.assertTrue(engine.wait_closed(3))
 
-    def test_transient_crash_recovers_after_cooldown(self):
+    def test_transient_crash_recovers_for_both_native_profiles(self):
         from reversi_ex.ai.ex_core import available_core
+        from reversi_ex.ai.profiles import set_ex_experiment
+        from reversi_ex.storage.legacy_board import parse_legacy_board
 
         if available_core() is None:
             self.skipTest("Needs a native core for the successful retry")
-        board = initial_position(width=4, height=4)
-        profile = replace(resolve_profile("ex", "very_hard"), level=2)
-        engine = SearchRuntime()
-        def run(index):
+
+        def run(engine, board, profile, index):
             request = SearchRequest(SearchKind.GAME, "ex-probe", index, index, board, profile, 0, board.side_to_move)
             self.assertTrue(engine.submit(request))
             end = monotonic() + 5
@@ -159,16 +159,30 @@ class RuntimeTests(unittest.TestCase):
                     return reply
                 sleep(.002)
             self.fail("EX did not answer")
-        try:
-            with patch.object(search_runtime, "_ex_worker", ex_native_process_exit):
-                self.assertEqual(run(0).status, "failed")
-            self.assertEqual(run(1).result.backend, "ex-python-fallback")
-            engine._ex_retry_at = monotonic()
-            self.assertIn(run(2).result.backend, ("ex-native-generic-v2", "ex-native-avx2-v2"))
-            self.assertEqual(engine._ex_crashes, 0)
-        finally:
-            engine.close()
-            self.assertTrue(engine.wait_closed(3))
+
+        native = resolve_profile("ex", "very_hard")
+        exact = parse_legacy_board("\n".join(["#" * 64] * 63 + ["#BW.#BW.##W..#".ljust(64, "#")]))
+        for manual, board, profile in (
+            (False, initial_position(width=4, height=4), replace(native, level=2)),
+            (True, exact, set_ex_experiment(native, True)),
+        ):
+            with self.subTest(profile=profile.engine_version):
+                engine = SearchRuntime()
+                try:
+                    with patch.object(search_runtime, "_ex_worker", ex_native_process_exit):
+                        self.assertEqual(run(engine, board, profile, 0).status, "failed")
+                    self.assertTrue(run(engine, board, profile, 1).result.backend.startswith("ex-python"))
+                    if manual:
+                        engine.reconnect_ex()
+                    else:
+                        engine._ex_retry_at = monotonic()
+                    self.assertTrue(run(engine, board, profile, 2).result.backend.startswith("ex-native-"))
+                    self.assertFalse(engine._ex_python_only)
+                    self.assertFalse(engine._reconnect_ex.is_set())
+                    self.assertEqual(engine._ex_crashes, 0)
+                finally:
+                    engine.close()
+                    self.assertTrue(engine.wait_closed(3))
 
     def test_ex_startup_timeout_has_a_phase_and_can_be_retried(self):
         board = initial_position(width=4, height=4)
