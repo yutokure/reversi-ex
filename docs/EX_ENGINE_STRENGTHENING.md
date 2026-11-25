@@ -275,3 +275,7 @@ D0の目的変数は、元の手番視点で、実終局の自色−相手色を
 既定のVery HardとMasterは、固定深さでの一致と処理短縮を根拠に、`ex-v6-native`（プロファイル3、資産 `ex-v6-native-v3-1`）へ切り替えた。6段階は100／200／400／1,200／2,400／6,000ms、Masterの選択は3／6／10秒。旧v3・v5は保存済み設定または画面上の明示選択で使える。代替結果に実際のPythonの資産・バックエンドを記録する。
 
 再測定には `tools/benchmark-exai.py` の `--baseline-commit pr3 --baseline <固定PRの作業ツリー> --native-v6` を付ける。`performance --split tuning --fixed-only` は処理時間、`quality --split reserve` は独立終盤、`games --game-stage initial --settings product --comparison new:very_hard/old:very_hard --pair-count 1 --game-seconds 150 --checkpoint <JSONパス>` は初期盤面からの先後交換。標準序盤や中盤は `--game-stage game`／`mid`、同一400msは `--settings equal --equal-ms 400` を使う。ビルドしたDLL／共有ライブラリは `REVERSI_EX_NATIVE_CORE` で明示する。CPU・ソース・ライブラリハッシュ、予算、実応答、異常・未完走はJSON Linesで保存される。
+
+## EXRRの追加研究
+
+v6基準での教師・候補順位・残差と混合目的、専用終盤制御、大盤面と探索の比較、製品時間の先後交換を実施した。局面別の退化原因、採用条件、未達と再現方法は[EXRR検証記録](EXRR_RESULTS.md)にある。
