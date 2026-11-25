@@ -49,7 +49,7 @@ def validate_domain(row):
                 raise ValueError(("PV margin mismatch", row["index"], move, score))
 
 
-def summarize(dataset):
+def summarize(dataset, match_cohort):
     fields = ("quality", "scale", "family", "rule", "split", "stage")
     counts = {key: Counter() for key in fields}
     totals = Counter()
@@ -62,6 +62,12 @@ def summarize(dataset):
     label_hash = sha256()
     sample_counts = Counter()
     excluded = GEN["protected"]()
+    product_openings = set()
+    if match_cohort is not None:
+        openings = run_path(str(match_cohort))["openings"]
+        for position in (*openings(), next(openings(2026112813))):
+            product_openings.add(GEN["orbit"](GEN["rows_for"](position), position.side_to_move))
+        excluded.update(product_openings)
     fixtures = GEN["TOOLS"].parent / "tests/fixtures/exai"
     old_game_seeds = set(GEN["OLD"]["held_out_fixtures"]()[1])
     old_game_seeds.update(item["sequence_seed"] for item in GEN["final_openings"](fixtures))
@@ -119,6 +125,7 @@ def summarize(dataset):
             label_hash.update(GEN["json_line"](row).encode())
     return dict(
         **totals,
+        independent_product_starts_checked=len(product_openings),
         **counts,
         candidates_by_split=by_split,
         candidates_by_quality=by_quality,
@@ -183,13 +190,20 @@ def main():
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--core-sha256", help="Teacher binary used to produce the cohort.")
     parser.add_argument("--depth8", type=Path, metavar="NATIVE_CORE")
+    cohort = Path(__file__).with_name("benchmark-exf-matches.py")
+    parser.add_argument(
+        "--match-cohort",
+        type=Path,
+        default=cohort if cohort.is_file() else None,
+        help="Check product acceptance openings against all D1 partition keys.",
+    )
     args = parser.parse_args()
     if not __debug__:
         parser.error("The independent rule audit requires Python assertions to be enabled.")
     if args.depth8:
         print(json.dumps(deeper(args.dataset, args.depth8), sort_keys=True))
     else:
-        summary = summarize(args.dataset)
+        summary = summarize(args.dataset, args.match_cohort)
         indices = summary.pop("accepted_ids")
         if args.manifest:
             if not args.core_sha256 or len(bytes.fromhex(args.core_sha256)) != 32:

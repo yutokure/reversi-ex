@@ -1,0 +1,57 @@
+{
+  "candidate_passes": 960,
+  "pv_reaches_depth_or_end": 81560,
+  "roots": 10000,
+  "candidates": 81560,
+  "root_passes": 223,
+  "tied_best": 1088,
+  "independent_pv_replays": 3920,
+  "independent_product_starts_checked": 9,
+  "quality": {
+    "B": 8631,
+    "A": 1369
+  },
+  "scale": {
+    "v3-fixed-depth-points": 8631,
+    "rule-disc-margin": 1369
+  },
+  "family": {
+    "standard": 2185,
+    "odd": 1458,
+    "irregular": 1407,
+    "corners": 728,
+    "sandbox": 662,
+    "small": 1280,
+    "sparse64": 487,
+    "river": 581,
+    "dense64": 591,
+    "pass": 89,
+    "dungeon": 532
+  },
+  "rule": {
+    "most": 4996,
+    "least": 5004
+  },
+  "split": {
+    "train": 8204,
+    "tune": 892,
+    "test": 904
+  },
+  "stage": {
+    "early": 2920,
+    "mid": 3038,
+    "late": 4042
+  },
+  "candidates_by_split": {
+    "train": 67275,
+    "tune": 6987,
+    "test": 7298
+  },
+  "candidates_by_quality": {
+    "B": 77956,
+    "A": 3604
+  },
+  "labels_sha256": "9ddb12b2b7ff512f5b83e6c9c3e35f538cd63e1045842e742306183346b79cdf",
+  "native_sha256": "c1e341641be8c32d2553e1a85683284dc032ff9dbc800a950b3a6e33a6c60f75",
+  "accepted_index_mask_lsb": "777f7b7f7f7f7f1f775fff7f7f7f7f5bff5b7f7f7f3f7f7f7f7f773f7f7f7f5f7f6f7f7f7b77ff6b7f7f7f7f3f7f7f7fff6fff57ffcf3fbf77ef7fff7fff3fef7fdf7fbf7fffffff7fb77bdf7f7f7fff7fab7fff7f7fffef7faf7fff7fdf7fdf7fff7fff3fff7fef7fff7ffb7fff77fb7f7f7fff7fefffff73ff7b6f7f5f7fef7fff7fff7fc7bf5f7fdf7fff7fff77ff7fef77ff77ff7f5b7fff7fffffff7ff73feb7fff3f6f7f5f3fff7faff7df776f7f7f7fff7bef7f7f7fefffff7f7f7fff7fbf7fcfffff7fcf3f7f7fff7faf7feb7f7f7f7b7ffb7fff77e73ff77fefffdfff7fffffff6f7fff7fdf7fbf7fdf3fff7fff7f6fff4f7f7f7fbf7fff7faf7fef7faf7fef7fff7fef377f7f2f5ffb7f7f7fff7ffb7fff7fff3faf7fff7ffb7faf7fbf7fb77fef7faf7ffb7fff7fef7fff7fbf3fef77ff7fef7fff7bff7fff7fff7f4f7fdbfff37bdf7fff7fff7f6f77ff7fff77ef7f4fffff7f6fff6f7ffb777f7fff7fff3fdf7f6f7fff7fef77ef3fcf7f7f7fef7ff73fff7fbf7fbfff5f7fdf7fff7fff7f6f7fff7fff7f7f7fdf7fff7fef7fff7f7f7fff73df7fef7f5f7fef7f6f7fffffff7fff7fdf7fef77fb7fef7fef7fef77cfffff3fcf77ff7f773fdfffdb37bf772f7fffffcf7f7f7fcf7f7fffff7bff7f5b7fef7f7f7f4fffef7fff7fff7fff3f7fffef7fdf7fefffef3f6f7fef7f2f7f3fffcf7fff7fb77f2f7f3f7fdf7f6b7b7fffeb77db7f6f7fff37ff7f4f7fff7ffb7f7b7f6f7f6f37eb7fcf7f5f7fef7f7f7fcf7f777f677fff77ff77ff7fff7fafff7b77cf3fff7fff7fff77ef7fef7ffb7fef7fef7f7f7f9f7ff77fff7fff7fef7f5f7fff3f2f7f7f77ef7f7f7fff7fff77bf7fff7ffff7db7f6f7fff7febffff7fcf77ef7f6b7fdf7fff7fff7fff7fff7f5b7b6f7fff77ff7f7fffef7faf77ffffef7fdf7fff7f7b776f7b6fffff7fff7f7fff7f3fff7ffffff77f6f7f7f7f9f7fdf77f77f9b7feb7f7f3fff77ff7f7f7f7f7fff7fff37ef7febffff7fef7f6f3fff7fff7fff3ffb7f7f7fdf7feb7f7f7fef7f8f77d77f3f7ffff77b77ff7fff7fff7fdb7fdf7f7f7ffb7fff7ffb7fef7f7f3f7f7f5f7bf3ff7f7fff7fff7f2f7fff7f6b7fff7fff7f6f7fdf7fcf3fdf7fff7fff3fef7fdf7f6fffff7fbf7ffff7df7fff3ffb7fff3fdfb77f7fbf7fbf7f5f7fdff7ff7f1f7f7b7fff7fff7bff7fef7fef7f6bbfaf7f5b7f7b775f7f7f7fdfff4f7fff3f3f77ffffeb7fef7fff3f6f7fdf77ff7fff7fef7fbb7fcf7fdb7f9f7fefffef777f3fff77abffff77ef7f7b7f7fffef7ff77ff77feb3f5b7fff77af7bffffff7fff7fdb7f6f7fbfbfff7bef7fffffeb7faf7fbfffcf3bff7fff7fff7f9f77ef7f3f7fcf7fff7feb7faffffb7ffb7f5f7fbf7faf3f8f7fbf7f9f373f7fbf7fff7f8fbfff7f6f7e8f7f6f7fff7fdf7faf7b67779f7f8f7f0f7fdfffbf7f0f7fbf7f8ff7bf37ab7f5f7f7f7f77ffcfbf5f3fcf7fffffdf3f7b7feb7fdf7fef7fff77ab773f7fafffff7fffffff7f7f7f777fefbfaf7fef779f7fff77ffff6fff5b7f6f778fffff7fff7fff7f5f7fef7ffffff77f57ffbb3fef7f6f37ffff7fbfb77f9b7feb7fbf7fef77ef7fef7fffffff7fff7fff7f7f7fbb7fef375f7fbf7fef7f6f7fdf7f6b7fef3fff7feb7f6f7fef772f7fff7fff7fff7fff7fef7feb7fefefff77df7fdf7fdf7fff7fcf77ef77ef3f7f37dfffdbffffffff777f7bbf7b7f7fff7f7fbfaf7feb7fef7fff7fef7fef7f2b7fffffeb7ffb7f7f7fff7f9f7fff7fbf7faf3fef7fef7fff77cf7fbfffaf7fef772f7f2b773f7fff773f7fbf7fef3fff7feb7f7f778fffff7fff7f7fff5f7fcf7fbf77ff7f7f777f7ffb773fffad7faf7fff7fdf77bf7faf7faf778f7fff3f7f7fff7b8fff4f7fdf7f3f7fbf7fff7fff7fff7fdf57eb7f6f7fff7fdf773f7fdf775f7fff7f1f7ffb7fbf7fef7fef7fbf7fdf7ff77fbf3fff7fbf7fbf7fbf77fffffff75f7f9b7fab7fcf7fff7fff3fdf7f1f37bf7feb7faf7fcf378f7f3f77ef7f2f7fb77baf7f9f7f2f7fab7faf7fbf7fdf7faf0f"
+}
