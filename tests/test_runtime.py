@@ -142,6 +142,34 @@ class RuntimeTests(unittest.TestCase):
                 engine.close()
                 self.assertTrue(engine.wait_closed(3))
 
+    def test_transient_crash_recovers_after_cooldown(self):
+        from reversi_ex.ai.ex_core import available_core
+
+        if available_core() is None:
+            self.skipTest("Needs a native core for the successful retry")
+        board = initial_position(width=4, height=4)
+        profile = replace(resolve_profile("ex", "very_hard"), level=2)
+        engine = SearchRuntime()
+        def run(index):
+            request = SearchRequest(SearchKind.GAME, "ex-probe", index, index, board, profile, 0, board.side_to_move)
+            self.assertTrue(engine.submit(request))
+            end = monotonic() + 5
+            while monotonic() < end:
+                if (reply := engine.poll(request)) is not None:
+                    return reply
+                sleep(.002)
+            self.fail("EX did not answer")
+        try:
+            with patch.object(search_runtime, "_ex_worker", ex_native_process_exit):
+                self.assertEqual(run(0).status, "failed")
+            self.assertEqual(run(1).result.backend, "ex-python-fallback")
+            engine._ex_retry_at = monotonic()
+            self.assertIn(run(2).result.backend, ("ex-native-generic-v2", "ex-native-avx2-v2"))
+            self.assertEqual(engine._ex_crashes, 0)
+        finally:
+            engine.close()
+            self.assertTrue(engine.wait_closed(3))
+
     def test_ex_startup_timeout_has_a_phase_and_can_be_retried(self):
         board = initial_position(width=4, height=4)
         profile = replace(resolve_profile("ex", "very_hard"), level=2)

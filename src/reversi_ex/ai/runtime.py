@@ -784,6 +784,8 @@ class SearchRuntime:
                 return "startup_timeout", f"EX worker exceeded its startup limit during {phase}."
             worker.ready.wait(min(.005, remaining))
         entered, imported, prepared = worker.startup
+        if prepared > startup_by:
+            return "startup_timeout", "EX worker exceeded its startup limit during preparation."
         self.ex_startup_ms = tuple(1000 * (end - start) for start, end in (
             (worker.launched_at, entered), (entered, imported), (imported, prepared), (prepared, monotonic()),
         ))
@@ -889,6 +891,8 @@ class SearchRuntime:
                 cutoff = job.checkpoint_cutoff
                 if completed_at is None:
                     reusable = True
+                    if result is not None and result.backend in ("ex-native-generic-v2", "ex-native-avx2-v2"):
+                        self._ex_crashes = 0
                     if reply.status == "timeout" or received_at >= reply_by:
                         cost = max(0., received_at - deadline) + .003
                         self._return_cost[cost_key] = min(.060, max(cost, .9 * reserve))

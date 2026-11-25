@@ -271,4 +271,5 @@ class NextSearchTests(unittest.TestCase):
         fixed = search_ex(position, profile, fixed_depth=5, candidate_range=purpose,
                           experiment=experiment, metrics=metrics)
         self.assertEqual(metrics.lmr_trials, 0)
-        self.assertEqual(fixed, expected)
+        self.assertEqual((fixed.search_policy, fixed.search_revision), ("ex-python-research", None))
+        self.assertEqual(fixed, replace(expected, search_policy=fixed.search_policy, search_revision=None))

@@ -62,7 +62,7 @@ def host(directory, core, script):
             child.stdout.close()
 
 
-def play(root, hosts, new_color, level, owner):
+def play(root, hosts, new_color, levels, owner):
     position = root
     stats = {side: {"requests": 0, "over": 0, "peak_ms": 0, "fallback": 0,
                     "backend_switch": 0, "deadline": 0} for side in hosts}
@@ -75,7 +75,7 @@ def play(root, hosts, new_color, level, owner):
         side = "new" if position.side_to_move is new_color else "old"
         player = hosts[side]
         payload = {"board": serialize_legacy_board(position), "side": int(position.side_to_move),
-                   "rule": position.victory.value, "level": level, "owner": owner}
+                   "rule": position.victory.value, "level": levels[side], "owner": owner}
         player.stdin.write(json.dumps(payload) + "\n")
         player.stdin.flush()
         if not select([player.stdout], [], [], 16)[0]:
@@ -103,6 +103,7 @@ def main():
     parser.add_argument("--candidate", default=ROOT, type=Path)
     parser.add_argument("--candidate-core", required=True, type=Path)
     parser.add_argument("--level", choices=("very_hard", "master"), required=True)
+    parser.add_argument("--opponent-level", choices=("hard", "very_hard", "master"))
     parser.add_argument("--indices", nargs="+", type=int, choices=range(8), required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     options = parser.parse_args()
@@ -110,6 +111,9 @@ def main():
              "new": (options.candidate.resolve(), options.candidate_core.resolve())}
     sources = {k: identity(directory, core) for k, (directory, core) in cores.items()}
     plan = {"engines": sources, "level": options.level, "seed": "EXF-product|2026112611"}
+    levels = {"new": options.level, "old": options.opponent_level or options.level}
+    if options.opponent_level:
+        plan["opponent_level"] = options.opponent_level
     rows = {}
     if options.checkpoint.exists():
         previous = json.loads(options.checkpoint.read_text())
@@ -126,7 +130,7 @@ def main():
             with ExitStack() as stack:
                 hosts = {k: stack.enter_context(host(d, c, ROOT / "tools/benchmark-exf-runtime.py"))
                          for k, (d, c) in cores.items()}
-                rows[key] = dict(position=cases[i].position_hash, **play(cases[i], hosts, color, options.level, key))
+                rows[key] = dict(position=cases[i].position_hash, **play(cases[i], hosts, color, levels, key))
             temporary = options.checkpoint.with_suffix(".tmp")
             temporary.write_text(json.dumps({"plan": plan, "games": rows}, sort_keys=True))
             temporary.replace(options.checkpoint)
