@@ -48,3 +48,68 @@ PYTHONPATH=src taskset -c 1 python tools/benchmark-exrr-terrain.py \
   --baseline /tmp/exrr-pr3-teacher.so --candidate /tmp/exrr-frozen.so \
   --checkpoint /tmp/exrr-terrain.json
 ```
+
+## 特殊盤の製品時間による全局比較
+
+上の着手比較とは別に、評価学習にも標準盤のStage Dにも使っていない3開始局面を、最初の探索前に固定した。ランダムな合法序盤を進めた後の盤面と手番を掲載する。ダンジョンは指定seedで得られた単室の盤面であり、複数の部屋や狭窄点を持つダンジョンでの棋力はこの対戦からは判定できない。
+
+| 開始局面 | seed | 手番 | 開始盤面（各行を / で区切る） |
+|---|---:|---|---|
+| 6×6 不規則壁・多数、4手後 | 2026112587 | 黒 | `...#../..W..#/#BWB../.WWB.#/....B./....#.` |
+| 7×5 矩形・少数、5手後 | 2026112588 | 白 | `..BB.../.WWBW../..BBB../......./.......` |
+| 8×8 ダンジョン・少数、8手後 | 2026112589 | 黒 | `########/#......#/#W.....#/#.WW...#/#BBWB..#/#WWWW..#/#.B....#/########` |
+
+凍結版 `a574304` と旧v6 `d1f9bbc` をそれぞれのPythonコードとGenericライブラリで動かした。難易度を揃え、各開始局面で新側の黒・白を交換。1局の打ち切り上限はVery Hard 100秒、Master 235秒。双方とも思考時間は製品既定の2.4秒・6秒のまま。独立比較の単位は各難易度3開始ペアで、二つの難易度の対局は同じ開始局面を再利用した。CPU4に1スレッドを固定し、Egaroucidの副次対戦の完了後に実行した。他のCPUには標準盤比較の負荷があった。事後観察であるため製品昇格やStage Dの標本数には加えない。
+
+**Very Hard・Masterとも3/6（50%）で、全12局が完走した。** 各開始ペアはいずれも1勝1敗だった。表中の石数は「黒石−白石」、時間は各局の総経過秒。得点は新側視点である。
+
+| 予算・開始局面 | 新側が黒の石数・得点・秒 | 新側が白の石数・得点・秒 |
+|---|---|---|
+| 2.4秒・不規則壁多数 | 22−9、1、12.14 | 22−9、0、12.06 |
+| 2.4秒・矩形少数 | 14−21、1、25.93 | 13−21、0、25.05 |
+| 2.4秒・ダンジョン少数 | 19−17、0、22.83 | 19−17、1、21.98 |
+| 6秒・不規則壁多数 | 22−9、1、26.52 | 22−9、0、26.46 |
+| 6秒・矩形少数 | 12−23、1、58.43 | 15−20、0、62.08 |
+| 6秒・ダンジョン少数 | 19−17、0、39.66 | 19−17、1、39.73 |
+
+棋譜が先後交換後も一致したのは、両予算の不規則壁多数と2.4秒のダンジョン少数。矩形少数は2.4秒の6手目（E5/A2）、6秒の1手目（E4/C4）で分かれ、6秒のダンジョン少数も12手目（F6/C2）で分かれた。着手に差が現れたペアも勝敗は同じ色が制した。各難易度3独立ペアからの分布自由なHoeffding 95%区間は0〜100%。特殊盤での優越・非劣化を統計的に示す精度はない。
+
+| 製品設定・版 | 着手 | 期限で完成反復を返した着手 | 探索呼出P50 / P95 (ms) | 最大予算超過 (ms) | 呼出時間 / CPU時間合計 (秒) |
+|---|---:|---:|---:|---:|---:|
+| Very Hard 凍結版 | 73 | 23 | 5.6 / 2,401.0 | 21.75 | 59.31 / 47.14 |
+| Very Hard 旧v6 | 72 | 22 | 20.1 / 2,400.7 | 2.02 | 60.64 / 48.20 |
+| Master 凍結版 | 71 | 19 | 5.5 / 6,000.3 | 0.59 | 124.78 / 113.61 |
+| Master 旧v6 | 75 | 19 | 9.8 / 6,000.2 | 0.77 | 128.06 / 116.04 |
+
+対戦の総経過はVery Hard 119.99秒、Master 252.87秒。両版の全291着手が `ex-native-generic-v2` から返り、合法手なしの異常終了・未完走・Pythonまたは代替手へのfallbackはすべて0。RIVER・疎64・密64について今回の全局得点は未計測。これらの地形では上の13局面試験の結果を用いる。
+
+再現時は表の盤面を固定し、凍結チェックアウトで次を実行する。Genericライブラリのハッシュとビルド手順は上段と同じ。旧版のワークツリーには `d1f9bbc` を展開しておく。コードは先後を交換した対局の終局石数と期限超過・代替を含むカウンターを出力する。
+
+```sh
+git worktree add --detach /tmp/exrr-terrain-match-frozen a574304de64a9eaeb782c378c0ba7f6ad6aee361
+cd /tmp/exrr-terrain-match-frozen
+PYTHONPATH=src REVERSI_EX_NATIVE_CORE=/tmp/exrr-frozen.so taskset -c 4 python - <<'PY'
+from pathlib import Path
+from runpy import run_path
+from time import monotonic
+from reversi_ex.domain import Cell, Victory, opponent
+from reversi_ex.storage.legacy_board import parse_legacy_board
+
+bench = run_path("tools/benchmark-exai.py")
+old = bench["Baseline"](Path("/tmp/exrr-pr3-baseline"), bench["V6_BASELINE_COMMIT"])
+options = bench["SearchControls"](native_v6=True)
+starts = [
+    (Cell.BLACK, Victory.MOST, "...#../..W..#/#BWB../.WWB.#/....B./....#."),
+    (Cell.WHITE, Victory.LEAST, "..BB.../.WWBW../..BBB../......./......."),
+    (Cell.BLACK, Victory.LEAST, "########/#......#/#W.....#/#.WW...#/#BBWB..#/#WWWW..#/#.B....#/########"),
+]
+for level, cap in (("very_hard", 100), ("master", 235)):
+    for side, rule, rows in starts:
+        root = parse_legacy_board(rows.replace("/", "\n"), side_to_move=side, victory=rule)
+        for color in (Cell.BLACK, Cell.WHITE):
+            players = {color: f"new:{level}", opponent(color): f"old:{level}"}
+            start = monotonic()
+            result, counts, plies, error = bench["game"](root, players, old, None, start + cap, controls=options)
+            print(level, root.position_hash, color.name, result, counts, plies, error, monotonic() - start)
+PY
+```
