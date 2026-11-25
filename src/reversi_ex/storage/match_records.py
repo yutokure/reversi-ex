@@ -196,7 +196,10 @@ def _read_event(value: object, legacy_ex: bool) -> MatchEvent:
             trace = _object(data["search"])
             search = SearchTrace(
                 _string(trace.get("engine_version")), _string(trace.get("backend")),
-                **{key: _string(trace[key]) for key in ("asset_id", "search_policy", "search_revision")
+                depth=_integer(trace["depth"]) if trace.get("depth") is not None else None,
+                **{key: _string(trace[key]) for key in (
+                    "asset_id", "search_policy", "search_revision", "source", "completeness", "candidate_range",
+                )
                    if trace.get(key) is not None},
             )
         return MoveApplied(match_id, sequence, color, _read_move(data.get("move")), search)

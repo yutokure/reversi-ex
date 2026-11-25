@@ -7,6 +7,8 @@ from hashlib import blake2b
 from random import Random
 from uuid import uuid4
 
+from reversi_ex.ai.native import NativeResult
+from reversi_ex.ai.result import CandidateRange
 from reversi_ex.ai.profiles import EX_ENGINE_VERSION, DifficultyId, EngineId
 from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime, capability_reason
 from reversi_ex.domain import (
@@ -530,7 +532,15 @@ class GameSession:
             if result is not None and result.backend is not None:
                 version = (EX_ENGINE_VERSION if result.backend == "ex-python-fallback"
                            else reply.request.profile.engine_version)
-                search = SearchTrace(version, result.backend, result.asset_id, result.search_policy, result.search_revision)
+                scope = result.candidate_range
+                if isinstance(result, NativeResult):
+                    scope = CandidateRange.ALL_CANDIDATES if result.all_candidates else CandidateRange.BEST_MOVE
+                if result.source == "fallback":
+                    scope = None  # A legal move was found before a ranked comparison completed.
+                search = SearchTrace(
+                    version, result.backend, result.asset_id, result.search_policy, result.search_revision,
+                    source=result.source, depth=result.depth, completeness=result.completeness, candidate_range=scope,
+                )
             return self._commit_move(coordinate, search)
         return ()
 

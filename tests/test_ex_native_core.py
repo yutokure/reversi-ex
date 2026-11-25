@@ -189,16 +189,20 @@ class GenericNativeCoreTests(unittest.TestCase):
                          (profile.engine_version, f"ex-native-{self.core.variant}-v2", ex_evaluation_asset(profile)))
         self.assertEqual(move.search.search_policy, "ex-v6-controller-1")
         self.assertEqual(move.search.search_revision, self.core.search_revision)
+        self.assertEqual((move.search.source, move.search.depth, move.search.completeness, move.search.candidate_range),
+                         ("search", 3, "estimated", "best_move"))
         with TemporaryDirectory() as directory:
             path = Path(directory) / "match.json"
             save_match(path, game)
             self.assertEqual(load_match(path).latest.last_move, move)
             legacy = json.loads(path.read_text())
             trace = legacy["events"][0]["search"]
-            del trace["search_revision"], trace["search_policy"]
+            newer = ("search_revision", "search_policy", "source", "depth", "completeness", "candidate_range")
+            for key in newer:
+                del trace[key]
             path.write_text(json.dumps(legacy))
             self.assertEqual(load_match(path).latest.last_move.search,
-                             replace(move.search, search_revision=None, search_policy=None))
+                             replace(move.search, **dict.fromkeys(newer)))
 
     def test_native_midgame_cancels_between_completed_checkpoints(self):
         cancelled = Event()

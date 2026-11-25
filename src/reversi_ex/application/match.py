@@ -15,6 +15,10 @@ class SearchTrace:
     asset_id: str | None = None
     search_policy: str | None = None
     search_revision: str | None = None
+    source: str | None = None
+    depth: int | None = None
+    completeness: str | None = None
+    candidate_range: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
