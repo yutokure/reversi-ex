@@ -12,7 +12,8 @@ from os import environ
 from pathlib import Path
 import platform
 from statistics import mean, median
-from subprocess import check_output
+from subprocess import check_output, run
+from tempfile import TemporaryDirectory
 import sys
 from time import perf_counter, process_time, sleep
 from unittest.mock import patch
@@ -36,7 +37,8 @@ from reversi_ex.storage.legacy_board import parse_legacy_board
 BASELINE_COMMIT = "aa21c58a5c8400e0c0bfbc55d1e3dc40d9dc2884"
 V3_BASELINE_COMMIT = "357adda9761c682a9c930e4b254d8c5e294a0d00"
 PR3_BASELINE_COMMIT = "e46ca5dbd03b69000bd31b55f52166fadb710a46"
-BASELINE_COMMITS = {"legacy": BASELINE_COMMIT, "v3": V3_BASELINE_COMMIT, "pr3": PR3_BASELINE_COMMIT}
+V6_BASELINE_COMMIT = "d1f9bbced4d4af8b587a6e43c43c58df0bfb53be"
+BASELINE_COMMITS = {"v6": V6_BASELINE_COMMIT, "legacy": BASELINE_COMMIT, "v3": V3_BASELINE_COMMIT, "pr3": PR3_BASELINE_COMMIT}
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "exai"
 LEVELS = ("hard", "very_hard", "master")
@@ -122,7 +124,12 @@ def load_case(data):
 
 def load_cases(split, groups, rules):
     path = FIXTURES / ("standard-9-empty.json" if split == "regression" else split + ".json")
-    records = json.loads(path.read_text(encoding="utf-8"))
+    if split == "exrr-final":
+        from exrr_cohort import final_openings
+
+        records = final_openings(FIXTURES)
+    else:
+        records = json.loads(path.read_text(encoding="utf-8"))
     if split == "regression":
         records = [records, *json.loads((FIXTURES / "rule-cases.json").read_text(encoding="utf-8"))]
     return [(record, load_case(record)) for record in records
@@ -174,14 +181,16 @@ class Baseline:
     def __init__(self, checkout, commit=BASELINE_COMMIT):
         checkout = checkout.resolve()
         self.commit = commit
-        self.modern = commit in (V3_BASELINE_COMMIT, PR3_BASELINE_COMMIT)
+        self.modern = commit in (V3_BASELINE_COMMIT, PR3_BASELINE_COMMIT, V6_BASELINE_COMMIT)
         directory = checkout / "src" / "reversi_ex"
         filenames = ["__init__.py", "ai/search.py", "ai/result.py", "ai/profiles.py",
                      "domain/__init__.py", "domain/board.py", "domain/modes.py", "domain/rules.py"]
         if self.modern:
             filenames.extend(("ai/bitboard.py", "ai/evaluation.py", "ai/runtime.py", "ai/worker.py"))
-        if commit == PR3_BASELINE_COMMIT:
+        if commit in (PR3_BASELINE_COMMIT, V6_BASELINE_COMMIT):
             filenames.extend(("ai/_learned_v4.py", "ai/ex_core.py"))
+        if commit == V6_BASELINE_COMMIT:
+            filenames.extend(("ai/native_search.py", "ai/pattern_v6.py"))
         for filename in filenames:
             contents = check_output(["git", "-C", str(ROOT), "show", f"{commit}:src/reversi_ex/{filename}"])
             if (directory / filename).read_bytes() != contents:
@@ -196,6 +205,23 @@ class Baseline:
         self.profile = import_module(namespace + ".ai.profiles")
         self.board = import_module(namespace + ".domain.board")
         self.bitboard = import_module(namespace + ".ai.bitboard") if self.modern else None
+
+        self.core_sha256 = None
+        if commit == V6_BASELINE_COMMIT:
+            # Build from Git objects so the baseline can never inherit today's
+            # working tree or REVERSI_EX_NATIVE_CORE override.
+            self._build = TemporaryDirectory(prefix="exrr-baseline-")
+            build = Path(self._build.name)
+            for name in ("ex_core.cpp", "midgame.inl", "evaluation_v3.inl"):
+                (build / name).write_bytes(check_output([
+                    "git", "-C", str(ROOT), "show", f"{commit}:native/ex_core/{name}",
+                ]))
+            library = build / "baseline.so"
+            run(["g++", "-std=c++20", "-O3", "-fPIC", "-shared", "-fvisibility=hidden",
+                 str(build / "ex_core.cpp"), "-o", str(library)], check=True)
+            core = import_module(namespace + ".ai.ex_core").NativeExCore(library)
+            import_module(namespace + ".ai.native_search").available_core = lambda: core
+            self.core_sha256 = sha256(library.read_bytes()).hexdigest()
 
     def convert(self, position):
         topology = position.topology
@@ -315,8 +341,7 @@ def search_limits(module, limit, *, native_v6=False, align_iterations=False):
             yield lambda: reached
             return
 
-        from reversi_ex.ai.ex_core import NativeExCore
-
+        NativeExCore = import_module(module.__package__ + ".ex_core").NativeExCore
         native_search = NativeExCore.search_midgame
 
         def capped_native(*args, **kwargs):
@@ -339,7 +364,9 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
             controls=SearchControls(), baseline_evaluator=None):
     checkpoint_ms = []
     depth = depth or controls.fixed_depth
-    native_candidate = side == "new" and controls.native_v6
+    native_candidate = level in ("very_hard", "master") and (
+        side == "new" and controls.native_v6 or side == "old" and baseline.commit == V6_BASELINE_COMMIT
+    )
     if controls.node_limit is not None and not native_candidate:
         depth = depth or 128
     metrics = module = None
@@ -789,7 +816,7 @@ def main():
     parser.add_argument("--baseline-evaluation-version", choices=(2, 3, 4, 5), type=int)
     parser.add_argument("--baseline-experiment", action="store_true", help="Use the pinned PR #3 v5 profile.")
     parser.add_argument("--native-v6", action="store_true", help="Select the native v6 Very Hard and Master profile.")
-    parser.add_argument("--split", choices=("tuning", "holdout", "reserve", "regression"), default="holdout")
+    parser.add_argument("--split", choices=("tuning", "holdout", "reserve", "regression", "exrr-final"), default="holdout")
     parser.add_argument("--group", action="append", default=[])
     parser.add_argument("--rule", action="append", choices=tuple(Victory), default=[])
     parser.add_argument("--case", action="append", default=[], help="Include only these fixture IDs.")
@@ -828,6 +855,8 @@ def main():
                         help="Use an explicit Linux AVX2 bridge after checking the host CPU flags.")
     options = parser.parse_args()
     baseline_commit = BASELINE_COMMITS.get(options.baseline_commit, options.baseline_commit)
+    if options.split == "exrr-final" and options.operation not in ("games", "verify"):
+        parser.error("The final openings are reserved for frozen paired-game acceptance.")
     if options.baseline_experiment and baseline_commit != PR3_BASELINE_COMMIT:
         parser.error("The v5 baseline experiment requires --baseline-commit pr3.")
     if options.baseline_evaluation_version is not None and baseline_commit == BASELINE_COMMIT:
@@ -926,6 +955,7 @@ def main():
     ex_core_sha = sha256(core_file.read_bytes()).hexdigest() if core_file.is_file() else None
     emit("environment", platform=platform.platform(), cpu=cpu_model, python=platform.python_version(),
          baseline=baseline.commit if baseline is not None else None, sources_sha256=source_id,
+         baseline_core_sha256=baseline.core_sha256 if baseline else None,
          candidate=check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip(),
          search_module=str(Path(search.__file__).resolve()), search_controls=asdict(controls),
          ex_core_sha256=ex_core_sha,
@@ -952,7 +982,7 @@ def main():
                             experimental=options.experimental_profile, native_v6=options.native_v6)
         else:
             run_id = {
-                "baseline": baseline.commit, "head_sources": source_id, "split": options.split,
+                "baseline": baseline.commit, "baseline_core_sha256": baseline.core_sha256, "head_sources": source_id, "split": options.split,
                 "controls": asdict(controls), "stage": options.game_stage,
                 "fixtures": [(item["id"], position.position_hash) for item, position in cases],
                 "native_asset_id": egaroucid.asset_id if egaroucid is not None else None,

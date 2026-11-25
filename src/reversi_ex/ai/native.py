@@ -27,7 +27,9 @@ _ASSET_LOCK_PATH = _NATIVE_DIR / "asset-lock.json"
 _GENERIC_EXE = "egaroucid-bridge-generic.exe"
 _AVX2_EXE = "egaroucid-bridge-avx2.exe"
 _FORCE_GENERIC = "REVERSI_EX_FORCE_GENERIC"
-_CPU_PROBE_TIMEOUT = 1.0
+# The Generic process can take several seconds to launch on a cold system.
+# Charge the probe to preparation and reserve time for the selected bridge.
+_CPU_PROBE_TIMEOUT = 6.0
 _cpu_support: dict[Path, bool] = {}
 _VERIFY_ASSETS = "--verify-assets"
 _PROTOCOL = 3
@@ -151,7 +153,7 @@ def _supports_avx2(
 def _probe_avx2(directory: Path, deadline: float | None, cancelled: Callable[[], bool] | None) -> bool:
     if deadline is None and cancelled is None:
         return _supports_avx2(directory)
-    remaining = _CPU_PROBE_TIMEOUT if deadline is None else min(_CPU_PROBE_TIMEOUT, deadline - monotonic())
+    remaining = _CPU_PROBE_TIMEOUT if deadline is None else min(_CPU_PROBE_TIMEOUT, (deadline - monotonic()) * 0.6)
     return remaining > 0 and _supports_avx2(directory, remaining, cancelled)
 
 
@@ -719,6 +721,17 @@ class NativeBridge:
                 book = previous.book
             self._verified = _VerifiedAssets(connection.ready["engine_version"], connection.assets, connection.base, book)
 
+    def _connect(
+        self, path: Path, profile: EngineProfile, deadline: float,
+        cancelled: Callable[[], bool], timeout_status: str,
+    ) -> _Connection:
+        with ExitStack() as opening:
+            child, inbox = opening.enter_context(_bridge_process(path))
+            ready, assets, base = _initialize_bridge(child, inbox, deadline, cancelled, profile, path, timeout_status)
+            connection = _Connection(child, inbox, path, ready, assets, base)
+            self._stack.enter_context(opening.pop_all())
+        return connection
+
     def _prepare(
         self, profile: EngineProfile, deadline: float, cancelled: Callable[[], bool],
         timeout_status: str,
@@ -732,9 +745,17 @@ class NativeBridge:
         if connection is None:
             path = _execution_path(self._bridge_path, deadline, cancelled, timeout_status)
             check()
-            child, inbox = self._stack.enter_context(_bridge_process(path))
-            ready, assets, base = _initialize_bridge(child, inbox, deadline, cancelled, profile, path, timeout_status)
-            connection = self._connection = _Connection(child, inbox, path, ready, assets, base)
+            try:
+                connection = self._connect(path, profile, deadline, cancelled, timeout_status)
+            except _BridgeFailure as exc:
+                # Only auto-selection may retry a launch failure. Both children
+                # share the original deadline and verify the same pinned assets.
+                if (self._bridge_path is not None or path.name.lower() != _AVX2_EXE
+                        or exc.status not in ("bridge_missing", "launch_failed", "bridge_exited", "cpu_unsupported")):
+                    raise
+                check()
+                connection = self._connect(path.with_name(_GENERIC_EXE), profile, deadline, cancelled, timeout_status)
+            self._connection = connection
             self._observe_assets(connection)
         else:
             cpu_target = "AVX2" if connection.path.name.lower() == _AVX2_EXE else "Generic"
@@ -781,7 +802,7 @@ class NativeBridge:
             nonlocal latest
             current = _completed_result(message, original, position, profile, legal)
             _check_progress(latest, current)
-            latest = replace(current, asset_id=asset_id)
+            latest = replace(current, asset_id=asset_id, backend=f"egaroucid-{connection.ready['cpu_target'].lower()}")
 
         try:
             try:
