@@ -413,10 +413,6 @@ def core_installation() -> CoreInstallation:
     return tuple(installed)
 
 
-def core_files_present() -> bool:
-    return bool(core_installation())
-
-
 def midgame_load_failed() -> bool:
     """The worker's last real load found no usable midgame implementation."""
     return _MIDGAME_UNAVAILABLE

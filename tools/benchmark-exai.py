@@ -467,6 +467,7 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
         "process_cpu_ms": process_cpu_ms if side != "native" else None,
         "runner_peak_rss_bytes": peak_rss,
         "node_limit": controls.node_limit, "node_limit_reached": limit_reached(),
+        "termination_reason": getattr(result, "termination_reason", None),
         "budget_overrun_ms": max(0, round(elapsed_ms - profile.budget_ms, 3)),
         "first_checkpoint_ms": checkpoint_ms[0] if checkpoint_ms else None,
         "last_checkpoint_ms": checkpoint_ms[-1] if checkpoint_ms else None,

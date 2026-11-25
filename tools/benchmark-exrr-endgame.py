@@ -27,7 +27,7 @@ def measure(position, scoring, scope, core):
                            candidate_range=scope, metrics=metrics)
         elapsed = (monotonic() - start) * 1000
     return result, {"total_ms": elapsed, "completed_ms": metrics.completed_ms, "nodes": metrics.nodes,
-                    "backend": result.backend, "status": result.status}
+                    "backend": result.backend, "status": result.status, "termination_reason": result.termination_reason}
 
 
 def check(case, pos, truth, scoring, scope, result):

@@ -378,6 +378,43 @@ class StudyAnalysisTest(unittest.TestCase):
         self.assertEqual(self.analysis.progress, (0, 3))
         self.assertEqual(self.runtime.submitted[-1].node_id, request.node_id)
 
+    def test_unproved_wdl_timeout_is_saved_displayed_and_exported_without_a_root_score(self):
+        import csv
+        from types import SimpleNamespace
+
+        from reversi_ex.presentation.research import _reply_label
+        from reversi_ex.storage.study_records import load_study_analysis, save_study_analysis
+
+        config = AnalysisConfig.choose("ex", "very_hard", visible=True, scoring_id="wdl")
+        self.study.set_analysis_config(config)
+        self.analysis.start_current()
+        request = self.runtime.submitted[-1]
+        base = result_for(request.position)
+        moves = tuple(ExCandidate(c.move, c.score, c.pv, value_kind="ex_points", scoring_id="ex_pt_v6_most",
+                                  depth=1, bound="exact", completeness="estimated") for c in base.candidates)
+        result = replace(base, candidates=moves, scoring_id="wdl", status="incomplete", score=None, bound=None,
+                         value_kind="uncomputed", completeness="uncomputed", termination_reason="timeout",
+                         legal_count=len(moves), candidate_range=CandidateRange.ALL_CANDIDATES,
+                         asset_id=ex_evaluation_asset(config.profile), backend="ex-native-generic-v2")
+        self.runtime.replies[request.job_id] = SearchReply(request, result.status, result)
+        self.analysis.update()
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "diagnostics.json"
+            save_study_analysis(path, self.study, self.analysis.evaluations)
+            entries = load_study_analysis(path, self.study)
+            self.assertEqual(entries[0].result, result)
+            csv_path = path.with_suffix(".csv")
+            export_analysis_csv(csv_path, self.study, entries)
+            with csv_path.open(encoding="utf-8-sig", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+        self.assertEqual([(r["scoring"], r["status"], r["termination_reason"]) for r in rows],
+                         [("ex_pt_v6_most", "complete", "timeout")] * len(moves))
+        self.assertFalse(any(r["scoring"] == "wdl" and r["value"] for r in rows))
+        english = SimpleNamespace(language=lambda _ja, en: en)
+        self.assertEqual(_reply_label(english, result.status, None, result), "Incomplete · Time limit reached")
+        self.analysis.start_full()
+        self.assertEqual(self.analysis.progress[0], 0)
+
     def test_rules_terminal_is_reusable_without_candidate_coverage_or_readiness(self):
         for engine in ("ex", "egaroucid"):
             with self.subTest(engine=engine):

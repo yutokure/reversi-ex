@@ -1,6 +1,6 @@
 """Shared engine results expressed from the original position's turn."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 from ..domain.board import Color, Coordinate
@@ -64,3 +64,10 @@ class EngineResult:
     selective: bool = False
     backend: str | None = None
     search_policy: str | None = None
+    termination_reason: str | None = field(default=None, kw_only=True)
+
+    def has_unresolved_proof(self, requested: str | None) -> bool:
+        """A verified iteration exists, but the requested root proof is outstanding."""
+        return (requested in ("actual_discs", "wdl") and self.scoring_id == requested
+                and self.source == "search" and self.completeness != "exact"
+                and bool(self.candidates) and isinstance(self.candidates[0], ExCandidate))

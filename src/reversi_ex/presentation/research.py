@@ -74,6 +74,9 @@ _TERMS = {
     "fallback": ("暫定手", "Fallback"), "none": ("評価なし", "No evaluation"),
     "discs": ("石", "discs"),
     "terminal_line_disc_difference": ("読み切った手順の実石差", "Actual discs in resolved line"),
+    "depth_limit": ("深さ上限", "Depth limit reached"), "node_limit": ("ノード上限", "Node limit reached"),
+    "invalid_checkpoint": ("探索結果の検証エラー", "Checkpoint validation failed"),
+    "worker_exit": ("ワーカー異常終了", "Worker exited"),
     "timeout": ("時間切れ", "Time limit reached"), "cancelled": ("停止済み", "Stopped"),
     "preempted": ("別の探索を優先", "Paused for another search"),
     "unsupported": ("解析条件が非対応", "Unsupported analysis settings"),
@@ -118,10 +121,12 @@ def _term(skin: Skin, value: str | None) -> str:
     return skin.language(*_TERMS[value]) if value in _TERMS else value
 
 
-def _reply_label(skin: Skin, status: str, error: str | None) -> str:
+def _reply_label(skin: Skin, status: str, error: str | None, result: EngineResult | None = None) -> str:
     if error in _CAPABILITY_LABELS:
         return _term(skin, _CAPABILITY_LABELS[error])
     label = _term(skin, status)
+    if result and result.termination_reason and result.termination_reason != status:
+        label += f" · {_term(skin, result.termination_reason)}"
     return f"{label} · {error}" if error else label
 
 
@@ -818,7 +823,7 @@ class ResearchPanel:
             skin.button(surface, "research-compact-search", label, control, self._toggle_current, text_size=16)
             reply = self.analysis.current_reply
             if reply is not None:
-                skin.text(surface, _reply_label(skin, reply.status, reply.error), status.midleft,
+                skin.text(surface, _reply_label(skin, reply.status, reply.error, reply.result), status.midleft,
                           size=15, color=palette.TEXT_MUTED, width=status.width, align="midleft")
             return
 
@@ -1004,9 +1009,9 @@ class ResearchPanel:
         elif self.analysis.current_pending:
             status = t("現局面を解析中", "Analyzing position")
         elif reply is not None:
-            status = _reply_label(skin, reply.status, reply.error)
+            status = _reply_label(skin, reply.status, reply.error, reply.result)
         else:
-            status = _term(skin, "uncomputed" if result is None else result.status)
+            status = _reply_label(skin, result.status, None, result) if result else _term(skin, "uncomputed")
         if result is not None and result.source == "fallback":
             status += f" · {_term(skin, 'fallback')}"
         finished, total = self.analysis.progress
@@ -1014,7 +1019,7 @@ class ResearchPanel:
             status = f"{finished}/{total} · {status}"
             if issues := self.analysis.issues:
                 issue = issues[-1]
-                status += f" · {len(issues)} · {_reply_label(skin, issue.status, issue.error)}"
+                status += f" · {len(issues)} · {_reply_label(skin, issue.status, issue.error, issue.result)}"
         status_row = _take_row(body, skin.font(13, False).get_linesize() + 4, gap=1)
         budget = f"{profile.budget_ms / 1000:g}"
         budget_label = t(f"上限 {budget}秒", f"Limit {budget}s")

@@ -37,12 +37,12 @@ def slow_probe(_kind, _reply_path):
 
 
 def ex_iteration_reply(request, depth):
-    if request.scoring_id == "actual_discs":
+    if request.scoring_id in ("actual_discs", "wdl"):
         candidates = tuple(ExCandidate(move.coordinate, depth, value_kind="ex_points", scoring_id="ex_pt_v2_most",
                                        depth=depth, bound="exact", completeness="estimated")
                            for move in legal_moves(request.position))
         return SearchReply(request, "incomplete", EngineResult(
-            candidates, "uncomputed", request.side_to_move, "actual_discs", "search", "incomplete",
+            candidates, "uncomputed", request.side_to_move, request.scoring_id, "search", "incomplete",
             depth, completeness="uncomputed", asset_id="builtin",
         ))
     return SearchReply(request, "complete", EngineResult(
@@ -256,7 +256,7 @@ class RuntimeTests(unittest.TestCase):
                         self.assertTrue(runtime.wait_closed(3))
 
     def test_ex_watchdog_reaps_and_returns_latest_eligible_checkpoint(self):
-        for seed, scoring_id in ((1, None), (1, "actual_discs"), (0, None), (2, None)):
+        for seed, scoring_id in ((1, None), (1, "actual_discs"), (1, "wdl"), (0, None), (2, None)):
             with self.subTest(seed=seed, scoring_id=scoring_id), TemporaryDirectory() as directory:
                 marker = Path(directory) / "worker-pid"
                 board = initial_position()
@@ -285,9 +285,9 @@ class RuntimeTests(unittest.TestCase):
                             result = reply.result
                             self.assertIsNotNone(result)
                             self.assertEqual((result.status, result.depth), ("timeout", 2))
-                            if scoring_id == "actual_discs":
-                                self.assertEqual((result.value_kind, result.scoring_id, result.score),
-                                                 ("uncomputed", "actual_discs", None))
+                            if scoring_id in ("actual_discs", "wdl"):
+                                self.assertEqual((result.value_kind, result.scoring_id, result.score,
+                                                  result.termination_reason), ("uncomputed", scoring_id, None, "timeout"))
                                 self.assertTrue(result.candidates)
                             else:
                                 self.assertEqual(result.score, 2)
@@ -299,7 +299,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_explicit_ex_stop_uses_the_parent_cutoff_and_invalidation_discards_everything(self):
         for action, seed, scoring_id in (("stop", 1, None), ("stop", 0, None), ("invalidate", 1, None),
-                                         ("stop", 1, "actual_discs")):
+                                         ("stop", 1, "actual_discs"), ("stop", 1, "wdl")):
             with self.subTest(action=action, pre_stop_checkpoint=seed), TemporaryDirectory() as directory:
                 marker = Path(directory) / "worker-ready"
                 board = initial_position()
@@ -330,7 +330,8 @@ class RuntimeTests(unittest.TestCase):
                         elif seed:
                             self.assertEqual((reply.status, reply.result.status, reply.result.depth),
                                              ("partial", "partial", 1))
-                            if scoring_id == "actual_discs":
+                            if scoring_id in ("actual_discs", "wdl"):
+                                self.assertEqual(reply.result.termination_reason, "cancelled")
                                 self.assertIsNone(reply.result.score)
                                 self.assertTrue(reply.result.candidates)
                         else:

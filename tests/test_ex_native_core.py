@@ -341,6 +341,33 @@ class GenericNativeCoreTests(unittest.TestCase):
         self.assertEqual((result.value_kind, result.status, result.score, result.bound),
                          ("win_draw_loss", "timeout", _reference_utility(pos, "wdl"), "exact"))
 
+    def test_unresolved_proof_retains_its_search_termination_reason(self):
+        from reversi_ex.ai.native_search import search_native_ex
+
+        position = initial_position()
+        snapshots = []
+        self.core.search_midgame(position, deadline=monotonic() + 2, depth_limit=1, all_candidates=True,
+                                 on_snapshot=lambda _, snap: snapshots.append(snap))
+        core = Mock(variant=self.core.variant, has_midgame=True, has_endgame_controller=True)
+        for requested in ("wdl", "actual_discs"):
+            for stop, expected in (("complete", "depth_limit"), ("timeout", "timeout"),
+                                   ("cancelled", "cancelled"), ("node_limit", "node_limit")):
+                def completed_iteration(_pos, *, on_snapshot, **_settings):
+                    on_snapshot(monotonic(), snapshots[0])
+                    return stop
+
+                core.search_midgame.side_effect = completed_iteration
+                with patch("reversi_ex.ai.native_search.available_core", return_value=core):
+                    result = search_native_ex(position, deadline=monotonic() + 2, depth_limit=1,
+                                              scope=CandidateRange.ALL_CANDIDATES, requested_scoring=requested,
+                                              retain_completed_on_cancel=True)
+                self.assertEqual((result.termination_reason, result.scoring_id, result.score, result.completeness),
+                                 (expected, requested, None, "uncomputed"))
+                self.assertEqual(result.status, "partial" if stop in ("cancelled", "node_limit") else "incomplete")
+                self.assertEqual(len(result.candidates), 4)
+                self.assertTrue(all(c.scoring_id == "ex_pt_v6_most" and c.depth == 1
+                                    and c.completeness == "estimated" and c.pv for c in result.candidates))
+
     def test_wdl_node_limit_does_not_publish_unfinished_candidates(self):
         pos = _position(("W...", "BWWW", ".BBW", "..BW"))
         published = []

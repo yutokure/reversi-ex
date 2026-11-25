@@ -21,10 +21,7 @@ def _has_evaluation(result: EngineResult, requested_scoring_id: str | None) -> b
     return (
         result.source not in ("none", "fallback")
         and result.status in ("complete", "timeout", "partial", "incomplete")
-        and ((result.score is not None and result.value_kind != "uncomputed") or (
-            requested_scoring_id == result.scoring_id == "actual_discs" and result.source == "search"
-            and any(isinstance(candidate, ExCandidate) for candidate in result.candidates)
-        ))
+        and ((result.score is not None and result.value_kind != "uncomputed") or result.has_unresolved_proof(requested_scoring_id))
     )
 
 

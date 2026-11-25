@@ -201,17 +201,21 @@ def search_native_ex(
             endgame_mode=mode,
         )
     except InterruptedError:
-        return replace(last, status="partial") if last is not None and retain_completed_on_cancel else None
+        status = "cancelled"
     except TimeoutError:
-        return replace(last, status="timeout") if last is not None and last.status != "incomplete" else last
+        status = "timeout"
     except (OSError, ValueError):
-        return replace(last, status="partial") if last is not None else None
-    if last is None:
+        status = "invalid_checkpoint"
+    if last is None or (status == "cancelled" and not retain_completed_on_cancel):
         return None
-    if status == "cancelled":
-        return replace(last, status="partial") if retain_completed_on_cancel else None
+    result_status = last.status
     if status == "timeout" and last.status != "incomplete":
-        return replace(last, status="timeout")
-    if status not in ("complete", "timeout"):
-        return replace(last, status="partial")
-    return last
+        result_status = "timeout"
+    elif status not in ("complete", "timeout"):
+        result_status = "partial"
+    reason = None
+    if last.has_unresolved_proof(requested_scoring):
+        reason = "depth_limit" if status == "complete" else status
+    if reason is None and result_status == last.status:
+        return last
+    return replace(last, status=result_status, termination_reason=reason)

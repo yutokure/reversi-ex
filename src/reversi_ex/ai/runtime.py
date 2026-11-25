@@ -87,8 +87,7 @@ class SearchReply:
     def has_checkpoint(self) -> bool:
         result = self.result
         return result is not None and (result.score is not None or (
-            self.request.profile.engine_id is EngineId.EX and self.request.scoring_id == "actual_discs"
-            and result.scoring_id == self.request.scoring_id and result.source == "search" and bool(result.candidates)
+            self.request.profile.engine_id is EngineId.EX and result.has_unresolved_proof(self.request.scoring_id)
         ))
 
 
@@ -696,7 +695,11 @@ class SearchRuntime:
             if checkpoint is not None and (cutoff is None or checkpoint[0] <= cutoff):
                 if cutoff is not None:
                     status = "partial"
-                return SearchReply(job.request, status, replace(checkpoint[1], status=status))
+                result = checkpoint[1]
+                reason = result.termination_reason
+                if result.has_unresolved_proof(request.scoring_id):
+                    reason = "cancelled" if cutoff is not None else ("worker_exit" if status == "partial" else status)
+                return SearchReply(job.request, status, replace(result, status=status, termination_reason=reason))
             return SearchReply(job.request, "timeout" if cutoff is None else "cancelled")
 
         reusable = False

@@ -421,8 +421,8 @@ def _read_evaluation(item: dict, document: StudyDocument) -> NodeEvaluation:
     )
     score = saved["score"]
     if score is None and not (
-        saved["value_kind"] == "uncomputed" and saved["scoring_id"] == "actual_discs"
-        and saved["source"] == "search" and saved["status"] in ("incomplete", "partial")
+        saved["value_kind"] == "uncomputed" and saved["scoring_id"] in ("actual_discs", "wdl")
+        and saved["source"] == "search" and saved["status"] in ("incomplete", "partial", "timeout")
         and candidates and all(isinstance(candidate, ExCandidate) for candidate in candidates)
     ):
         raise ValueError("An evaluated score must be an integer.")
@@ -441,6 +441,7 @@ def _read_evaluation(item: dict, document: StudyDocument) -> NodeEvaluation:
         selective=selective,
         backend=_optional_text(saved.get("backend"), "search backend"),
         search_policy=_optional_text(saved.get("search_policy"), "search policy"),
+        termination_reason=_optional_text(saved.get("termination_reason"), "termination reason"),
     )
     asset_id = _nonempty_text(item["asset_id"], "asset identity")
     result_asset_id = _optional_text(saved.get("asset_id"), "result asset identity")

@@ -32,7 +32,7 @@ def export_analysis_csv(
             "requested_scoring", "scoring", "value_kind", "unit", "perspective", "source",
             "status", "depth", "bound", "completeness", "mpc_percent", "rank", "move", "value", "pv", "pv_sources",
             "candidate_range", "legal_move_count", "pv_complete", "selective", "profile_version",
-            "backend", "branch_retired", "actual_engine_version", "search_policy",
+            "backend", "branch_retired", "actual_engine_version", "search_policy", "termination_reason",
         ))
         for entry in evaluations:
             node = document.node_by_id(entry.node_id)
@@ -53,7 +53,7 @@ def export_analysis_csv(
                     rank, _coordinate(candidate.move), score_for(value.score, value.perspective, view),
                     " ".join(map(_coordinate, candidate.pv)), " ".join(value.pv_sources),
                     result.candidate_range, result.legal_count, value.pv_complete, value.selective, profile.profile_version,
-                    value.backend, retired, entry.actual_engine_version, result.search_policy,
+                    value.backend, retired, entry.actual_engine_version, result.search_policy, result.termination_reason,
                 ))
             if result.score is not None:
                 writer.writerow((
@@ -61,5 +61,5 @@ def export_analysis_csv(
                     result.status, result.depth, result.bound, result.completeness, getattr(result, "mpc_percent", None),
                     None, None, score_for(result.score, result.perspective, view), None, None,
                     result.candidate_range, result.legal_count, result.pv_complete, result.selective, profile.profile_version,
-                    result.backend, retired, entry.actual_engine_version, result.search_policy,
+                    result.backend, retired, entry.actual_engine_version, result.search_policy, result.termination_reason,
                 ))
