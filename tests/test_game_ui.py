@@ -429,6 +429,24 @@ class GameUITests(unittest.TestCase):
         self.assertEqual(self.game.session.phase, MatchPhase.FINISHED)
         self.assertEqual(self.game.ledger.total, 112)
 
+    def test_crashed_ex_can_resume_from_the_compact_board(self):
+        from tests.test_runtime import ex_native_process_exit
+
+        with patch("reversi_ex.ai.runtime._ex_worker", ex_native_process_exit):
+            self.click("new")
+            self.click("ai-1")
+            self.click("human-2")
+            self.choose_profile("profile-1", EngineId.EX, DifficultyId.VERY_HARD)
+            self.click("confirm-setup")
+            self.wait_for(lambda: self.game.can_retry_ex)
+        self.assertEqual(self.game.session.latest.sequence, 0)
+        if self.game.info_open:
+            self.game.toggle_info()
+        self.click("seat-retry-ex")
+        self.wait_for(lambda: self.game.session.latest.last_move is not None)
+        self.assertEqual(self.game.session.events[-1].search.backend, "ex-python-fallback")
+        self.assertFalse(self.game.can_retry_ex)
+
     def test_missing_native_executable_waits_for_an_explicit_change(self):
         runtime = SearchRuntime(bridge_path=self.directory / "missing-native.exe")
         self.addCleanup(runtime.wait_closed)

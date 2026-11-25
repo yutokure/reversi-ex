@@ -234,7 +234,7 @@ def _draw_compact_info(surface: pygame.Surface, game: "GameUI") -> None:
     else:
         color = color_label(s, view.position.side_to_move)
         seat = game.session.settings.seat(view.position.side_to_move)
-        if game.can_switch_failed_seat:
+        if game.can_switch_failed_seat or game.can_retry_ex:
             heading = t("対戦AIを確認", "AI unavailable")
         elif game.session.ex_preparing or (game.session.ai_reply is not None
                                           and game.session.ai_reply.status == "native_preparing"):
@@ -261,7 +261,9 @@ def _draw_compact_info(surface: pygame.Surface, game: "GameUI") -> None:
     commands = distribute(controls.move(0, 1), 1 if game.in_study else 3)
     if not game.in_study:
         review, pause, _ = commands
-        if game.paused and view.result is None:
+        if game.can_retry_ex:
+            s.button(surface, "seat-retry-ex", t("EXで再試行", "Retry EX"), review, game.session.retry_ai, text_size=14)
+        elif game.paused and view.result is None:
             s.button(surface, "pause-preferences", t("設定", "Settings"), review, game.open_preferences, text_size=14)
         else:
             s.button(surface, "review", t("棋譜を研究", "Study"), review, game.study_from_match, text_size=15)
