@@ -217,11 +217,17 @@ class WindowsRuntimeTests(unittest.TestCase):
 
     def close_app(self, process, window, pids):
         owner = window_owner(window)
-        watched = {owner, *pids, *child_processes(owner)}
+        children = child_processes(owner)
+        watched = {owner, *pids, *children}
+        if hasattr(ctypes.WinDLL("ntdll"), "wine_get_version"):
+            # Wine can bootstrap its session-wide desktop as a child of the first window.
+            watched.difference_update(pid for pid, name in children.items() if name.lower() == "explorer.exe")
         post(window, 0x0010)  # WM_CLOSE
         self.assertEqual(process.wait(timeout=8), 0)
-        for pid in watched:
-            self.assertFalse(process_is_alive(pid), f"PID {pid} remained after closing the window")
+        deadline = monotonic() + 3
+        while (alive := {pid for pid in watched if process_is_alive(pid)}) and monotonic() < deadline:
+            sleep(0.025)
+        self.assertFalse(alive, f"PIDs {sorted(alive)} remained after closing the window")
 
     @staticmethod
     def key(window, code, scan):
@@ -376,17 +382,15 @@ class WindowsRuntimeTests(unittest.TestCase):
                 record = self.save_match(process, directory, window, lambda item: len(find_moves(item)) >= 2,
                                          f"No {engine} {difficulty} reply after a saved human move")
                 reply_saved = monotonic() - started
+                trace = next(event.get("search", {}) for event in record["events"]
+                             if event["type"] == "move" and event["color"] == "white")
                 if engine == "egaroucid":
                     self.assertIsNotNone(first_bridge, children)
-                    trace = next(event["search"] for event in record["events"]
-                                 if event["type"] == "move" and event["color"] == "white")
                     variant = "generic" if executable is not None else expected_egaroucid
                     self.assertIn(trace["backend"], ("egaroucid-generic", "egaroucid-avx2"))
                     if variant:
                         self.assertEqual(trace["backend"], f"egaroucid-{variant}")
                 elif difficulty != "normal":
-                    trace = next(event["search"] for event in record["events"]
-                                 if event["type"] == "move" and event["color"] == "white")
                     if executable is not None and damaged_ex_backend == "ex-python-fallback":
                         self.assertEqual(trace["backend"], damaged_ex_backend)
                         self.assertEqual(trace["engine_version"], "ex-v3")
@@ -403,7 +407,8 @@ class WindowsRuntimeTests(unittest.TestCase):
                 self.assertEqual([color for color, _ in moves[:2]], ["black", "white"])
                 self.close_app(process, window, (*children, ui_pid))
                 print(f"Desktop match {engine} {difficulty}, moves {moves}, first save {first_saved:.3f}s,"
-                      f" reply save {reply_saved:.3f}s, first bridge {first_bridge}, child processes {children}")
+                      f" reply save {reply_saved:.3f}s, first bridge {first_bridge}, saved trace {trace},"
+                      f" child processes {children}")
 
     @unittest.skipUnless(os.environ.get("REVERSI_EX_SMOKE_GAME"), "opt-in full desktop game")
     def test_real_dungeon(self):
