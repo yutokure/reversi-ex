@@ -17,14 +17,14 @@ from exrr_cohort import canonical_rows, final_openings
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def openings():
+def openings(seed=2026112611):
     fixtures = ROOT / "tests/fixtures/exai"
     prior = final_openings(fixtures)
     for split in ("tuning", "holdout", "reserve"):
         prior.extend(json.loads((fixtures / f"{split}.json").read_text()))
     seen = {canonical_rows(item["rows"]) for item in prior if item["victory"] == "most"}
     for index in range(8):
-        rng = Random(f"EXF-product|2026112611|{index}")
+        rng = Random(f"EXF-product|{seed}|{index}")
         while True:
             position = initial_position()
             for _ in range(12 + index):
@@ -103,6 +103,7 @@ def main():
     parser.add_argument("--candidate", default=ROOT, type=Path)
     parser.add_argument("--candidate-core", required=True, type=Path)
     parser.add_argument("--level", choices=("very_hard", "master"), required=True)
+    parser.add_argument("--seed", type=int, default=2026112611, help="Domain-separated opening series")
     parser.add_argument("--opponent-level", choices=("hard", "very_hard", "master"))
     parser.add_argument("--indices", nargs="+", type=int, choices=range(8), required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -110,7 +111,7 @@ def main():
     cores = {"old": (options.baseline.resolve(), options.baseline_core.resolve()),
              "new": (options.candidate.resolve(), options.candidate_core.resolve())}
     sources = {k: identity(directory, core) for k, (directory, core) in cores.items()}
-    plan = {"engines": sources, "level": options.level, "seed": "EXF-product|2026112611"}
+    plan = {"engines": sources, "level": options.level, "seed": f"EXF-product|{options.seed}"}
     levels = {"new": options.level, "old": options.opponent_level or options.level}
     if options.opponent_level:
         plan["opponent_level"] = options.opponent_level
@@ -120,7 +121,7 @@ def main():
         if previous["plan"] != plan:
             raise ValueError("Checkpoint refers to a different pair of builds.")
         rows = previous["games"]
-    cases = tuple(openings())
+    cases = tuple(openings(options.seed))
     for i in options.indices:
         for color in (Cell.BLACK, Cell.WHITE):
             key = f"{i}:{color.name}"
