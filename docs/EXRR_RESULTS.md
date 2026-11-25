@@ -144,6 +144,8 @@ python tools/benchmark-exai.py games --baseline /tmp/reversi-ex-v6 --baseline-co
 
 今回の主比較はレビュー時点の `4fa622f`。本節より上の128局は旧v6 `d1f9bbc` との比較である。今回の製品はVery Hard・Masterとも単一スレッド全幅のネイティブEX v6、v3相当の評価資産 `ex-v6-native-v3-1` を使う。標準8×8のEgaroucidは独立したエンジンとして選ぶ。対局・研究のAI設定はそれぞれ保存される。
 
+従来のEXUIの小画面・密盤表示をEXF09、EXAI2／EXRの評価・探索・棋力比較をEXF01～05、EXRRのWDL・停止・復旧・研究キャッシュをEXF06～08、Windows配布をEXF10で追跡した。既存の論理削除・復元、EXP、全6モードとダンジョンは製品の回帰対象とした。[既存機能の保護表](FEATURE_PRESERVATION.md)
+
 ### 製品経路と回帰
 
 - EXは人間の手番で準備を始める。暖機済みの要求は投入時刻から一つの期限を持ち、残り時間を前処理・探索・結果返却で使う。冷起動の3秒の準備期限と、探索期限経過後に既に送信中のIPCを回収する猶予を分けた。対局の6難易度、Masterの3・6・10秒を保護した。
