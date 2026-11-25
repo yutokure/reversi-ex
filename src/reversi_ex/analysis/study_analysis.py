@@ -147,11 +147,16 @@ class StudyAnalysis:
         position_hash = node.position.position_hash
         config = self.document.analysis_config
         active_asset = self._active_native_asset(config.profile)
-        return next((
+        entries = (
             entry for entry in reversed(self._evaluations.values())
             if entry.node_id == node.node_id and entry.position_hash == position_hash
             and self._can_reuse(entry, config, node, active_asset)
-        ), None)
+        )
+        if config.profile.engine_id is EngineId.EX:
+            return max(entries, key=lambda e: (
+                e.result.completeness == "exact", e.result.depth or 0, e.result.status != "partial",
+            ), default=None)
+        return next(entries, None)
 
     def _active_native_asset(self, profile: EngineProfile) -> str | None:
         if profile.engine_id is not EngineId.EGAROUCID:
@@ -220,6 +225,8 @@ class StudyAnalysis:
                 return False
             if config.scoring_id in ("wdl", "actual_discs") or result.completeness == "exact":
                 return _all_ex_proofs(result, node.position)
+            if config.profile.engine_version == EX_NATIVE_VERSION and result.status == "partial":
+                return False
             return True
         if not isinstance(result, NativeResult) or not result.completes_profile(config.profile):
             return False
@@ -456,6 +463,10 @@ class StudyAnalysis:
             config = self.document.analysis_config
             node = self.document.node_by_id(request.node_id)
             if self._completed_for_full(previous.result, config, node) and not self._completed_for_full(result, config, node):
+                return True
+            if (request.profile.engine_id is EngineId.EX and previous.result.depth is not None
+                    and result.depth is not None and previous.result.depth > result.depth
+                    and previous.result.status != "partial"):
                 return True
         self._evaluations.pop(entry.key, None)
         self._evaluations[entry.key] = entry

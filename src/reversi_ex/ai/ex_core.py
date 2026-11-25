@@ -27,6 +27,9 @@ _MIDGAME_ABI = 1
 _MIDGAME_PV = 128
 _MIDGAME_STATUS = ("complete", "timeout", "node_limit", "ineligible", "invalid_input", "cancelled", "no_memory")
 _CORE_DISABLED = False
+_MIDGAME_UNAVAILABLE = False
+
+type CoreInstallation = tuple[tuple[str, int, int, int, int], ...]
 
 
 class _ExactReply(Structure):
@@ -394,17 +397,35 @@ def _core_path() -> Path:
     return root / "native" / "ex_core" / name
 
 
-def core_files_present() -> bool:
-    """Check for a possible worker backend without loading a DLL in the GUI."""
+def core_installation() -> CoreInstallation:
+    """Identify candidate files without loading executable code in the GUI."""
     path = _core_path()
-    return path.is_file() or (
-        not environ.get("REVERSI_EX_NATIVE_CORE") and environ.get("REVERSI_EX_FORCE_GENERIC") != "1"
-        and path.with_stem(path.stem + "_avx2").is_file()
-    )
+    paths = [path]
+    if not environ.get("REVERSI_EX_NATIVE_CORE") and environ.get("REVERSI_EX_FORCE_GENERIC") != "1":
+        paths.append(path.with_stem(path.stem + "_avx2"))
+    installed = []
+    for candidate in paths:
+        try:
+            stat = candidate.stat()
+        except OSError:
+            continue
+        installed.append((str(candidate), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return tuple(installed)
+
+
+def core_files_present() -> bool:
+    return bool(core_installation())
+
+
+def midgame_load_failed() -> bool:
+    """The worker's last real load found no usable midgame implementation."""
+    return _MIDGAME_UNAVAILABLE
 
 
 def available_core() -> NativeExCore | None:
     """Reuse a loaded compatible core and allow missing copies to be repaired."""
+    global _MIDGAME_UNAVAILABLE
+    _MIDGAME_UNAVAILABLE = False
     if _CORE_DISABLED:
         return None
     path = _core_path()
@@ -418,9 +439,12 @@ def available_core() -> NativeExCore | None:
             except OSError:
                 pass
     try:
-        return _load_core(path.resolve(strict=True))
+        candidate = _load_core(path.resolve(strict=True))
     except OSError:
+        _MIDGAME_UNAVAILABLE = True
         return None
+    _MIDGAME_UNAVAILABLE = not candidate.has_midgame
+    return candidate
 
 
 def disable_core_for_worker() -> None:

@@ -108,9 +108,23 @@ def legal_candidates(position: Position, result: EngineResult) -> tuple[Candidat
                     if turn_after.result is not None:
                         raise IllegalMove("PV continues beyond the end of the game.")
                     after, _ = apply_move(turn_after.position, move)
-                if (isinstance(candidate, ExCandidate) and candidate.pv_complete is True
-                        and len(pv) != candidate.depth and resolve_turn(after).result is None):
-                    raise IllegalMove("A complete PV must reach the search horizon or game end.")
+                if isinstance(candidate, ExCandidate) and candidate.pv_complete is True:
+                    if (candidate.completeness == "exact" and candidate.bound == "exact"
+                            and candidate.value_kind in ("exact_disc_difference", "win_draw_loss")):
+                        terminal = resolve_turn(after).result
+                        if terminal is None:
+                            raise IllegalMove("A complete proven PV must reach game end.")
+                        score = terminal.counts.black - terminal.counts.white
+                        if result.perspective is Cell.WHITE:
+                            score = -score
+                        if candidate.value_kind == "win_draw_loss":
+                            score = (score > 0) - (score < 0)
+                            if position.victory is Victory.LEAST:
+                                score = -score
+                        if score != candidate.score:
+                            raise IllegalMove("The terminal PV disagrees with the saved candidate score.")
+                    elif len(pv) != candidate.depth and resolve_turn(after).result is None:
+                        raise IllegalMove("A complete PV must reach the search horizon or game end.")
             except IllegalMove:
                 extra = {"pv_sources": ()} if hasattr(candidate, "pv_sources") else {}
                 if isinstance(candidate, ExCandidate) and candidate.pv_complete is not None:

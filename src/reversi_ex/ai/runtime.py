@@ -15,6 +15,7 @@ from uuid import uuid4
 from reversi_ex.domain import Cell, Color, Coordinate, MatchResult, Position, TurnResolution, Victory, apply_move, resolve_turn
 
 from . import native
+from .ex_core import CoreInstallation, core_installation, midgame_load_failed
 from .profiles import (
     EX_ENGINE_VERSIONS, EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION, DifficultyId, EngineId, EngineProfile,
     resolve_profile,
@@ -81,6 +82,7 @@ class SearchReply:
     result: EngineResult | None = None
     error: str | None = None
     terminal: MatchResult | None = None
+    unavailable_ex: CoreInstallation | None = None
 
     def has_checkpoint(self) -> bool:
         result = self.result
@@ -263,15 +265,20 @@ _NATIVE_ORDER = _NativeOrder()
 
 
 def _ex_worker(request, resolution, deadline, stopped, connection) -> None:
-    def publish(completed_at: float, reply: SearchReply) -> None:
+    native = request.profile.engine_version == EX_NATIVE_VERSION
+    installation = core_installation() if native and request.kind != SearchKind.GAME else None
+
+    def publish(completed_at: float | None, reply: SearchReply) -> None:
+        if (installation is not None and reply.result is not None
+                and reply.result.backend == "ex-python-fallback" and midgame_load_failed()):
+            reply = replace(reply, unavailable_ex=installation)
         connection.send((completed_at, reply))
 
-    native = request.profile.engine_version == EX_NATIVE_VERSION
     preferred = _NATIVE_ORDER.preferred(request) if native else None
     reply = _guarded_search(
         request, resolution, stopped.is_set, deadline=deadline, on_checkpoint=publish, native_preferred=preferred,
     )
-    connection.send((None, reply))
+    publish(None, reply)
     if native and not stopped.is_set():
         _NATIVE_ORDER.update(reply)
 
@@ -349,6 +356,7 @@ class SearchRuntime:
         self._native = native.NativeBridge(bridge_path)
         self._ex_process: _ExProcess | None = None
         self._ex_python_only = False
+        self._failed_ex_installation: CoreInstallation | None = None
         self._condition = Condition()
         self._pending: dict[str, _Job] = {}
         self._replies: dict[str, SearchReply] = {}
@@ -405,9 +413,8 @@ class SearchRuntime:
 
     def ex_fallback_only(self) -> bool:
         """Whether this runtime can safely reuse a Python v6 fallback estimate."""
-        from .ex_core import core_files_present
-
-        return self._ex_python_only or not core_files_present()
+        installation = core_installation()
+        return self._ex_python_only or not installation or self._failed_ex_installation == installation
 
     @staticmethod
     def _owner(request: SearchRequest) -> tuple[SearchKind, str]:
@@ -694,6 +701,10 @@ class SearchRuntime:
 
         reusable = False
         try:
+            if self._failed_ex_installation is not None and self._failed_ex_installation != core_installation():
+                # Discard loaded handles too: a repaired file may replace an older ABI at the same path.
+                self._close_ex()
+                self._failed_ex_installation = None
             if self._ex_process is None or not self._ex_process.process.is_alive():
                 self._close_ex()
                 startup_by = monotonic() + _EX_STARTUP_TIMEOUT
@@ -736,6 +747,8 @@ class SearchRuntime:
                     return interrupted_reply()
                 if reply.request != request:
                     return SearchReply(request, "failed", error="EX worker returned the wrong request.")
+                if reply.unavailable_ex is not None:
+                    self._failed_ex_installation = reply.unavailable_ex
                 cutoff = job.checkpoint_cutoff
                 if completed_at is None:
                     reusable = True
