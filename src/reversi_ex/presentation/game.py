@@ -429,6 +429,11 @@ class GameUI:
         return None
 
     @property
+    def can_retry_ex(self) -> bool:
+        failure = self._seat_failure
+        return bool(self.can_change_seats and failure is not None and failure.request.profile.engine_id is EngineId.EX)
+
+    @property
     def can_switch_failed_seat(self) -> bool:
         failure = self._seat_failure
         return self.can_change_seats and (
@@ -466,6 +471,8 @@ class GameUI:
             return passed + t("対局は一時停止中です。", "The match is paused.")
         if self.session.ai_reply is not None and self.session.ai_reply.status == "native_preparing":
             return passed + self._reply_status(self.session.ai_reply)
+        if self.session.ex_preparing:
+            return passed + t("EXを準備中…", "Preparing EX…")
         if self.animation is not None:
             if self.animation.reduced:
                 return passed + t("着手を表示中", "Showing the move")

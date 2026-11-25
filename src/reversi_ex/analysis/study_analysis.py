@@ -241,7 +241,9 @@ class StudyAnalysis:
     @property
     def current_preparing(self) -> bool:
         self._sync()
-        return self._current_preparing is not None
+        return self._current_preparing is not None or (
+            isinstance(self._runtime, SearchRuntime) and self._runtime.ex_preparing(self._current)
+        )
 
     @property
     def current_reply(self) -> SearchReply | None:
@@ -365,6 +367,8 @@ class StudyAnalysis:
         self._migrate_for_search()
         self._cancel_current(clear_reply=False)
         request = SearchRequest(**self._request_fields(SearchKind.ANALYSIS, self.document.selected_node))
+        if retry_native and request.profile.engine_version == EX_NATIVE_VERSION and isinstance(self._runtime, SearchRuntime):
+            self._runtime.reconnect_ex()
         return self._start_current_when_ready(request, retry_native=retry_native)
 
     def _readiness(self, request: SearchRequest, *, retry_native: bool = False) -> str | None:

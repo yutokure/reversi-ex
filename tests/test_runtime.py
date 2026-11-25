@@ -93,7 +93,7 @@ def ex_native_process_exit(request, resolution, deadline, stopped, connection):
     search_runtime._ex_worker(request, resolution, deadline, stopped, connection)
 
 
-def ex_interrupt_final_send(request, resolution, deadline, stopped, connection, *, marker, stall):
+def ex_interrupt_final_send(request, resolution, deadline, stopped, connection, *, marker, stall, expire=False):
     class InterruptedConnection:
         def send(self, message):
             completed_at, _ = message
@@ -105,10 +105,67 @@ def ex_interrupt_final_send(request, resolution, deadline, stopped, connection, 
                     sleep(30)
 
     with connection:
+        if expire:
+            deadline = monotonic()
         search_runtime._ex_worker(request, resolution, deadline, stopped, InterruptedConnection())
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_native_crash_probe_is_bounded_until_manual_retry(self):
+        board = initial_position(width=4, height=4)
+        profile = replace(resolve_profile("ex", "very_hard"), level=2)
+        def request(engine, index):
+            job = SearchRequest(SearchKind.GAME, "ex-recovery", index, index, board, profile, 0, board.side_to_move)
+            self.assertTrue(engine.submit(job))
+            until = monotonic() + 4
+            while monotonic() < until:
+                if (reply := engine.poll(job)) is not None:
+                    return reply
+                sleep(.001)
+            self.fail("No terminal reply during recovery")
+
+        with patch.object(search_runtime, "_ex_worker", ex_native_process_exit):
+            engine = SearchRuntime()
+            try:
+                self.assertEqual(request(engine, 0).status, "failed")
+                self.assertEqual(request(engine, 1).result.backend, "ex-python-fallback")
+                engine._ex_retry_at = monotonic()
+                self.assertEqual(request(engine, 2).status, "failed")
+                engine._ex_retry_at = monotonic()
+                for i in (3, 4):
+                    self.assertEqual(request(engine, i).result.backend, "ex-python-fallback")
+                self.assertEqual(engine._ex_crashes, 2)
+                engine.reconnect_ex()
+                self.assertEqual(request(engine, 5).status, "failed")
+                self.assertEqual(engine._ex_crashes, 1)
+            finally:
+                engine.close()
+                self.assertTrue(engine.wait_closed(3))
+
+    def test_ex_startup_timeout_has_a_phase_and_can_be_retried(self):
+        board = initial_position(width=4, height=4)
+        profile = replace(resolve_profile("ex", "very_hard"), level=2)
+        engine = SearchRuntime()
+        try:
+            for index, limit in enumerate((0., 3.)):
+                job = SearchRequest(SearchKind.ANALYSIS, "startup", index, index, board, profile, 0, board.side_to_move)
+                with patch.object(search_runtime, "_EX_STARTUP_TIMEOUT", limit):
+                    engine.submit(job)
+                    until = monotonic() + 5
+                    while (reply := engine.poll(job)) is None and monotonic() < until:
+                        sleep(.001)
+                    self.assertIsNotNone(reply)
+                    if index == 0:
+                        self.assertEqual(reply.status, "startup_timeout")
+                        self.assertIn("startup limit during", reply.error)
+                    else:
+                        self.assertEqual(reply.status, "complete")
+                        self.assertTrue(reply.result.candidates)
+                        self.assertEqual(len(engine.ex_startup_ms), 4)
+        finally:
+            engine.close()
+            self.assertTrue(engine.wait_closed(3))
+
     def test_unexpected_native_exit_restarts_within_the_python_backend(self):
         board = initial_position(width=4, height=4)
         profile = replace(resolve_profile("ex", "very_hard"), level=2)
@@ -191,7 +248,7 @@ class RuntimeTests(unittest.TestCase):
         for scenario, difficulty, budget_ms in (
             ("watchdog", "easy", 300),
             ("disconnect", "very_easy", 300),
-            ("no_depth", "very_easy", 0),
+            ("no_depth", "very_easy", 300),
             ("invalidate", "easy", 1000),
         ):
             with self.subTest(scenario=scenario), TemporaryDirectory() as directory:
@@ -202,7 +259,8 @@ class RuntimeTests(unittest.TestCase):
                     board, settings=MatchSettings(black=AiSeatConfig(profile), white=None),
                     match_id="ex-watchdog",
                 )
-                target = partial(ex_interrupt_final_send, marker=marker, stall=scenario in ("watchdog", "invalidate"))
+                target = partial(ex_interrupt_final_send, marker=marker, stall=scenario in ("watchdog", "invalidate"),
+                                 expire=scenario == "no_depth")
                 with (patch.object(search_runtime, "_ex_worker", target),
                       patch.object(game, "accept_ai_reply", wraps=game.accept_ai_reply) as accept):
                     runtime = SearchRuntime()

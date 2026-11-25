@@ -261,6 +261,10 @@ class GameSession:
         return self._ai_reply
 
     @property
+    def ex_preparing(self) -> bool:
+        return isinstance(self._runtime, SearchRuntime) and self._runtime.ex_preparing(self._game_request)
+
+    @property
     def analysis_reply(self) -> SearchReply | None:
         return self._analysis_reply
 
@@ -535,6 +539,12 @@ class GameSession:
             self._invalidate_game_search()
             self._invalidate_analysis()
             self._runtime = runtime
+            if isinstance(runtime, SearchRuntime):
+                seats = (self.settings.black, self.settings.white)
+                for seat in seats:
+                    if seat is not None and seat.profile.engine_id is EngineId.EX:
+                        runtime.prewarm_ex(seat.profile)
+                        break
 
     def request_analysis(self, runtime: SearchRuntime) -> SearchRequest | None:
         if self._suspended or self.phase is MatchPhase.STOPPED:

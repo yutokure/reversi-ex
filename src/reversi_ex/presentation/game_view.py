@@ -236,7 +236,8 @@ def _draw_compact_info(surface: pygame.Surface, game: "GameUI") -> None:
         seat = game.session.settings.seat(view.position.side_to_move)
         if game.can_switch_failed_seat:
             heading = t("対戦AIを確認", "AI unavailable")
-        elif game.session.ai_reply is not None and game.session.ai_reply.status == "native_preparing":
+        elif game.session.ex_preparing or (game.session.ai_reply is not None
+                                          and game.session.ai_reply.status == "native_preparing"):
             heading = t("AIを準備中", "Preparing AI")
         elif seat is not None and game.animation is None:
             heading = t(f"{color}が思考中", f"{color} thinking")
@@ -320,6 +321,9 @@ def _draw_match(surface: pygame.Surface, game: "GameUI", area: pygame.Rect) -> N
     if game.can_switch_failed_seat:
         s.button(surface, "seat-use-ex", t("EXへ変更して続ける", "Continue with EX"), (area.x, area.bottom - 47, 220, 40),
                  game.switch_failed_seat)
+    elif game.can_retry_ex:
+        s.button(surface, "seat-retry-ex", t("EXで再試行", "Retry EX"), (area.x, area.bottom - 47, 220, 40),
+                 game.session.retry_ai)
     if view.result is not None:
         s.button(surface, "result-setup", t("条件を変える", "Match settings"),
                  (area.right - 227, area.bottom - 47, 227, 40), game.open_setup)
