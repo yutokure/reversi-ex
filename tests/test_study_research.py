@@ -413,7 +413,7 @@ class StudyResearchTest(unittest.TestCase):
 
         click("timeline")
         self.assertIn(f"research-graph-{child.node_id}", draw())
-        self.assertEqual({series.backend for series in panel._series}, {None, "ex-native-v6-test"})
+        self.assertEqual({series.backend for series in panel._series}, {"ex-python", "ex-native-v6-test"})
         click("graph-0")
         self.assertEqual(doc.history_line_ids, (0, fork.node_id, child.node_id))
         click(f"graph-{fork.node_id}")
@@ -504,7 +504,7 @@ class StudyResearchTest(unittest.TestCase):
         self.assertEqual(doc.retired_branch_roots, ())
         click("timeline")
         self.assertIn(f"research-graph-{child.node_id}", draw())
-        self.assertEqual({series.backend for series in panel._series}, {None, "ex-native-v6-test"})
+        self.assertEqual({series.backend for series in panel._series}, {"ex-python", "ex-native-v6-test"})
         click("files")
         click("save")
         recovered = library.load(doc.document_id)

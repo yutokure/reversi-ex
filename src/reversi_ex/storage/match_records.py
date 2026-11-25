@@ -194,9 +194,11 @@ def _read_event(value: object, legacy_ex: bool) -> MatchEvent:
         search = None
         if data.get("search") is not None:
             trace = _object(data["search"])
-            asset = trace.get("asset_id")
-            search = SearchTrace(_string(trace.get("engine_version")), _string(trace.get("backend")),
-                                 None if asset is None else _string(asset))
+            search = SearchTrace(
+                _string(trace.get("engine_version")), _string(trace.get("backend")),
+                **{key: _string(trace[key]) for key in ("asset_id", "search_policy", "search_revision")
+                   if trace.get(key) is not None},
+            )
         return MoveApplied(match_id, sequence, color, _read_move(data.get("move")), search)
     if kind == "ai_change":
         return AiConfigurationChanged(

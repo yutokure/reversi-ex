@@ -464,6 +464,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     send({{"event", "ready"}, {"protocol", protocol}, {"engine_id", "egaroucid"},
+          {"search_revision", "egaroucid-bridge-r1"},
           {"engine_version", engine_version},
           {"cpu_target", cpu_target}, {"levels", levels}, {"time_iterative", true}});
     bool book_loaded = false;

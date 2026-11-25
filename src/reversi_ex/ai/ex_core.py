@@ -154,6 +154,14 @@ class NativeExCore:
             self._exact.restype = c_int
         except AttributeError as error:
             raise OSError("Generic EX core exports are missing.") from error
+        revision = getattr(dll, "rex_core_search_revision", None)
+        self.search_revision: str | None = None
+        if revision is not None:
+            revision.argtypes = ()
+            revision.restype = c_int
+            number = revision()
+            if number > 0:
+                self.search_revision = f"ex-core-r{number}"
         self._library = dll
         self.has_midgame = self._bind_midgame(board_args)
 

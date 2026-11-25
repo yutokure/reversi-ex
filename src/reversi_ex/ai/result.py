@@ -64,6 +64,7 @@ class EngineResult:
     selective: bool = False
     backend: str | None = None
     search_policy: str | None = None
+    search_revision: str | None = field(default=None, kw_only=True)
     termination_reason: str | None = field(default=None, kw_only=True)
 
     def has_unresolved_proof(self, requested: str | None) -> bool:

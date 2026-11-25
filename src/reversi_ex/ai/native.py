@@ -401,6 +401,9 @@ def _validate_ready(message: dict, profile: EngineProfile, cpu_target: str) -> N
         or message["protocol"] != _PROTOCOL
         or message.get("engine_id") != EngineId.EGAROUCID
         or message.get("cpu_target") != cpu_target
+        or ("search_revision" in message and not (
+            isinstance(message["search_revision"], str) and 0 < len(message["search_revision"]) <= 96
+        ))
         or not isinstance(levels, list)
         or any(type(level) is not int for level in levels)
         or type(message.get("time_iterative")) is not bool
@@ -666,6 +669,8 @@ class _Connection:
 
 @dataclass(frozen=True, slots=True)
 class _VerifiedAssets:
+    backend: str
+    search_revision: str | None
     engine_version: str
     digests: dict[str, str]
     base: _AssetStamps
@@ -712,6 +717,11 @@ class NativeBridge:
         except _BridgeFailure:
             return None
 
+    @property
+    def verified_search(self) -> tuple[str, str | None] | None:
+        verified = self._verified
+        return (verified.backend, verified.search_revision) if verified is not None else None
+
     def _observe_assets(self, connection: _Connection) -> None:
         if connection.assets is not None:
             previous = self._verified
@@ -719,7 +729,10 @@ class NativeBridge:
             if (book is None and previous is not None and previous.base == connection.base
                     and previous.digests == connection.assets):
                 book = previous.book
-            self._verified = _VerifiedAssets(connection.ready["engine_version"], connection.assets, connection.base, book)
+            self._verified = _VerifiedAssets(
+                f"egaroucid-{connection.ready['cpu_target'].lower()}", connection.ready.get("search_revision"),
+                connection.ready["engine_version"], connection.assets, connection.base, book,
+            )
 
     def _connect(
         self, path: Path, profile: EngineProfile, deadline: float,
@@ -802,7 +815,8 @@ class NativeBridge:
             nonlocal latest
             current = _completed_result(message, original, position, profile, legal)
             _check_progress(latest, current)
-            latest = replace(current, asset_id=asset_id, backend=f"egaroucid-{connection.ready['cpu_target'].lower()}")
+            latest = replace(current, asset_id=asset_id, backend=f"egaroucid-{connection.ready['cpu_target'].lower()}",
+                             search_policy=profile.search_mode, search_revision=connection.ready.get("search_revision"))
 
         try:
             try:

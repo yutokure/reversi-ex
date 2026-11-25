@@ -183,7 +183,7 @@ def search_native_ex(
         verifier.verify(snapshot)
         result = _result(snapshot, position, scope, requested_scoring, backend)
         strategy = f"ex-research-{policy}" if policy else ("ex-v6-controller-1" if mode else "ex-v6-pvs-1")
-        result = replace(result, search_policy=strategy)
+        result = replace(result, search_policy=strategy, search_revision=core.search_revision)
         check_stop()
         last = result
         if metrics is not None:

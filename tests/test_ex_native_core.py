@@ -1,5 +1,6 @@
 """Generic EX is checked against the independent domain rules and exact minimax."""
 
+import json
 import os
 from dataclasses import replace
 from functools import cache
@@ -186,10 +187,18 @@ class GenericNativeCoreTests(unittest.TestCase):
         self.assertIsNotNone(move)
         self.assertEqual((move.search.engine_version, move.search.backend, move.search.asset_id),
                          (profile.engine_version, f"ex-native-{self.core.variant}-v2", ex_evaluation_asset(profile)))
+        self.assertEqual(move.search.search_policy, "ex-v6-controller-1")
+        self.assertEqual(move.search.search_revision, self.core.search_revision)
         with TemporaryDirectory() as directory:
             path = Path(directory) / "match.json"
             save_match(path, game)
             self.assertEqual(load_match(path).latest.last_move, move)
+            legacy = json.loads(path.read_text())
+            trace = legacy["events"][0]["search"]
+            del trace["search_revision"], trace["search_policy"]
+            path.write_text(json.dumps(legacy))
+            self.assertEqual(load_match(path).latest.last_move.search,
+                             replace(move.search, search_revision=None, search_policy=None))
 
     def test_native_midgame_cancels_between_completed_checkpoints(self):
         cancelled = Event()

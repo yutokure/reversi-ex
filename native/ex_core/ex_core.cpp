@@ -464,6 +464,10 @@ REX_EXPORT int rex_core_version() noexcept { return 1; }
 
 REX_EXPORT int rex_core_search_version() noexcept { return 1; }
 
+// Search semantics of the 4fa622f baseline. Bump when production search changes,
+// independently of the calling convention and Generic/AVX2 target.
+REX_EXPORT int rex_core_search_revision() noexcept { return 1; }
+
 REX_EXPORT void* rex_core_create_cancel() noexcept {
     return new (std::nothrow) std::atomic_bool{false};
 }

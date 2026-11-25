@@ -12,7 +12,7 @@ from .bitboard import BitBoard, Geometry
 from .evaluation import Evaluation
 from .profiles import (
     EX_ENGINE_VERSION, EX_ENGINE_VERSIONS, EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION,
-    DifficultyId, EngineId, EngineProfile,
+    EX_PYTHON_POLICY, EX_PYTHON_SEARCH_REVISION, EX_TRIAL_POLICY, DifficultyId, EngineId, EngineProfile,
     ex_evaluation_version, python_ex_profile,
 )
 from .result import EX_POINT_LIMIT, Candidate, CandidateRange, EngineResult, ExCandidate
@@ -507,7 +507,7 @@ class _Search:
 
     def native_exact_line(
         self, position: Position, depth: int, passed: Color | None,
-    ) -> tuple[_Line, str] | None:
+    ) -> tuple[_Line, str, str | None] | None:
         from .ex_core import MAX_EXACT_EMPTIES, available_core
 
         board = self.board
@@ -570,7 +570,7 @@ class _Search:
         for square in reversed(squares):
             pv = _Variation(square, pv)
         self.native_solved += 1
-        return self.terminal_line(-difference if passed is not None else difference, pv), reply.backend
+        return self.terminal_line(-difference if passed is not None else difference, pv), reply.backend, core.search_revision
 
     def ordered_endgame(self, moves: int, first: int) -> Iterator[int]:
         first &= moves
@@ -770,7 +770,7 @@ def _root_candidate(
 def _iteration_result(
     lines: list[_Line], depth: int, solved: bool, position: Position, passed: Color | None,
     search: _Search, requested_scoring: str | None, candidate_range: CandidateRange, legal_count: int,
-    *, selective: bool = False, backend: str | None = None,
+    *, selective: bool, backend: str, search_policy: str, search_revision: str | None,
 ) -> EngineResult:
     sign = -1 if passed is not None else 1
     candidates = tuple(_root_candidate(line, search, depth, sign, selective) for line in lines)
@@ -790,7 +790,7 @@ def _iteration_result(
         score=score, passed=passed, bound=bound, completeness=completeness,
         asset_id=search.eval.asset_id,
         candidate_range=candidate_range, legal_count=legal_count, pv_complete=best.pv_complete,
-        selective=selective, backend=backend,
+        selective=selective, backend=backend, search_policy=search_policy, search_revision=search_revision,
     )
 
 
@@ -855,6 +855,7 @@ def _fallback(
         candidates, "uncomputed", position.side_to_move, scoring, "fallback" if candidates else "search",
         status, None, passed=passed, completeness="uncomputed",
         candidate_range=candidate_range, legal_count=legal_count, pv_complete=False, backend=backend,
+        search_policy="first-legal" if candidates else None, search_revision="ex-first-legal-r1" if candidates else None,
     )
 
 
@@ -905,9 +906,13 @@ def search_ex(
         experiment = _EXPERIMENTAL_PRESET
     use_native = (experiment is not None and experiment.native_exact and fixed_depth is None
                   and candidate_range is CandidateRange.BEST_MOVE and scoring_id in (None, _DISC_SCORING))
-    python_backend = "ex-python-fallback" if native_profile else (
-        _PYTHON_BACKEND if experimental_profile or use_native else None
-    )
+    python_backend = "ex-python-fallback" if native_profile else _PYTHON_BACKEND
+    python_policy = EX_TRIAL_POLICY if experimental_profile else EX_PYTHON_POLICY
+    python_revision = EX_PYTHON_SEARCH_REVISION
+    if (experiment != (_EXPERIMENTAL_PRESET if experimental_profile else None) or table_limit is not None
+            or evaluation_version not in (None, ex_evaluation_version(profile))):
+        # An ad hoc benchmark has no registered production policy.
+        python_policy, python_revision = "ex-python-research", None
     version = ex_evaluation_version(profile) if evaluation_version is None else evaluation_version
     requested = scoring_id or f"ex_pt_v{version}_{position.victory.value}"
     passed = first = last = search = legal_count = None
@@ -974,7 +979,7 @@ def search_ex(
             try:
                 search.set_scale(next_scale == _WDL_SCORING, metrics is not None,
                                  endgame=use_endgame and current_depth == empties)
-                backend = python_backend
+                backend, policy, revision = python_backend, python_policy, python_revision
                 native = None
                 if use_native and last is not None and current_depth == empties and not search.wdl:
                     native = search.native_exact_line(position, current_depth, passed)
@@ -983,7 +988,8 @@ def search_ex(
                         moves, side, other, current_depth, candidate_range, previous, window, metrics,
                     )
                 else:
-                    line, backend = native
+                    line, backend, revision = native
+                    policy = "ex-native-exact"
                     lines, solved = [line], True
             except _SearchStopped as stop:
                 if stop.args[0] != "probe_timeout":
@@ -994,7 +1000,7 @@ def search_ex(
                 search.probe_deadline = None
             output = _iteration_result(lines, current_depth, solved, position, passed, search, scoring_id,
                                        candidate_range, legal_count, selective=search.lmr_cuts != before_lmr_cuts,
-                                       backend=backend)
+                                       backend=backend, search_policy=policy, search_revision=revision)
             completed_at = monotonic()
             if completed_at >= deadline:
                 raise _SearchStopped("timeout")

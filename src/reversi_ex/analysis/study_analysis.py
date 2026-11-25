@@ -7,7 +7,8 @@ from uuid import uuid4
 
 from reversi_ex.ai.native import NativeResult, native_terminal_result
 from reversi_ex.ai.profiles import (
-    EX_ENGINE_VERSION, EX_ENGINE_VERSIONS, EX_GEOMETRY_WEIGHTS, EX_NATIVE_VERSION,
+    EX_ENGINE_VERSION, EX_ENGINE_VERSIONS, EX_EXPERIMENTAL_VERSION,
+    EX_GEOMETRY_WEIGHTS, EX_NATIVE_VERSION, EX_PYTHON_POLICY, EX_PYTHON_SEARCH_REVISION, EX_TRIAL_POLICY,
     EngineId, EngineProfile, ex_evaluation_asset,
 )
 from reversi_ex.ai.result import CandidateRange, EngineResult, ExCandidate
@@ -101,7 +102,7 @@ class NodeEvaluation:
             self.node_id, self.position_hash, self.profile.fingerprint, self.requested_scoring_id,
             self.rules_id, asset, result.value_kind, result.scoring_id, result.source,
             result.candidate_range, result.selective, result.backend, result.completeness, result.bound,
-            getattr(result, "mpc_percent", None), result.search_policy,
+            getattr(result, "mpc_percent", None), result.search_policy, result.search_revision,
         )
 
 
@@ -123,6 +124,7 @@ class StudyAnalysis:
         self._full_stopping = False
         self._full_verifying: SearchRequest | None = None
         self._remaining: deque[StudyNode] = deque()
+        self._deferred_native: dict[int, list[NodeEvaluation]] = {}
         self._total = 0
         self._finished = 0
         self._issues: dict[int, SearchReply] = {}
@@ -162,6 +164,7 @@ class StudyAnalysis:
 
     def _can_reuse(
         self, entry: NodeEvaluation, config: AnalysisConfig, node: StudyNode, active_asset: str | None,
+        *, before_bridge_preparation: bool = False,
     ) -> bool:
         result = entry.result
         if (entry.profile != config.profile or entry.requested_scoring_id != config.scoring_id
@@ -195,23 +198,35 @@ class StudyAnalysis:
         if config.profile.engine_id is EngineId.EX:
             if config.profile.engine_version not in EX_ENGINE_VERSIONS or not ex_all_candidates(node.position, result):
                 return False
-            if config.profile.engine_version == EX_NATIVE_VERSION:
-                if result.selective or result.search_policy not in (None, "ex-v6-controller-1", "ex-v6-pvs-1"):
-                    return False
             # Modern EX records certify each candidate separately. Keep the actual
             # asset and PV metadata even when a proof survives a backend change.
             if result.completeness == "exact":
                 return (entry.asset_id == (result.asset_id or "builtin")
                         and _all_ex_proofs(result, node.position))
-            if config.profile.engine_version == EX_NATIVE_VERSION and result.backend == "ex-python-fallback":
-                if result.value_kind == "ex_points" and result.scoring_id != f"ex_pt_v3_{node.position.victory.value}":
+            version = config.profile.engine_version
+            if version == EX_NATIVE_VERSION:
+                if result.selective:
                     return False
-                return (entry.asset_id == result.asset_id == EX_GEOMETRY_WEIGHTS
-                        and self._runtime.ex_fallback_only())
+                if result.backend == "ex-python-fallback":
+                    if result.value_kind == "ex_points" and result.scoring_id != f"ex_pt_v3_{node.position.victory.value}":
+                        return False
+                    return (result.search_revision == EX_PYTHON_SEARCH_REVISION and result.search_policy == EX_PYTHON_POLICY
+                            and entry.asset_id == result.asset_id == EX_GEOMETRY_WEIGHTS and self._runtime.ex_fallback_only())
+                if (result.search_policy not in ("ex-v6-controller-1", "ex-v6-pvs-1")
+                        or not self._runtime.matches_ex_search(result)):
+                    return False
+            else:
+                policy = EX_TRIAL_POLICY if version == EX_EXPERIMENTAL_VERSION else EX_PYTHON_POLICY
+                if (result.backend != "ex-python" or result.search_revision != EX_PYTHON_SEARCH_REVISION
+                        or result.search_policy != policy):
+                    return False
             asset = ex_evaluation_asset(config.profile)
             return (asset is not None and entry.asset_id == asset
                     and (result.asset_id == asset or asset == "builtin" and result.asset_id is None))
-        return active_asset is not None and entry.asset_id == result.asset_id == active_asset
+        return (active_asset is not None and entry.asset_id == result.asset_id == active_asset
+                and result.search_revision is not None and result.search_policy == config.profile.search_mode
+                and result.backend in ("egaroucid-avx2", "egaroucid-generic")
+                and (before_bridge_preparation or (result.backend, result.search_revision) == self._runtime.egaroucid_search()))
 
     @staticmethod
     def _completed_for_full(result: EngineResult, config: AnalysisConfig, node: StudyNode) -> bool:
@@ -318,6 +333,7 @@ class StudyAnalysis:
             self._runtime.cancel(self._full)
             self._full = None
         self._full_stopping = False
+        self._deferred_native.clear()
         self._cancel_full_preparation()
         self._remaining.clear()
 
@@ -412,7 +428,7 @@ class StudyAnalysis:
                 if entry.node_id in positions
                 and entry.result.source != "rules" and entry.result.asset_id is not None
                 and entry.position_hash == positions[entry.node_id].position.position_hash
-                and self._can_reuse(entry, config, positions[entry.node_id], entry.result.asset_id)
+                and self._can_reuse(entry, config, positions[entry.node_id], entry.result.asset_id, before_bridge_preparation=True)
                 and self._completed_for_full(entry.result, config, positions[entry.node_id])
             ), None)
             if verifying is not None:
@@ -431,9 +447,17 @@ class StudyAnalysis:
             and self._can_reuse(entry, config, positions[entry.node_id], active_asset)
             and self._completed_for_full(entry.result, config, positions[entry.node_id])
         } if not recompute else set()
-        self._remaining.extend(
-            node for node in mainline if node.node_id not in completed
-        )
+        # A cold worker has not identified its DLL yet. Recheck outstanding
+        # estimates after the first node actually ran on this installation.
+        self._deferred_native.clear()
+        if config.profile.engine_version == EX_NATIVE_VERSION and not recompute:
+            for entry in self._evaluations.values():
+                node = positions.get(entry.node_id)
+                if (node is not None and node.node_id not in completed and entry.position_hash == node.position.position_hash
+                        and entry.result.backend in ("ex-native-generic-v2", "ex-native-avx2-v2")
+                        and entry.result.search_revision is not None):
+                    self._deferred_native.setdefault(node.node_id, []).append(entry)
+        self._remaining.extend(node for node in mainline if node.node_id not in completed)
         self._finished = self._total - len(self._remaining)
 
     def _foreign_native_asset(self, reply: SearchReply) -> bool:
@@ -541,8 +565,14 @@ class StudyAnalysis:
             self._runtime.cancel(verification)
 
     def _advance_full(self) -> None:
-        if self._full is None and self._remaining and not self.current_pending:
+        while self._full is None and self._remaining and not self.current_pending:
             node = self._remaining[0]
+            config = self.document.analysis_config
+            if any(self._can_reuse(entry, config, node, None) and self._completed_for_full(entry.result, config, node)
+                   for entry in self._deferred_native.pop(node.node_id, ())):
+                self._remaining.popleft()
+                self._finished += 1
+                continue
             request = self._full_preparing or SearchRequest(**self._request_fields(SearchKind.FULL_ANALYSIS, node))
             readiness = self._readiness(request)
             if readiness == "native_preparing":
@@ -557,3 +587,4 @@ class StudyAnalysis:
             else:
                 self._runtime.cancel(request)
                 self._cancel_full()
+            return

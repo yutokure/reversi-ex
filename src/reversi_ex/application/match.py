@@ -12,7 +12,9 @@ from .configuration import AiSeatConfig
 class SearchTrace:
     engine_version: str
     backend: str
-    asset_id: str | None
+    asset_id: str | None = None
+    search_policy: str | None = None
+    search_revision: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

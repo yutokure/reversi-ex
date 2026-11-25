@@ -958,6 +958,10 @@ class ResearchPanel:
         version = profile.engine_version
         if result is not None and result.backend:
             version += f" · {result.backend}"
+        if result is not None and result.source != "rules":
+            version += " · " + (result.search_revision or t("探索版不明", "Unknown search revision"))
+            if result.search_policy:
+                version += f" · {result.search_policy}"
         identity = t(f"エンジン {version}", f"Engine {version}")
         skin.paragraph(surface, f"{identity}\n{_asset_label(skin, asset)}", _take_row(area, 65), size=13)
         skin.button(surface, "research-profile-close", t("完了", "Done"),
@@ -1296,6 +1300,10 @@ class ResearchPanel:
                 skin.text(surface, label, row.topleft, size=12, width=row.width, color=color)
                 row = _take_row(plot, skin.font(11, False).get_linesize(), gap=2)
                 terms = [profile.engine_version]
+                if source != "rules":
+                    terms.append(item.search_revision or t("探索版不明", "Unknown search revision"))
+                if item.search_policy:
+                    terms.append(item.search_policy)
                 if item.backend is not None:
                     terms.append(item.backend)
                 if item.selective:

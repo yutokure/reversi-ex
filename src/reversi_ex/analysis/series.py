@@ -151,6 +151,8 @@ class EvaluationSeries:
     points: tuple[EvaluationPoint, ...]
     backend: str | None = None
     selective: bool = False
+    search_revision: str | None = None
+    search_policy: str | None = None
 
 
 def evaluation_series(
@@ -178,14 +180,14 @@ def evaluation_series(
         grouped[key].append(EvaluationPoint(index, node.node_id, value))
         labels[key] = (
             f"{profile.engine_id.value} {profile.difficulty_id.value} · {result.scoring_id} · "
-            f"{result.source} · {profile.budget_ms}ms · {profile.engine_version}",
+            f"{result.source} · {profile.budget_ms}ms · {entry.actual_engine_version} · {result.search_revision or '?'}",
             score_unit(result),
-            result.backend, result.selective,
+            result.backend, result.selective, result.search_revision, result.search_policy,
         )
     return tuple(
         EvaluationSeries(key, label, unit, tuple(sorted(grouped[key], key=lambda point: point.index)),
-                         backend, selective)
-        for key, (label, unit, backend, selective) in labels.items()
+                         backend, selective, revision, policy)
+        for key, (label, unit, backend, selective, revision, policy) in labels.items()
     )
 
 

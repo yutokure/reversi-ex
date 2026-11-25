@@ -530,7 +530,7 @@ class GameSession:
             if result is not None and result.backend is not None:
                 version = (EX_ENGINE_VERSION if result.backend == "ex-python-fallback"
                            else reply.request.profile.engine_version)
-                search = SearchTrace(version, result.backend, result.asset_id)
+                search = SearchTrace(version, result.backend, result.asset_id, result.search_policy, result.search_revision)
             return self._commit_move(coordinate, search)
         return ()
 

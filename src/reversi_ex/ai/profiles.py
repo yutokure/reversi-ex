@@ -41,6 +41,12 @@ class EngineProfile:
         return sha256(payload.encode("ascii")).hexdigest()
 
 
+# Semantics of the Python search used in 4fa622f. Backend, policy and evaluation
+# asset are separate parts of the identity; old records omit the revision.
+EX_PYTHON_SEARCH_REVISION = "ex-python-r1"
+EX_PYTHON_POLICY = "ex-python-pvs"
+EX_TRIAL_POLICY = "ex-python-v5-preset"
+
 EX_ENGINE_VERSION = "ex-v3"
 EX_EXPERIMENTAL_VERSION = "ex-v5-experiment"
 EX_NATIVE_VERSION = "ex-v6-native"

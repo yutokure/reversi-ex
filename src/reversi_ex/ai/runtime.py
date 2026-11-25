@@ -312,6 +312,7 @@ def _ex_worker_loop(connection: Connection, ready, stopped, run_request, python_
 class _ExProcess:
     def __init__(self, python_only: bool, preload_core: bool) -> None:
         self.launched_at = monotonic()
+        self.installation = core_installation()
         context = get_context("spawn")
         self.startup = context.RawArray("d", 3)
         self.connection, child = context.Pipe()
@@ -377,6 +378,7 @@ class SearchRuntime:
         self._return_cost: dict[tuple[bool, CandidateRange], float] = {}
         self.ex_startup_ms: tuple[float, float, float, float] | None = None
         self._failed_ex_installation: CoreInstallation | None = None
+        self._ex_identity: tuple[CoreInstallation, str, str, str] | None = None
         self._condition = Condition()
         self._pending: dict[str, _Job] = {}
         self._replies: dict[str, SearchReply] = {}
@@ -430,6 +432,15 @@ class SearchRuntime:
     def native_asset_id(self, profile: EngineProfile) -> str | None:
         """Return a verified asset ID only while the installed resources still match."""
         return self._native.asset_id(profile) if profile.engine_id is EngineId.EGAROUCID else None
+
+    def matches_ex_search(self, result: EngineResult) -> bool:
+        """Verify native estimates against a worker that actually loaded this installation."""
+        identity = self._ex_identity
+        return (not self._ex_python_only and identity is not None
+                and identity == (core_installation(), result.backend, result.search_policy, result.search_revision))
+
+    def egaroucid_search(self) -> tuple[str, str | None] | None:
+        return self._native.verified_search
 
     def ex_fallback_only(self) -> bool:
         """Whether this runtime can safely reuse a Python v6 fallback estimate."""
@@ -779,6 +790,7 @@ class SearchRuntime:
         return None
 
     def _record_ex_crash(self) -> None:
+        self._ex_identity = None
         self._crashed_installation = core_installation()
         self._ex_crashes += 1
         self._ex_retry_at = monotonic() + _EX_RETRY_DELAY
@@ -804,22 +816,21 @@ class SearchRuntime:
 
         reusable = False
         try:
-            if self._reconnect_ex.is_set() and request.profile.engine_version == EX_NATIVE_VERSION:
-                self._reconnect_ex.clear()
-                self._close_ex()
-                self._failed_ex_installation = None
-                self._ex_python_only = False
-            if self._ex_python_only and request.profile.engine_version == EX_NATIVE_VERSION:
-                repaired = self._crashed_installation != core_installation()
-                if repaired or (self._ex_crashes < 2 and monotonic() >= self._ex_retry_at):
-                    if repaired:
-                        self._ex_crashes = 0
+            if request.profile.engine_version == EX_NATIVE_VERSION:
+                installation = core_installation()
+                repaired = self._ex_python_only and self._crashed_installation != installation
+                retry = self._ex_python_only and self._ex_crashes < 2 and monotonic() >= self._ex_retry_at
+                manual = self._reconnect_ex.is_set()
+                changed = self._ex_process is not None and self._ex_process.installation != installation
+                if repaired or retry or manual or changed:
                     self._close_ex()
+                    self._ex_identity = None
+                    if repaired or manual:
+                        self._ex_crashes = 0
                     self._ex_python_only = False
-            if self._failed_ex_installation is not None and self._failed_ex_installation != core_installation():
-                # Discard loaded handles too: a repaired file may replace an older ABI at the same path.
-                self._close_ex()
-                self._failed_ex_installation = None
+                    self._reconnect_ex.clear()
+                if manual or self._failed_ex_installation != installation:
+                    self._failed_ex_installation = None
             preparation_error = self._ensure_ex_ready(request.profile, job)
             if preparation_error:
                 status, detail = preparation_error
@@ -869,6 +880,12 @@ class SearchRuntime:
                     return SearchReply(request, "failed", error="EX worker returned the wrong request.")
                 if reply.unavailable_ex is not None:
                     self._failed_ex_installation = reply.unavailable_ex
+                    self._ex_identity = None
+                result = reply.result
+                if (request.profile.engine_version == EX_NATIVE_VERSION and result is not None
+                        and result.backend in ("ex-native-generic-v2", "ex-native-avx2-v2")
+                        and result.search_revision is not None and result.search_policy is not None):
+                    self._ex_identity = (worker.installation, result.backend, result.search_policy, result.search_revision)
                 cutoff = job.checkpoint_cutoff
                 if completed_at is None:
                     reusable = True

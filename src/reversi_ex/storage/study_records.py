@@ -441,6 +441,7 @@ def _read_evaluation(item: dict, document: StudyDocument) -> NodeEvaluation:
         selective=selective,
         backend=_optional_text(saved.get("backend"), "search backend"),
         search_policy=_optional_text(saved.get("search_policy"), "search policy"),
+        search_revision=_optional_text(saved.get("search_revision"), "search revision"),
         termination_reason=_optional_text(saved.get("termination_reason"), "termination reason"),
     )
     asset_id = _nonempty_text(item["asset_id"], "asset identity")

@@ -4,7 +4,10 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from reversi_ex.ai.native import NativeResult
-from reversi_ex.ai.profiles import EX_ENGINE_VERSION, ex_evaluation_asset, legacy_ex_profile, resolve_profile
+from reversi_ex.ai.profiles import (
+    EX_ENGINE_VERSION, EX_PYTHON_POLICY, EX_PYTHON_SEARCH_REVISION,
+    ex_evaluation_asset, legacy_ex_profile, resolve_profile,
+)
 from reversi_ex.ai.result import Candidate, CandidateRange, EngineResult, ExCandidate
 from reversi_ex.ai.runtime import RULES_ID, SearchKind, SearchReply
 from reversi_ex.analysis import StudyAnalysis
@@ -44,6 +47,14 @@ class RecordedRuntime:
     def native_asset_id(self, profile):
         return self.verified_asset
 
+    def egaroucid_search(self):
+        return "egaroucid-generic", "egaroucid-bridge-r1"
+
+    def matches_ex_search(self, result):
+        return (result.backend, result.search_policy, result.search_revision) == (
+            "ex-native-generic-v2", "ex-v6-controller-1", "ex-core-r1",
+        )
+
     def prepare_native(self, request, *, retry=False):
         self.native_preparations.append(request)
         return self.native_status
@@ -66,6 +77,7 @@ def result_for(position):
     return EngineResult(
         candidates, "ex_points", position.side_to_move, "ex_pt_v1_most",
         "search", "complete", 1, score=10, passed=turn.passed, bound="exact", completeness="estimated",
+        backend="ex-python", search_policy=EX_PYTHON_POLICY, search_revision=EX_PYTHON_SEARCH_REVISION,
     )
 
 
@@ -77,6 +89,7 @@ def native_result_for(position, profile, asset="active-assets"):
         completeness=f"level_{profile.level}" if profile.level is not None else "time_iteration",
         search_mode=profile.search_mode, level=profile.level, book_accuracy=profile.book_accuracy,
         all_candidates=True, comparison_depth=profile.level, comparison_mpc_percent=100,
+        backend="egaroucid-generic", search_policy=profile.search_mode, search_revision="egaroucid-bridge-r1",
     )
 
 
@@ -395,7 +408,8 @@ class StudyAnalysisTest(unittest.TestCase):
         result = replace(base, candidates=moves, scoring_id="wdl", status="incomplete", score=None, bound=None,
                          value_kind="uncomputed", completeness="uncomputed", termination_reason="timeout",
                          legal_count=len(moves), candidate_range=CandidateRange.ALL_CANDIDATES,
-                         asset_id=ex_evaluation_asset(config.profile), backend="ex-native-generic-v2")
+                         asset_id=ex_evaluation_asset(config.profile), backend="ex-native-generic-v2",
+                         search_policy="ex-v6-controller-1", search_revision="ex-core-r1")
         self.runtime.replies[request.job_id] = SearchReply(request, result.status, result)
         self.analysis.update()
         with TemporaryDirectory() as folder:
