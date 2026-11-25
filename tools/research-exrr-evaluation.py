@@ -15,6 +15,7 @@ from time import monotonic
 
 import numpy as np
 
+from reversi_ex.ai.evaluation import V4_FEATURE_NAMES
 from reversi_ex.ai.pattern_v6 import PatternModel, WEIGHT_SCALE
 from reversi_ex.ai.result import EX_POINT_LIMIT
 from reversi_ex.domain import Victory
@@ -196,6 +197,16 @@ def fit(rule, deep, groups, d0):
         for mix in LAMBDA[1:]:
             metrics[f"{name}@{mix:g}"] = measure(tuning, lambda c: score(c, correction, mix))
     selection = shortlist(metrics, weights)
+    global_ablation = {}
+    if selection != "v3":
+        objective, strength = selection.split("@")
+        names = V4_FEATURE_NAMES[rule]
+        for label, omitted in (("without_stable", {"stable"}),
+                               ("without_regional_margins", {"live_margin", "fixed_margin"}),
+                               ("terrain_only", set(names) - {"stable", "anchor_access", "edge_access",
+                                                              "anchor_side_risk", "anchor_diagonal_risk"})):
+            kept = {k: v for k, v in weights[objective].items() if k < 0 and names[-k - 1] not in omitted}
+            global_ablation[label] = measure(tuning, lambda c: score(c, kept, float(strength)))
     # A local code determines its cell occupancy and therefore its phase.
     # Fit one column per code and shrink corrections with limited game support.
     backing = {}
@@ -213,12 +224,22 @@ def fit(rule, deep, groups, d0):
     for mix in LAMBDA[1:]:
         cheap_metrics[f"cheap@{mix:g}"] = measure(tuning, lambda c:
             score(c, {}) if c["terminal"] else c["v3"] + mix * sum(v * c["cheap"][str(k)] for k, v in cheap.items()))
+    learning_curve = {}
+    by_family = {}
+    for group in train_groups:
+        by_family.setdefault((group["family"], group["stage"]), []).append(group)
+    for fraction in (0.25, 0.5, 1.0):
+        subset = [g for family in by_family.values() for g in
+                  sorted(family, key=lambda r: r["seed"])[:max(1, round(len(family) * fraction))]]
+        correction = ranked_models(subset, global_keys, objectives_to_fit=("joint",))["joint"]
+        learning_curve[str(fraction)] = {"games": len(subset),
+                                         "score": measure(tuning, lambda c: score(c, correction, 0.5))}
     weights["cheap"] = cheap
     weights["motif"] = one_copy
     motif_screen = {"v3": metrics["v3"], **{f"motif@{m}": v for m, v in motif_ablation.items() if m != "0"}}
     return {"motif_shortlist": shortlist(motif_screen, {"motif": one_copy}),
             "cheap_shortlist": shortlist(cheap_metrics, {"cheap": cheap}), "cheap_metrics": cheap_metrics,
-            "motif_ablation": motif_ablation, "deduplicated_coefficients": len(one_copy),
+            "global_ablation": global_ablation, "learning_curve": learning_curve, "motif_ablation": motif_ablation, "deduplicated_coefficients": len(one_copy),
             "calibration": scale, "train_value_games": len({r.game_seed for r in value_rows}),
             "train_values": len(value_rows), "train_candidate_roots": len(train_groups),
             "local_keys": len(local_keys), "metrics": metrics, "corrections": weights,

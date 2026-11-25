@@ -13,7 +13,7 @@ from reversi_ex.ai.bitboard import BitBoard
 from reversi_ex.ai.evaluation import Evaluation
 from reversi_ex.ai.ex_core import NativeExCore
 from reversi_ex.ai.pattern_v6 import feature_values
-from reversi_ex.domain import Cell, Victory, apply_move, legal_moves, opponent, resolve_turn
+from reversi_ex.domain import BoardTopology, Cell, Position, Victory, apply_move, legal_moves, opponent, resolve_turn
 from reversi_ex.storage.json_files import read_json, write_json
 from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
 
@@ -126,6 +126,31 @@ def compare(core, root, stage, deadline):
             "candidates": list(candidates.values())}
 
 
+def remote_wall_trial(root, candidate, totals):
+    # Keep the entire 5x5 area around the move unchanged. Removing a distant
+    # empty square preserves these local motifs but can alter later options.
+    mover = root.side_to_move
+    move = tuple(candidate["move"])
+    width = root.topology.width
+    for i, cell in enumerate(root.stones):
+        if cell or root.topology.wall_mask[i]:
+            continue
+        x, y = i % width, i // width
+        if max(abs(x - move[0]), abs(y - move[1])) <= 2:
+            continue
+        mask = bytearray(root.topology.wall_mask)
+        mask[i] = 1
+        geometry = BoardTopology(width, root.topology.height, bytes(mask))
+        altered = Position(geometry, root.stones, mover, root.victory)
+        if move not in {m.coordinate for m in legal_moves(altered)}:
+            continue
+        utility = -train["exact_utility"](apply_move(altered, move)[0], monotonic() + 8)
+        totals["remote_wall_pairs"] += 1
+        totals["remote_wall_changed"] += utility != candidate["teacher_score"]
+        totals["remote_wall_utility_shift"] += abs(utility - candidate["teacher_score"])
+        return
+
+
 def audit(groups):
     """Compare a light finishing policy with independent exact children."""
     totals = Counter()
@@ -144,6 +169,7 @@ def audit(groups):
         policy = []
         rng = Random(group["seed"])
         for candidate in group["candidates"]:
+            remote_wall_trial(root, candidate, totals)
             child = apply_move(root, tuple(candidate["move"]))[0]
             board = BitBoard(child)
             mover = resolve_turn(child).position.side_to_move
