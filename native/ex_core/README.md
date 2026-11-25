@@ -19,7 +19,7 @@ set PYTHONPATH=src
 python -m unittest tests.test_ex_native_core
 ```
 
-Load the library with `NativeExCore(path)` from `reversi_ex.ai.ex_core`. The adapter also exposes legal destinations, capture bits and the legacy exact actual-disc or WDL search. Exact search uses the position's victory condition and records passes in the principal variation. Explicit WDL requests through the product v6 adapter run through the Python reference path. Results identify their backend and whether a value is estimated or proven.
+Load the library with `NativeExCore(path)` from `reversi_ex.ai.ex_core`. The adapter also exposes legal destinations, capture bits and the legacy exact actual-disc or WDL search. Exact search uses the position's victory condition and records passes in the principal variation. The product controller uses a single native deadline for iterative deepening, WDL proof and actual-disc proof. A best-move WDL search may stop on a proven win. All-candidate requests must prove every legal move individually. Earlier DLLs without the controller use Python for explicit WDL. Results identify their backend and whether a value is estimated or proven.
 
 The adapter passes the remaining deadline to the timed native search and checks completed snapshots against the Python rules before publication. Cancellation keeps the last verified iteration when possible. Library errors and unsupported requests use the Python fallback. A fatal worker exit disables the native library in the replacement worker for that runtime.
 

@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
+#include <vector>
 #include <memory>
 #include <new>
 #include <system_error>
@@ -116,6 +118,47 @@ class Board {
         std::array<Set, 6> paths;
     };
     std::array<Direction, 8> directions;
+    const bool full_rows;
+
+    // A word is exactly one row on 64-column boards. A run reaches the next
+    // row only through an opposing disc. An empty cell, wall or board edge
+    // therefore terminates it without a separate terrain mask.
+    Set legal_rows(int side) const noexcept {
+        const auto& own = discs[side].words;
+        const auto& other = discs[side ^ 1].words;
+        const int rows = squares / 64;
+        Set result;
+        Word down = 0, down_left = 0, down_right = 0, previous = 0;
+        for (int row = 0; row < rows; ++row) {
+            const Word mine = own[row], theirs = other[row];
+            const Word starts = (mine << 1) & theirs;
+            // Adding one at the low end of each selected run carries to its
+            // first non-opponent square. Overflow falls off the right edge.
+            const Word right = (theirs + starts) & ~theirs;
+            Word left = (mine >> 1) & theirs;
+            Word packed = theirs;
+            for (unsigned step = 1; step <= 32; step *= 2) {
+                left |= (left >> step) & packed;
+                if (step < 32) packed &= packed >> step;
+            }
+            result.words[row] = (right | (left >> 1) | down | (down_left >> 1) | (down_right << 1)) & empty.words[row];
+            down = (down | previous) & theirs;
+            down_left = ((down_left | previous) >> 1) & theirs;
+            down_right = ((down_right | previous) << 1) & theirs;
+            previous = mine;
+        }
+        Word up = 0, up_left = 0, up_right = 0;
+        previous = 0;
+        for (int row = rows - 1; row >= 0; --row) {
+            result.words[row] |= (up | (up_left >> 1) | (up_right << 1)) & empty.words[row];
+            const Word theirs = other[row];
+            up = (up | previous) & theirs;
+            up_left = ((up_left | previous) >> 1) & theirs;
+            up_right = ((up_right | previous) << 1) & theirs;
+            previous = own[row];
+        }
+        return result;
+    }
 
 public:
     std::array<Set, 2> discs;
@@ -123,7 +166,7 @@ public:
     Set empty;
     int squares;
 
-    Board(int width, int height, const Byte* walls, const Byte* stones) noexcept : squares(width * height) {
+    Board(int width, int height, const Byte* walls, const Byte* stones) noexcept : full_rows(width == 64), squares(width * height) {
         constexpr int dx[] = {1, -1, 0, 0, 1, 1, -1, -1};
         constexpr int dy[] = {0, 0, 1, -1, 1, -1, 1, -1};
         for (int cell = 0; cell < squares; ++cell) {
@@ -162,6 +205,9 @@ public:
     Set legal(int side) const noexcept {
         Set result;
         if (counts[side] == 0 || counts[side ^ 1] == 0 || !empty.any()) return result;
+        if constexpr (Words >= 4) {
+            if (full_rows) return legal_rows(side);
+        }
         const Set& own = discs[side];
         const Set& other = discs[side ^ 1];
         for (const Direction& ray : directions) {
@@ -250,22 +296,58 @@ class ExactSearch {
     const std::uint64_t limit;
     const bool least;
     const bool wdl;
+    const std::atomic_bool* cancel;
+    const Bits<Words> active;
+
+    // Local to one proof (fixed terrain, rule and scale). Store complete PVs
+    // only for proven exact values. Collisions always compare both bitsets.
+    struct ExactEntry {
+        std::array<Bits<Words>, 2> discs;
+        Variation pv;
+        int utility;
+        int side = -1;
+    };
+    static constexpr std::size_t table_size = 4096;
+    std::unique_ptr<ExactEntry[]> table;
+
+    ExactEntry* slot(int side) const noexcept {
+        Word hash = side;
+        for (const auto& discs : board.discs) {
+            for (Word bits : discs.words) {
+                hash = std::rotl(hash ^ bits, 23) * 0x9e3779b97f4a7c15ULL;
+            }
+        }
+        return &table[(hash ^ (hash >> 32)) & (table_size - 1)];
+    }
+
+    int score(int margin) const noexcept {
+        const int utility = least ? -margin : margin;
+        return wdl ? (utility > 0) - (utility < 0) : utility;
+    }
 
     int terminal(int side) const noexcept {
         const int difference = board.counts[side] - board.counts[side ^ 1];
-        const int utility = least ? -difference : difference;
-        return wdl ? (utility > 0) - (utility < 0) : utility;
+        return score(difference);
     }
 
 public:
     std::uint64_t nodes = 0;
+    std::uint64_t tt_hits = 0;
     Status status = complete;
 
     ExactSearch(Board<Words>& board, Clock::time_point deadline, std::uint64_t limit,
-                bool least, bool wdl) noexcept
-        : board(board), deadline(deadline), limit(limit), least(least), wdl(wdl) {}
+                bool least, bool wdl, Bits<Words> active, const std::atomic_bool* cancel = nullptr) noexcept
+        : board(board), deadline(deadline), limit(limit), least(least), wdl(wdl), cancel(cancel), active(active) {
+        if constexpr (Words <= 2) {
+            if ((board.empty & active).count() >= 12) table.reset(new (std::nothrow) ExactEntry[table_size]);
+        }
+    }
 
-    int visit(int side, int alpha, int beta, bool previous_pass, Variation& pv) noexcept {
+    int visit(int side, int alpha, int beta, bool previous_pass, int remaining, Variation& pv) noexcept {
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            status = cancelled;
+            return 0;
+        }
         if (limit && nodes >= limit) {
             status = node_limit;
             return 0;
@@ -276,21 +358,46 @@ public:
             return 0;
         }
         ++nodes;
-        auto moves = board.legal(side);
-        int square = moves.take_first();
-        if (square == no_square) {
-            if (previous_pass || !board.empty.any()) return terminal(side);
-            Variation tail;
-            const int score = -visit(side ^ 1, -beta, -alpha, true, tail);
-            if (tail.length != 0) pv.prepend(no_square, tail);
-            return score;
+        if (remaining == 0) return terminal(side);
+        if (remaining == 1) {
+            auto vacancies = active & board.empty;
+            const int last = vacancies.take_first();
+            const int margin = board.counts[side] - board.counts[side ^ 1];
+            int flips = board.flips(side, last).count();
+            if (flips) {
+                pv.squares[0] = last;
+                pv.length = 1;
+                return score(margin + 1 + 2 * flips);
+            }
+            if (!previous_pass && (flips = board.flips(side ^ 1, last).count()) != 0) {
+                pv.squares[0] = no_square;
+                pv.squares[1] = last;
+                pv.length = 2;
+                return score(margin - 1 - 2 * flips);
+            }
+            return score(margin);
         }
+        ExactEntry* entry = nullptr;
+        if (table && remaining >= 4) {
+            entry = slot(side);
+            if (entry->side == side && entry->discs == board.discs) {
+                ++tt_hits;
+                pv = entry->pv;
+                return entry->utility;
+            }
+        }
+        const int original_alpha = alpha;
+        // At most four unfilled active squares: computing their captures
+        // also tests legality, without a separate whole-board legal move pass.
+        const bool scan_vacancies = remaining <= 4;
+        auto moves = scan_vacancies ? board.empty & active : board.legal(side);
         int best = -infinity;
-        while (square != no_square) {
+        for (int square = moves.take_first(); square != no_square; square = moves.take_first()) {
             const auto flips = board.flips(side, square);
+            if (scan_vacancies && !flips.any()) continue;
             const int count = board.play(side, square, flips);
             Variation tail;
-            const int value = -visit(side ^ 1, -beta, -alpha, false, tail);
+            const int value = -visit(side ^ 1, -beta, -alpha, false, remaining - 1, tail);
             board.undo(side, square, flips, count);
             if (status != complete) return 0;
             if (value > best) {
@@ -299,9 +406,24 @@ public:
             }
             if (best >= beta) break;
             if (best > alpha) alpha = best;
-            square = moves.take_first();
         }
-        return best;
+        if (best != -infinity) {
+            const bool exact_window = original_alpha < best && best < beta;
+            const bool wdl_extreme = wdl && ((best == -1 && best <= original_alpha) ||
+                                             (best == 1 && best >= beta));
+            if (entry && (exact_window || wdl_extreme)) {
+                entry->discs = board.discs;
+                entry->side = side;
+                entry->utility = best;
+                entry->pv = pv;
+            }
+            return best;
+        }
+        if (previous_pass) return terminal(side);
+        Variation tail;
+        const int value = -visit(side ^ 1, -beta, -alpha, true, remaining, tail);
+        if (tail.length != 0) pv.prepend(no_square, tail);
+        return value;
     }
 };
 
@@ -375,6 +497,28 @@ REX_EXPORT int rex_core_search_policy(int width, int height, const Byte* walls, 
     });
 }
 
+// Product controller ABI. The legacy search and research policy exports
+// preserve the baseline and remain usable by clients with earlier libraries.
+REX_EXPORT int rex_core_search_endgame(int width, int height, const Byte* walls, const Byte* stones, int side,
+                                       int least, std::uint64_t budget_us, std::uint64_t max_nodes,
+                                       int max_depth, int fixed_depth, int all_candidates, int mode,
+                                       int preferred_square, void* token, MidgameCheckpoint callback,
+                                       void* user) noexcept {
+    if (!callback || least < 0 || least > 1 || fixed_depth < 0 || fixed_depth > 1 ||
+        all_candidates < 0 || all_candidates > 1 || max_depth < 1 || max_depth > max_midgame_depth ||
+        budget_us == 0 || budget_us > 60'000'000 || preferred_square < no_square || mode < 1 || mode > 3) {
+        return invalid_input;
+    }
+    MidgameControl control{Clock::now() + std::chrono::microseconds(budget_us), max_nodes,
+                           static_cast<const std::atomic_bool*>(token)};
+    return with_board(width, height, walls, stones, side, [&](auto& board) {
+        if (preferred_square >= board.squares) return invalid_input;
+        return run_midgame(board, width, height, walls, side - 1, least != 0, control, max_depth,
+                           fixed_depth != 0, all_candidates != 0, 0, preferred_square, callback, user,
+                           static_cast<EndgameMode>(mode));
+    });
+}
+
 REX_EXPORT int rex_core_search(int width, int height, const Byte* walls, const Byte* stones, int side,
                                int least, std::uint64_t budget_us, std::uint64_t max_nodes,
                                int max_depth, int fixed_depth, int all_candidates, int preferred_square,
@@ -413,9 +557,9 @@ REX_EXPORT int rex_core_exact(int width, int height, const Byte* walls, const By
     *reply = ExactReply{};
     return with_board(width, height, walls, stones, side, [&](auto& board) {
         if (board.empty.count() > max_exact_empties) return ineligible;
-        ExactSearch search(board, deadline, max_nodes, least != 0, wdl != 0);
+        ExactSearch search(board, deadline, max_nodes, least != 0, wdl != 0, board.empty);
         Variation pv;
-        const int utility = search.visit(side - 1, -infinity, infinity, false, pv);
+        const int utility = search.visit(side - 1, wdl ? -1 : -infinity, wdl ? 1 : infinity, false, board.empty.count(), pv);
         reply->nodes = search.nodes;
         if (search.status != complete) return search.status;
         if (Clock::now() >= deadline) return timeout;
@@ -425,3 +569,5 @@ REX_EXPORT int rex_core_exact(int width, int height, const Byte* walls, const By
         return complete;
     });
 }
+
+#include "pattern_search.inl"

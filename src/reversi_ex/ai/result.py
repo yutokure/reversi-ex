@@ -63,3 +63,4 @@ class EngineResult:
     pv_complete: bool | None = None
     selective: bool = False
     backend: str | None = None
+    search_policy: str | None = None

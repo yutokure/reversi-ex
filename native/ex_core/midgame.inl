@@ -6,7 +6,12 @@ constexpr int adaptive_move_order = 1;
 constexpr int ranked_table = 2;
 constexpr int parallel_root = 4;
 constexpr int late_move_reductions = 8;
-constexpr int midgame_policy_mask = adaptive_move_order | ranked_table | parallel_root | late_move_reductions;
+constexpr int aspiration_search = 16;
+constexpr int split_best_root = 32;
+constexpr int table_budget_mask = 7 << 6;
+constexpr int four_way_table = 512;
+constexpr int midgame_policy_mask = adaptive_move_order | ranked_table | parallel_root | late_move_reductions |
+    aspiration_search | split_best_root | table_budget_mask | four_way_table;
 constexpr std::uint32_t terminal_line = 1;
 constexpr std::uint32_t solved_line = 2;
 constexpr std::uint32_t full_pv = 4;
@@ -40,6 +45,10 @@ struct MidgameSnapshot {
     std::uint32_t selective;
     std::uint64_t reduction_trials;
     std::uint64_t reduction_cuts;
+    std::uint32_t wdl = 0;
+    std::uint64_t aspiration_high = 0;
+    std::uint64_t aspiration_low = 0;
+    std::uint64_t retry_nodes = 0;
 };
 
 using MidgameCheckpoint = void (*)(const MidgameSnapshot*, void*);
@@ -91,7 +100,7 @@ struct SearchLine {
     }
 };
 
-template <std::size_t Words>
+template <std::size_t Words, class Evaluator = EvaluationV3<Words>>
 class MidgameSearch {
     using Set = Bits<Words>;
     enum Bound { exact, lower, upper };
@@ -166,7 +175,7 @@ class MidgameSearch {
     };
 
     Board<Words>& board;
-    EvaluationV3<Words>& evaluation;
+    Evaluator& evaluation;
     MidgameControl& control;
     const bool least;
     const bool adaptive_order;
@@ -207,7 +216,7 @@ class MidgameSearch {
                   Bound bound) noexcept {
         if (!bucket) return;
         Entry* entry = bucket;
-        if (ways == 2) {
+        if (ways > 1) {
             if (auto* existing = match(bucket, side)) {
                 if (existing->depth > depth || (existing->depth == depth && existing->bound == exact && bound != exact)) {
                     return;
@@ -218,7 +227,9 @@ class MidgameSearch {
                     return stored.depth == 0 ? -2048
                         : 2 * stored.depth + (stored.bound == exact ? 8 : 0) - 4 * (generation - stored.generation);
                 };
-                if (value(bucket[1]) < value(bucket[0])) entry = bucket + 1;
+                for (std::size_t index = 1; index < ways; ++index) {
+                    if (value(bucket[index]) < value(*entry)) entry = bucket + index;
+                }
             }
         }
         entry->discs = board.discs;
@@ -250,9 +261,15 @@ class MidgameSearch {
     int descend(int square, int side, int depth, int alpha, int beta, SearchLine& line) noexcept {
         const auto flips = board.flips(side, square);
         const int count = board.play(side, square, flips);
+        if constexpr (requires { evaluation.changed(side, square, flips, false); }) {
+            evaluation.changed(side, square, flips, false);
+        }
         SearchLine child;
         const int value = -visit(side ^ 1, depth - 1, -beta, -alpha, child);
         board.undo(side, square, flips, count);
+        if constexpr (requires { evaluation.changed(side, square, flips, true); }) {
+            evaluation.changed(side, square, flips, true);
+        }
         if (control.status == complete) line.prepend(square, child);
         return value;
     }
@@ -263,10 +280,16 @@ class MidgameSearch {
         const auto replies = board.legal(side ^ 1);
         SearchLine trial;
         if (replies.any()) {
+            if constexpr (requires { evaluation.changed(side, square, flips, false); }) {
+                evaluation.changed(side, square, flips, false);
+            }
             ++reduction_trials;
             inside_reduction = true;
             value = -visit(side ^ 1, depth - 2, -alpha - 1, -alpha, trial, &replies);
             inside_reduction = false;
+            if constexpr (requires { evaluation.changed(side, square, flips, true); }) {
+                evaluation.changed(side, square, flips, true);
+            }
         }
         board.undo(side, square, flips, count);
         if (!replies.any() || control.status != complete || value > alpha || (trial.flags & terminal_line)) {
@@ -279,14 +302,17 @@ class MidgameSearch {
     }
 
 public:
-    MidgameSearch(Board<Words>& board, EvaluationV3<Words>& evaluation,
+    MidgameSearch(Board<Words>& board, Evaluator& evaluation,
                   MidgameControl& control, bool least, int policies) noexcept
         : board(board), evaluation(evaluation), control(control), least(least),
           adaptive_order((policies & adaptive_move_order) != 0),
-          allow_reductions((policies & late_move_reductions) != 0), ways((policies & ranked_table) ? 2 : 1) {
+          allow_reductions((policies & late_move_reductions) != 0), ways((policies & four_way_table) ? 4 : (policies & ranked_table) ? 2 : 1) {
         // Bound memory by full keys, including the largest wall topologies.
         constexpr std::size_t cap = (2 * 1024 * 1024) / sizeof(Entry);
-        constexpr std::size_t count = std::bit_floor(std::min<std::size_t>(8192, cap));
+        std::size_t count = std::bit_floor(std::min<std::size_t>(8192, cap));
+        constexpr std::array<unsigned, 8> mebibytes{0, 2, 8, 16, 32, 64, 128, 0};
+        const auto budget = mebibytes[(policies & table_budget_mask) >> 6];
+        if (budget) count = std::bit_floor((std::size_t{budget} << 20) / sizeof(Entry));
         table.reset(new (std::nothrow) Entry[count]);
         table_mask = count / ways - 1;
     }
@@ -444,10 +470,65 @@ struct RootWorker {
           control{main.deadline, 0, main.token}, search(board, evaluation, control, least, policies) {}
 };
 
+enum class EndgameMode { iterations, adaptive, margin, wdl };
+
+// Each candidate requested for analysis has its own proof window. A game
+// request can stop as soon as a win is proved on the three-valued scale.
+template <std::size_t Words, typename Ranked>
+Status run_endgame(Board<Words>& board, Bits<Words> active, int side, bool least, bool wdl,
+                   int passed, int empties, int count, bool all, Ranked* ranked, CandidateLine* lines,
+                   MidgameControl& control, Clock::time_point probe_deadline,
+                   std::uint64_t& tt_hits, std::uint64_t& tt_cutoffs, MidgameCheckpoint callback, void* user) noexcept {
+    if (control.stop()) return control.status;
+    ExactSearch search(board, probe_deadline, control.limit, least, wdl, active, control.token);
+    search.nodes = control.nodes;
+    int best = -infinity;
+    const int low = wdl ? -1 : -infinity;
+    const int high = wdl ? 1 : infinity;
+    for (int index = 0; index < count; ++index) {
+        const int square = ranked[index].square;
+        const auto flips = board.flips(side, square);
+        const int flipped = board.play(side, square, flips);
+        Variation pv;
+        const int alpha = all ? low : std::max(low, best);
+        const int utility = -search.visit(side ^ 1, -high, -alpha, false, empties - 1, pv);
+        board.undo(side, square, flips, flipped);
+        control.nodes = search.nodes;
+        tt_hits += search.tt_hits;
+        tt_cutoffs += search.tt_hits;
+        search.tt_hits = 0;
+        if (search.status != complete) return search.status;
+        if (all || utility > best) {
+            CandidateLine& line = lines[all ? index : 0];
+            line.square = square;
+            line.utility = wdl ? utility : terminal_utility(utility, false);
+            line.flags = terminal_line | solved_line | full_pv;
+            line.pv_length = 1;
+            line.pv[0] = square;
+            for (unsigned i = 0; i < pv.length; ++i) {
+                if (pv.squares[i] != no_square) line.pv[line.pv_length++] = pv.squares[i];
+            }
+        }
+        best = std::max(best, utility);
+        if (!all && wdl && best == 1) break;
+    }
+    if (all) {
+        std::sort(lines, lines + count, [](const CandidateLine& a, const CandidateLine& b) {
+            return a.utility != b.utility ? a.utility > b.utility : a.square < b.square;
+        });
+    }
+    if (control.stop()) return control.status;
+    const MidgameSnapshot proof{empties, passed, count, 1, lines[0].utility, control.nodes,
+        static_cast<std::uint32_t>(all ? count : 1), lines, tt_hits, tt_cutoffs, 0, 1, 0, 0, 0, wdl ? 1U : 0U};
+    callback(&proof, user);
+    return complete;
+}
+
 template <std::size_t Words>
 Status run_midgame(Board<Words>& board, int width, int height, const Byte* walls, int side, bool least,
                    MidgameControl& control, int max_depth, bool fixed, bool all_candidates, int policies,
-                   int preferred_square, MidgameCheckpoint callback, void* user) noexcept {
+                   int preferred_square, MidgameCheckpoint callback, void* user,
+                   EndgameMode mode = EndgameMode::iterations) noexcept {
     const int original = side;
     auto moves = board.legal(side);
     const auto replies = board.legal(side ^ 1);
@@ -470,7 +551,8 @@ Status run_midgame(Board<Words>& board, int width, int height, const Byte* walls
     if (passed) moves = replies;
     EvaluationV3<Words> evaluation(board, width, height, walls, combined, least, control.token);
     if (control.stop()) return control.status;
-    const int cap = std::min(max_depth, (board.empty & evaluation.active()).count());
+    const int empties = (board.empty & evaluation.active()).count();
+    const int cap = std::min(max_depth, empties);
     const int legal_count = moves.count();
     if (cap == 0 || legal_count == 0) return invalid_input;
 
@@ -480,13 +562,24 @@ Status run_midgame(Board<Words>& board, int width, int height, const Byte* walls
         policies &= ~late_move_reductions;
     }
     MidgameSearch<Words> search(board, evaluation, control, least, policies);
-    std::unique_ptr<RootWorker<Words>> helper;
+    std::array<std::unique_ptr<RootWorker<Words>>, 3> helpers;
+    int participants = 1;
     if constexpr (Words <= 2) {
-        if ((policies & parallel_root) && all_candidates && !control.limit && cap >= 3 && legal_count >= 4) {
-            helper.reset(new (std::nothrow) RootWorker(board, width, height, walls, combined, control, least, policies));
+        const bool split = policies & split_best_root;
+        if ((split || (all_candidates && (policies & parallel_root))) && !control.limit &&
+            cap >= 3 && legal_count >= 4 && !(policies & late_move_reductions)) {
+            const int requested = split && (policies & parallel_root) ? 4 : 2;
+            for (; participants < requested; ++participants) {
+                if (control.stop()) return control.status;
+                auto& helper = helpers[participants - 1];
+                helper.reset(new (std::nothrow) RootWorker(board, width, height, walls, combined, control, least, policies));
+                if (!helper) break;
+            }
         }
     }
-    auto candidates = std::unique_ptr<CandidateLine[]>(new (std::nothrow) CandidateLine[all_candidates ? legal_count : 1]);
+    // A best-move partition writes its own incumbent, avoiding shared PV updates.
+    const int output_count = all_candidates ? legal_count : participants;
+    auto candidates = std::unique_ptr<CandidateLine[]>(new (std::nothrow) CandidateLine[output_count]);
     struct Ranked { int square; int utility; int order; };
     auto ranked = std::unique_ptr<Ranked[]>(new (std::nothrow) Ranked[legal_count]);
     if (!candidates || !ranked) return no_memory;
@@ -506,21 +599,20 @@ Status run_midgame(Board<Words>& board, int width, int height, const Byte* walls
         int best = -utility_infinity;
         bool solved = true;
     };
-    const auto search_partition = [&](MidgameSearch<Words>& engine, MidgameControl& limit,
-                                      int depth, int first, int stride) noexcept {
-        engine.new_depth();
+    const auto search_partition = [&](MidgameSearch<Words>& engine, MidgameControl& limit, int depth,
+                                      int first, int stride, int end, int slot, int low, int high) noexcept {
         int best = -utility_infinity;
         bool solved = true;
-        for (int i = first; i < legal_count; i += stride) {
+        for (int i = first; i < end; i += stride) {
             if (limit.stop()) break;
             SearchLine candidate;
             const int square = ranked[i].square;
-            const int value = engine.pvs(square, side, depth, all_candidates ? -utility_infinity : best,
-                                         utility_infinity, i == first || all_candidates, candidate);
+            const int alpha = all_candidates ? -utility_infinity : std::max(best, low);
+            const int value = engine.pvs(square, side, depth, alpha, high, i == first || all_candidates, candidate);
             if (limit.status != complete) break;
             solved &= (candidate.flags & solved_line) != 0;
             if (all_candidates || value > best) {
-                CandidateLine& out = candidates[all_candidates ? i : 0];
+                CandidateLine& out = candidates[all_candidates ? i : slot];
                 out.square = square;
                 out.utility = value;
                 out.flags = candidate.flags;
@@ -530,49 +622,137 @@ Status run_midgame(Board<Words>& board, int width, int height, const Byte* walls
             }
             best = std::max(best, value);
             ranked[i] = Ranked{square, value, i};
+            if (best >= high) break;
         }
         return RootValue{best, solved};
     };
 
-    bool allow_helper = helper != nullptr;
+    int previous_score = 0, last_change = 0;
+    std::uint64_t fail_high = 0, fail_low = 0, retry_nodes = 0;
+    const bool proof_eligible = mode != EndgameMode::iterations && empties == cap && empties <= max_exact_empties;
+    const auto prove = [&](bool wdl, Clock::time_point deadline) {
+        return run_endgame(board, evaluation.active(), side, least, wdl, passed, empties, legal_count,
+                           all_candidates, ranked.get(), candidates.get(), control, deadline,
+                           search.tt_hits, search.tt_cutoffs, callback, user);
+    };
+    if (proof_eligible && mode == EndgameMode::wdl && (fixed || empties <= 7)) {
+        return prove(true, control.deadline);
+    }
+    bool attempted = false;
+    std::uint64_t previous_nodes = 0;
     for (int depth = fixed ? cap : 1; depth <= cap; ++depth) {
+        const auto before = proof_eligible ? Clock::now() : Clock::time_point{};
+        const auto before_nodes = control.nodes;
         const std::uint64_t previous_cuts = search.reduction_cuts;
-        RootValue second;
-        std::thread thread;
-        if (allow_helper && depth >= 3) {
-            try {
-                thread = std::thread([&] { second = search_partition(helper->search, helper->control, depth, 1, 2); });
-            } catch (const std::system_error&) {
-                // Host resource limits can prevent a helper. Keep the same full-width search.
-                allow_helper = false;
+        search.new_depth();
+        bool solved = true;
+        int best = -utility_infinity;
+        int threads_used = 1;
+        if (participants > 1 && depth >= 3) {
+            // Search the previous PV move first. Its value supplies a lower
+            // bound to each partition. Each worker has a private board and TT.
+            auto first = search_partition(search, control, depth, 0, 1, 1, 0, -utility_infinity, utility_infinity);
+            if (control.stop()) return control.status;
+            CandidateLine incumbent = candidates[0];
+            best = first.best;
+            solved = first.solved;
+            std::array<RootValue, 4> parts;
+            std::array<std::thread, 3> threads;
+            const auto run = [&](int slot) {
+                auto& worker = *helpers[slot - 1];
+                worker.search.new_depth();
+                parts[slot] = search_partition(worker.search, worker.control, depth, slot + 1, participants,
+                                              legal_count, slot, first.best, utility_infinity);
+            };
+            for (int slot = 1; slot < participants; ++slot) {
+                try {
+                    threads[slot - 1] = std::thread(run, slot);
+                    ++threads_used;
+                } catch (const std::system_error&) {
+                    run(slot);
+                }
             }
+            parts[0] = search_partition(search, control, depth, 1, participants, legal_count, 0,
+                                        first.best, utility_infinity);
+            for (auto& thread : threads) if (thread.joinable()) thread.join();
+            for (int slot = 0; slot < participants; ++slot) {
+                if (slot && helpers[slot - 1]->control.status != complete) return helpers[slot - 1]->control.status;
+                solved &= parts[slot].solved;
+                if (parts[slot].best > best) {
+                    best = parts[slot].best;
+                    if (!all_candidates) incumbent = candidates[slot];
+                }
+            }
+            if (!all_candidates) candidates[0] = incumbent;
+        } else {
+            int low = -utility_infinity, high = utility_infinity;
+            if ((policies & aspiration_search) && depth >= 3 && !all_candidates && !fixed && !control.limit) {
+                const int window = std::clamp(2 * last_change, 48, 512);
+                low = std::max(low, previous_score - window);
+                high = std::min(high, previous_score + window);
+            }
+            auto root = search_partition(search, control, depth, 0, 1, legal_count, 0, low, high);
+            if (control.stop()) return control.status;
+            if (root.best <= low || root.best >= high) {
+                fail_low += root.best <= low;
+                fail_high += root.best >= high;
+                const auto start = control.nodes;
+                root = search_partition(search, control, depth, 0, 1, legal_count, 0,
+                                        -utility_infinity, utility_infinity);
+                retry_nodes += control.nodes - start;
+            }
+            solved = root.solved;
+            best = root.best;
         }
-        const bool parallel = thread.joinable();
-        const RootValue first = search_partition(search, control, depth, 0, parallel ? 2 : 1);
-        if (parallel) thread.join();
         if (control.stop()) return control.status;
-        if (helper && helper->control.status != complete) return helper->control.status;
+        last_change = std::abs(best - previous_score);
+        previous_score = best;
         const bool selective = search.reduction_cuts != previous_cuts;
-        const bool solved = first.solved && second.solved && !selective;
-        const int best = std::max(first.best, second.best);
+        solved &= !selective;
         if (all_candidates) {
             std::sort(candidates.get(), candidates.get() + legal_count, [](const CandidateLine& left, const CandidateLine& right) {
                 return left.utility != right.utility ? left.utility > right.utility : left.square < right.square;
             });
         }
         if (control.stop()) return control.status;
-        const MidgameSnapshot snapshot{depth, passed, legal_count, solved ? 1 : 0, best,
-                                       control.nodes + (helper ? helper->control.nodes : 0),
-                                       static_cast<std::uint32_t>(all_candidates ? legal_count : 1),
-                                       candidates.get(), search.tt_hits + (helper ? helper->search.tt_hits : 0),
-                                       search.tt_cutoffs + (helper ? helper->search.tt_cutoffs : 0),
-                                       search.mobility_probes + (helper ? helper->search.mobility_probes : 0),
-                                       parallel ? 2U : 1U, selective ? 1U : 0U,
-                                       search.reduction_trials, search.reduction_cuts};
+        MidgameSnapshot snapshot{depth, passed, legal_count, solved ? 1 : 0, best, control.nodes,
+                                 static_cast<std::uint32_t>(all_candidates ? legal_count : 1), candidates.get(),
+                                 search.tt_hits, search.tt_cutoffs, search.mobility_probes,
+                                 static_cast<unsigned>(threads_used), selective ? 1U : 0U,
+                                 search.reduction_trials, search.reduction_cuts, 0, fail_high, fail_low, retry_nodes};
+        for (int slot = 1; slot < participants; ++slot) {
+            const auto& worker = *helpers[slot - 1];
+            snapshot.nodes += worker.control.nodes;
+            snapshot.tt_hits += worker.search.tt_hits;
+            snapshot.tt_cutoffs += worker.search.tt_cutoffs;
+            snapshot.mobility_probes += worker.search.mobility_probes;
+        }
         callback(&snapshot, user);
         if (solved || fixed) return complete;
         if (control.stop()) return control.status;
         std::sort(ranked.get(), ranked.get() + legal_count, compare_rank);
+        if (proof_eligible && !fixed && !attempted) {
+            if (mode == EndgameMode::wdl) return prove(true, control.deadline);
+            const auto now = Clock::now();
+            const auto remaining = control.deadline - now;
+            const auto nodes = control.nodes - before_nodes;
+            const bool direct = empties <= 7 && legal_count <= 5;
+            const double growth = previous_nodes ? std::clamp(double(nodes) / previous_nodes, 1.5, 8.0) : 8.0;
+            auto forecast = std::chrono::duration<double>(now - before);
+            for (int i = depth; i < empties; ++i) forecast *= growth;
+            previous_nodes = nodes;
+            if (direct || (depth >= 2 && empties <= 16 && forecast < remaining)) {
+                attempted = true;
+                // A speculative probe shares the original node limit and
+                // reserves time for deeper estimates if its forecast fails.
+                const bool wdl_first = !direct && mode == EndgameMode::adaptive && !all_candidates
+                                       && forecast > remaining / 3;
+                const auto until = direct ? control.deadline : now + remaining / 4;
+                const auto status = prove(wdl_first, until);
+                if (status == complete) return wdl_first ? prove(false, control.deadline) : complete;
+                if (status != timeout || direct || control.stop()) return status;
+            }
+        }
     }
     return complete;
 }

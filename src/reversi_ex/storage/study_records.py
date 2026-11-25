@@ -440,6 +440,7 @@ def _read_evaluation(item: dict, document: StudyDocument) -> NodeEvaluation:
         pv_complete=_optional_boolean(saved.get("pv_complete"), "PV completeness"),
         selective=selective,
         backend=_optional_text(saved.get("backend"), "search backend"),
+        search_policy=_optional_text(saved.get("search_policy"), "search policy"),
     )
     asset_id = _nonempty_text(item["asset_id"], "asset identity")
     result_asset_id = _optional_text(saved.get("asset_id"), "result asset identity")

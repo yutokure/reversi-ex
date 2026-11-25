@@ -282,6 +282,73 @@ class GenericNativeCoreTests(unittest.TestCase):
                         self.assert_exact_parity(replace(position, victory=rule), scoring)
         _reference_utility.cache_clear()
 
+    def test_product_endgame_proves_requested_scope_and_scale(self):
+        profile = resolve_profile("ex", "very_hard")
+        positions = (
+            _position(("....", ".WB.", ".BW.", "....")),
+            _position(("W...", "BWWW", ".BBW", "..BW")),
+            _position((".WB#", "####", "###.", ".###"), side=Cell.WHITE),
+            _position(("WW##", "#BB#", "####", "...."), side=Cell.WHITE),
+            _position(("BW##", "####", "####", "...."), side=Cell.WHITE),
+            _position(("#BW.#BW.", "########", "########", "########")),
+        )
+        with patch("reversi_ex.ai.native_search.available_core", return_value=self.core):
+            for original in positions:
+                for victory in Victory:
+                    pos = replace(original, victory=victory)
+                    turn = resolve_turn(pos)
+                    for scoring in ("actual_discs", "wdl"):
+                        sign = -1 if victory is Victory.LEAST and scoring == "actual_discs" else 1
+                        expected = sign * _reference_utility(pos, scoring)
+                        for scope in CandidateRange:
+                            with self.subTest(board=pos.position_hash, scoring=scoring, scope=scope):
+                                result = search_ex(pos, profile, scoring_id=scoring, candidate_range=scope)
+                                self.assertEqual((result.score, result.scoring_id, result.completeness,
+                                                  result.bound, result.passed, result.candidate_range),
+                                                 (expected, scoring, "exact", "exact", turn.passed, scope))
+                                self.assertEqual(result.backend, f"ex-native-{self.core.variant}-v2")
+                                moves = legal_moves(turn.position)
+                                self.assertEqual(result.legal_count, len(moves))
+                                self.assertEqual(len(result.candidates), len(moves) if scope is
+                                                 CandidateRange.ALL_CANDIDATES else min(len(moves), 1))
+                                for line in result.candidates:
+                                    child = apply_move(turn.position, line.move)[0]
+                                    perspective = 1 if turn.passed else -1
+                                    self.assertEqual(line.score, perspective * sign * _reference_utility(child, scoring))
+                                    self.assertEqual((line.scoring_id, line.bound, line.completeness),
+                                                     (scoring, "exact", "exact"))
+        _reference_utility.cache_clear()
+
+    def test_wdl_then_interrupted_margin_keeps_its_original_proof(self):
+        from reversi_ex.ai.native_search import search_native_ex
+
+        pos = _position(("W...", "BWWW", ".BBW", "..BW"))
+        snapshots = []
+        self.core.search_midgame(pos, deadline=monotonic() + 2, depth_limit=64,
+                                 all_candidates=False, endgame_mode=3,
+                                 on_snapshot=lambda _, snap: snapshots.append(snap))
+        proof = snapshots[-1]
+        self.assertTrue(proof.wdl)
+        core = Mock(variant=self.core.variant, has_midgame=True, has_endgame_controller=True)
+
+        def interrupt_margin(position, *, on_snapshot, **settings):
+            on_snapshot(monotonic(), proof)
+            return "timeout"
+
+        core.search_midgame.side_effect = interrupt_margin
+        with patch("reversi_ex.ai.native_search.available_core", return_value=core):
+            result = search_native_ex(pos, deadline=monotonic() + 2, depth_limit=64, scope=CandidateRange.BEST_MOVE)
+        self.assertEqual((result.value_kind, result.status, result.score, result.bound),
+                         ("win_draw_loss", "timeout", _reference_utility(pos, "wdl"), "exact"))
+
+    def test_wdl_node_limit_does_not_publish_unfinished_candidates(self):
+        pos = _position(("W...", "BWWW", ".BBW", "..BW"))
+        published = []
+        status = self.core.search_midgame(pos, deadline=monotonic() + 2, depth_limit=64,
+                                          all_candidates=True, endgame_mode=3, node_limit=1,
+                                          on_snapshot=lambda _, snap: published.append(snap))
+        self.assertEqual((status, published), ("node_limit", []))
+
     def test_interrupted_and_ineligible_search_do_not_report_a_certificate(self):
         board = initial_position(Mode.NORMAL)
         ineligible = self.core.solve_exact(board, budget_ms=1000)

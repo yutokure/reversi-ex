@@ -25,6 +25,11 @@ def _discs(utility: int, position: Position) -> int:
     return -utility if position.victory is Victory.LEAST else utility
 
 
+def _wdl(physical: int, position: Position) -> int:
+    sign = (physical > 0) - (physical < 0)
+    return -sign if position.victory is Victory.LEAST else sign
+
+
 class _CheckpointVerifier:
     def __init__(self, position: Position, check_stop: Callable[[], None]) -> None:
         self.position = position
@@ -53,7 +58,8 @@ class _CheckpointVerifier:
             bit = 1 << self.position.topology.index_at(line.move)
             if (not bit & self.moves or previous is not None and line.utility > previous
                     or (line.solved and not line.terminal)
-                    or (line.terminal != (abs(line.utility) > EX_POINT_LIMIT) and line.utility != 0)
+                    or (snapshot.wdl and (line.utility not in (-1, 0, 1) or not line.solved))
+                    or (not snapshot.wdl and line.terminal != (abs(line.utility) > EX_POINT_LIMIT) and line.utility != 0)
                     or snapshot.solved and not line.solved):
                 raise OSError("Native EX returned an invalid ranked candidate.")
             previous = line.utility
@@ -75,7 +81,8 @@ class _CheckpointVerifier:
                     side = opponent(side)
                 if line.terminal and line.pv_complete and (
                     board.legal(side) or board.legal(opponent(side))
-                    or _discs(line.utility, self.position) != self._margin(self.mover)
+                    or (_wdl(self._margin(self.mover), self.position) != line.utility if snapshot.wdl
+                        else _discs(line.utility, self.position) != self._margin(self.mover))
                 ):
                     raise OSError("Native EX's complete variation does not prove its terminal margin.")
             finally:
@@ -92,11 +99,15 @@ def _result(
 ) -> EngineResult:
     sign = -1 if snapshot.passed is not None else 1
     selective = snapshot.selective
+    report_wdl = snapshot.wdl or requested == "wdl" and snapshot.solved and not selective
     estimated_scoring = f"ex_pt_v6_{position.victory.value}"
     candidates = []
     for line in snapshot.candidates:
         kind, scoring, score = "ex_points", estimated_scoring, line.utility
-        if line.terminal:
+        if report_wdl:
+            kind, scoring = "win_draw_loss", "wdl"
+            score = line.utility if snapshot.wdl else _wdl(_discs(line.utility, position), position)
+        elif line.terminal:
             kind = "exact_disc_difference" if line.solved and not selective else "terminal_line_disc_difference"
             scoring, score = _ACTUAL_DISCS, _discs(line.utility, position)
         candidates.append(ExCandidate(
@@ -105,9 +116,11 @@ def _result(
             completeness="exact" if line.solved and not selective else "estimated", pv_complete=line.pv_complete,
         ))
     if not candidates:
+        margin = _discs(snapshot.utility, position)
         return EngineResult(
-            (), "terminal_disc_difference", position.side_to_move, _ACTUAL_DISCS, "rules", "complete", 0,
-            score=_discs(snapshot.utility, position), bound="exact", completeness="exact", asset_id=EX_NATIVE_ASSET,
+            (), "win_draw_loss" if report_wdl else "terminal_disc_difference", position.side_to_move,
+            "wdl" if report_wdl else _ACTUAL_DISCS, "rules", "complete", 0,
+            score=_wdl(margin, position) if report_wdl else margin, bound="exact", completeness="exact", asset_id=EX_NATIVE_ASSET,
             candidate_range=scope, legal_count=0, pv_complete=True, backend=backend,
         )
     best = candidates[0]
@@ -115,7 +128,7 @@ def _result(
     status, completeness = "complete", "exact" if snapshot.solved and not selective else "estimated"
     if kind == "exact_disc_difference" and not snapshot.solved:
         kind, bound = "terminal_line_disc_difference", None
-    if requested == _ACTUAL_DISCS and scoring != requested:
+    if requested in (_ACTUAL_DISCS, "wdl") and scoring != requested:
         status, completeness = "incomplete", "uncomputed"
         kind, scoring, score, bound = "uncomputed", requested, None, None
     elif requested == _ACTUAL_DISCS and (not snapshot.solved or selective):
@@ -135,12 +148,17 @@ def search_native_ex(
     preferred: Coordinate | None = None, node_limit: int = 0, policy: int = 0,
 ) -> EngineResult | None:
     """Return a legal completed checkpoint, or allow the caller to use Python."""
-    if requested_scoring not in (None, _ACTUAL_DISCS):
+    if requested_scoring not in (None, _ACTUAL_DISCS, "wdl"):
         return None
     started = monotonic()
     core = available_core()
     if core is None or not core.has_midgame:
         return None
+    if requested_scoring == "wdl" and (not core.has_endgame_controller or policy):
+        return None
+    mode = 0
+    if core.has_endgame_controller and not policy:
+        mode = {None: 1, _ACTUAL_DISCS: 2, "wdl": 3}[requested_scoring]
     backend = f"ex-native-{core.variant}-v2"
     last: EngineResult | None = None
     verifier: _CheckpointVerifier | None = None
@@ -153,13 +171,19 @@ def search_native_ex(
 
     def receive(completed: float, snapshot: MidgameSnapshot) -> None:
         nonlocal last, verifier
-        if last is not None and snapshot.depth <= last.depth:
+        # A completed WDL proof may be refined to an exact disc margin at
+        # the same placement depth under the original deadline.
+        refinement = (last is not None and last.value_kind == "win_draw_loss" and not snapshot.wdl
+                      and snapshot.solved and snapshot.depth == last.depth)
+        if last is not None and snapshot.depth <= last.depth and not refinement:
             raise OSError("Native EX repeated or reversed a checkpoint depth.")
         check_stop()
         if verifier is None:
             verifier = _CheckpointVerifier(position, check_stop)
         verifier.verify(snapshot)
         result = _result(snapshot, position, scope, requested_scoring, backend)
+        strategy = f"ex-research-{policy}" if policy else ("ex-v6-controller-1" if mode else "ex-v6-pvs-1")
+        result = replace(result, search_policy=strategy)
         check_stop()
         last = result
         if metrics is not None:
@@ -174,6 +198,7 @@ def search_native_ex(
         status = core.search_midgame(
             position, deadline=deadline, depth_limit=depth_limit, all_candidates=scope is CandidateRange.ALL_CANDIDATES,
             on_snapshot=receive, fixed=fixed, cancelled=cancelled, node_limit=node_limit, preferred=preferred, policy=policy,
+            endgame_mode=mode,
         )
     except InterruptedError:
         return replace(last, status="partial") if last is not None and retain_completed_on_cancel else None

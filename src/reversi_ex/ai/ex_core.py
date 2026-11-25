@@ -61,6 +61,14 @@ class _PolicySnapshot(_MidgameSnapshot):
     ]
 
 
+class _EndgameSnapshot(_PolicySnapshot):
+    _fields_ = [("wdl", c_uint32)]
+
+
+class _SearchResearchSnapshot(_EndgameSnapshot):
+    _fields_ = [("aspiration_high", c_uint64), ("aspiration_low", c_uint64), ("retry_nodes", c_uint64)]
+
+
 _Checkpoint = CFUNCTYPE(None, POINTER(_MidgameSnapshot), c_void_p)
 
 
@@ -90,6 +98,10 @@ class MidgameSnapshot:
     selective: bool = False
     reduction_trials: int = 0
     reduction_cuts: int = 0
+    wdl: bool = False
+    aspiration_high: int = 0
+    aspiration_low: int = 0
+    retry_nodes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +182,16 @@ class NativeExCore:
             args = self._search.argtypes
             self._policy.argtypes = (*args[:-4], c_int32, *args[-4:])
             self._policy.restype = c_int
+        self._endgame = getattr(self._library, "rex_core_search_endgame", None)
+        if self._endgame is not None:
+            args = self._search.argtypes
+            self._endgame.argtypes = (*args[:-4], c_int32, *args[-4:])
+            self._endgame.restype = c_int
         return True
+
+    @property
+    def has_endgame_controller(self) -> bool:
+        return self.has_midgame and self._endgame is not None
 
     def _snapshot(self, board: Position, raw: _MidgameSnapshot, all_candidates: bool) -> MidgameSnapshot:
         size = len(board.stones)
@@ -202,6 +223,12 @@ class NativeExCore:
         policy_stats = () if not isinstance(raw, _PolicySnapshot) else (
             raw.mobility_probes, raw.threads, bool(raw.selective), raw.reduction_trials, raw.reduction_cuts,
         )
+        if isinstance(raw, _EndgameSnapshot):
+            if raw.wdl not in (0, 1) or raw.wdl and (not raw.solved or raw.selective):
+                raise OSError("Native EX returned an invalid proof scale.")
+            policy_stats += (bool(raw.wdl),)
+        if isinstance(raw, _SearchResearchSnapshot):
+            policy_stats += (raw.aspiration_high, raw.aspiration_low, raw.retry_nodes)
         return MidgameSnapshot(
             raw.depth, Cell(raw.passed) if raw.passed else None, raw.legal_count, bool(raw.solved),
             raw.root_utility, tuple(candidates), raw.nodes, raw.tt_hits, raw.tt_cutoffs,
@@ -212,12 +239,14 @@ class NativeExCore:
         self, position: Position, *, deadline: float, depth_limit: int, all_candidates: bool,
         on_snapshot: Callable[[float, MidgameSnapshot], None], cancelled: Callable[[], bool] | None = None,
         fixed: bool = False, node_limit: int = 0, preferred: Coordinate | None = None, policy: int = 0,
+        endgame_mode: int = 0,
     ) -> str:
         """Run an entire search in C++, with one callback per completed root depth."""
-        if not self.has_midgame or policy and self._policy is None:
+        if not self.has_midgame or policy and self._policy is None or endgame_mode and not self.has_endgame_controller:
             return "ineligible"
         if not (isfinite(deadline) and 1 <= depth_limit <= _MIDGAME_PV and 0 <= node_limit < 2 ** 64
-                and 0 <= policy <= 15):
+                and 0 <= policy <= 1023 and ((policy >> 6) & 7) != 7
+                and 0 <= endgame_mode <= 3 and not (policy and endgame_mode)):
             raise ValueError("Invalid native EX search limits.")
         context = self._create_cancel()
         if not context:
@@ -238,7 +267,13 @@ class NativeExCore:
             try:
                 captured = monotonic()
                 if captured < deadline:
-                    raw = cast(pointer, POINTER(_PolicySnapshot)).contents if policy else pointer.contents
+                    raw = pointer.contents
+                    if endgame_mode:
+                        raw = cast(pointer, POINTER(_EndgameSnapshot)).contents
+                    elif policy >= 16:
+                        raw = cast(pointer, POINTER(_SearchResearchSnapshot)).contents
+                    elif policy:
+                        raw = cast(pointer, POINTER(_PolicySnapshot)).contents
                     on_snapshot(captured, self._snapshot(position, raw, all_candidates))
             except BaseException as error:
                 failure.append(error)
@@ -253,6 +288,8 @@ class NativeExCore:
             preferred_index = -1 if preferred is None else position.topology.index_at(preferred)
             run = self._policy if policy else self._search
             option = (policy,) if policy else ()
+            if endgame_mode:
+                run, option = self._endgame, (endgame_mode,)
             board = self._board(position, None)
             remaining_us = int((deadline - monotonic()) * 1_000_000)
             if remaining_us <= 0:
@@ -349,26 +386,37 @@ def _load_core(path: Path) -> NativeExCore:
     return NativeExCore(path)
 
 
+def _core_path() -> Path:
+    if override := environ.get("REVERSI_EX_NATIVE_CORE"):
+        return Path(override)
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[3]))
+    name = "reversi_ex_core.dll" if sys.platform == "win32" else "libreversi_ex_core.so"
+    return root / "native" / "ex_core" / name
+
+
+def core_files_present() -> bool:
+    """Check for a possible worker backend without loading a DLL in the GUI."""
+    path = _core_path()
+    return path.is_file() or (
+        not environ.get("REVERSI_EX_NATIVE_CORE") and environ.get("REVERSI_EX_FORCE_GENERIC") != "1"
+        and path.with_stem(path.stem + "_avx2").is_file()
+    )
+
+
 def available_core() -> NativeExCore | None:
     """Reuse a loaded compatible core and allow missing copies to be repaired."""
     if _CORE_DISABLED:
         return None
-    override = environ.get("REVERSI_EX_NATIVE_CORE")
-    if override:
-        path = Path(override)
-    else:
-        root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[3]))
-        name = "reversi_ex_core.dll" if sys.platform == "win32" else "libreversi_ex_core.so"
-        path = root / "native" / "ex_core" / name
-        if environ.get("REVERSI_EX_FORCE_GENERIC") != "1":
-            optimized = path.with_stem(path.stem + "_avx2")
-            if optimized.is_file() and _avx2_supported():
-                try:
-                    candidate = _load_core(optimized.resolve(strict=True))
-                    if candidate.has_midgame:
-                        return candidate
-                except OSError:
-                    pass
+    path = _core_path()
+    if not environ.get("REVERSI_EX_NATIVE_CORE") and environ.get("REVERSI_EX_FORCE_GENERIC") != "1":
+        optimized = path.with_stem(path.stem + "_avx2")
+        if optimized.is_file() and _avx2_supported():
+            try:
+                candidate = _load_core(optimized.resolve(strict=True))
+                if candidate.has_midgame:
+                    return candidate
+            except OSError:
+                pass
     try:
         return _load_core(path.resolve(strict=True))
     except OSError:

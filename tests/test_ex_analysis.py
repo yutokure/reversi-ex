@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from reversi_ex.ai.native import NativeCandidate, NativeResult
-from reversi_ex.ai.profiles import resolve_profile
+from reversi_ex.ai.profiles import ex_evaluation_asset, python_ex_profile, resolve_profile
 from reversi_ex.ai.result import CandidateRange
 from reversi_ex.ai.runtime import RULES_ID
 from reversi_ex.ai.search import search_ex
@@ -35,7 +35,8 @@ class ExAnalysisTest(unittest.TestCase):
         self.assertEqual((result.value_kind, result.score, result.bound, result.completeness, result.passed),
                          ("win_draw_loss", 1, "exact", "exact", Cell.WHITE))
         self.assertEqual((result.candidate_range, result.legal_count), (CandidateRange.ALL_CANDIDATES, 1))
-        self.assertEqual(result.asset_id, "ex-v3-geometry-1")
+        used = python_ex_profile(profile) if result.backend == "ex-python-fallback" else profile
+        self.assertEqual(result.asset_id, ex_evaluation_asset(used))
         entry = NodeEvaluation(0, position.position_hash, profile, "wdl", RULES_ID, result.asset_id, result)
         with TemporaryDirectory() as directory:
             cache = Path(directory) / "analysis.json"

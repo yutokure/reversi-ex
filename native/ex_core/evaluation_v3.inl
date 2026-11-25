@@ -2,11 +2,14 @@
 // root so that scores within this search share one context.
 template <std::size_t Words>
 class EvaluationV3 {
+protected:
     using Set = Bits<Words>;
     const Board<Words>& board;
     const bool least;
     const std::atomic_bool* stop;
     Set active_cells;
+    Set row_playable;
+    int rows = 0;
     std::array<Set, 4> axis_edges{};
     Set anchor_cells;
     Set edge_cells;
@@ -68,6 +71,18 @@ class EvaluationV3 {
 
     Set neighbors(const Set& cells) const noexcept {
         Set adjacent;
+        if constexpr (Words >= 4) {
+            if (rows) {
+                for (int row = 0; row < rows; ++row) {
+                    const Word center = cells.words[row];
+                    const Word above = row ? cells.words[row - 1] : 0;
+                    const Word below = row + 1 < rows ? cells.words[row + 1] : 0;
+                    const Word columns = above | center | below;
+                    adjacent.words[row] = (above | below | (columns << 1) | (columns >> 1)) & row_playable.words[row];
+                }
+                return adjacent;
+            }
+        }
         if (cells.any()) {
             for (std::size_t direction = 0; direction < 8; ++direction) {
                 adjacent |= board.advance(cells, direction);
@@ -142,6 +157,12 @@ public:
         Set playable = board.empty;
         playable |= board.discs[0];
         playable |= board.discs[1];
+        if constexpr (Words >= 4) {
+            if (width == 64) {
+                rows = height;
+                row_playable = playable;
+            }
+        }
         if (root_legal.any()) {
             active_cells = playable.count() == width * height
                            ? playable : active_area(width, height, walls, root_legal, cancelled);

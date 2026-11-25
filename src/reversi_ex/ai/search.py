@@ -820,10 +820,15 @@ def _aspiration_window(previous_estimate: int, estimate_delta: int) -> tuple[int
     return previous_estimate - width, previous_estimate + width
 
 
-def _terminal(position: Position, candidate_range: CandidateRange, difference: int) -> EngineResult:
+def _terminal(
+    position: Position, candidate_range: CandidateRange, difference: int, requested: str | None = None,
+) -> EngineResult:
+    wdl = requested == _WDL_SCORING
+    utility = -difference if position.victory is Victory.LEAST else difference
     return EngineResult(
-        (), "terminal_disc_difference", position.side_to_move, _DISC_SCORING, "rules", "complete", 0,
-        score=difference, bound="exact", completeness="exact",
+        (), "win_draw_loss" if wdl else "terminal_disc_difference", position.side_to_move,
+        _WDL_SCORING if wdl else _DISC_SCORING, "rules", "complete", 0,
+        score=((utility > 0) - (utility < 0)) if wdl else difference, bound="exact", completeness="exact",
         candidate_range=candidate_range, legal_count=0, pv_complete=True,
     )
 
@@ -842,7 +847,7 @@ def _fallback(
             move = next(iter_legal_moves(position.topology, position.stones, opponent(side)), None)
             if move is None:
                 diff = position.stones.count(side) - position.stones.count(opponent(side))
-                return _terminal(position, candidate_range, diff)
+                return _terminal(position, candidate_range, diff, scoring)
             passed = side
         coordinate = move.coordinate
     candidates = (Candidate(coordinate, 0),) if coordinate is not None and status != "cancelled" else ()
@@ -915,7 +920,7 @@ def search_ex(
         moves, opposing = board.legal(side), board.legal(other)
         if not moves:
             if not opposing:
-                return _terminal(position, candidate_range, search.disc_difference(side))
+                return _terminal(position, candidate_range, search.disc_difference(side), scoring_id)
             passed, side, other, moves, opposing = side, other, side, opposing, moves
         legal_count = moves.bit_count()
         first = board.geometry.coordinates(next(search.ordered(moves)).bit_length() - 1)

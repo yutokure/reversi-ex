@@ -403,6 +403,12 @@ class SearchRuntime:
         """Return a verified asset ID only while the installed resources still match."""
         return self._native.asset_id(profile) if profile.engine_id is EngineId.EGAROUCID else None
 
+    def ex_fallback_only(self) -> bool:
+        """Whether this runtime can safely reuse a Python v6 fallback estimate."""
+        from .ex_core import core_files_present
+
+        return self._ex_python_only or not core_files_present()
+
     @staticmethod
     def _owner(request: SearchRequest) -> tuple[SearchKind, str]:
         return request.kind, request.document_id

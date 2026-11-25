@@ -6,11 +6,14 @@ from functools import lru_cache
 from uuid import uuid4
 
 from reversi_ex.ai.native import NativeResult, native_terminal_result
-from reversi_ex.ai.profiles import EX_ENGINE_VERSIONS, EngineId, EngineProfile, ex_evaluation_asset
+from reversi_ex.ai.profiles import (
+    EX_ENGINE_VERSION, EX_ENGINE_VERSIONS, EX_GEOMETRY_WEIGHTS, EX_NATIVE_VERSION,
+    EngineId, EngineProfile, ex_evaluation_asset,
+)
 from reversi_ex.ai.result import CandidateRange, EngineResult, ExCandidate
 from reversi_ex.ai.runtime import RULES_ID, SearchKind, SearchReply, SearchRequest, SearchRuntime, capability_reason
 from reversi_ex.application.configuration import AnalysisConfig
-from reversi_ex.domain import Color, Coordinate, Position, legal_moves, opponent, resolve_turn
+from reversi_ex.domain import Cell, Color, Coordinate, Position, Victory, legal_moves, opponent, resolve_turn
 from reversi_ex.study import StudyDocument, StudyNode
 
 
@@ -52,6 +55,29 @@ def ex_all_candidates(position: Position, result: EngineResult) -> bool:
     )
 
 
+def _all_ex_proofs(result: EngineResult, position: Position) -> bool:
+    """Validate the certificate metadata after the caller has checked move coverage."""
+    kind = {"actual_discs": "exact_disc_difference", "wdl": "win_draw_loss"}.get(result.scoring_id)
+    if (kind is None or result.value_kind != kind or result.selective or result.source != "search"
+            or result.bound != "exact" or result.completeness != "exact"
+            or result.depth is None or result.depth < 1 or result.candidate_range != CandidateRange.ALL_CANDIDATES
+            or not result.candidates or result.score != result.candidates[0].score):
+        return False
+    limit = 1 if result.scoring_id == "wdl" else len(position.stones) - position.topology.wall_mask.count(1)
+    sign = -1 if result.passed is not None else 1
+    if result.scoring_id == "actual_discs" and position.victory is Victory.LEAST:
+        sign *= -1
+    previous = limit
+    for candidate in result.candidates:
+        if (not isinstance(candidate, ExCandidate) or candidate.scoring_id != result.scoring_id
+                or candidate.value_kind != kind or candidate.bound != "exact" or candidate.completeness != "exact"
+                or type(candidate.score) is not int or abs(candidate.score) > limit
+                or sign * candidate.score > previous):
+            return False
+        previous = sign * candidate.score
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class NodeEvaluation:
     node_id: int
@@ -63,6 +89,12 @@ class NodeEvaluation:
     result: EngineResult
 
     @property
+    def actual_engine_version(self) -> str:
+        if self.profile.engine_version == EX_NATIVE_VERSION and self.result.backend == "ex-python-fallback":
+            return EX_ENGINE_VERSION
+        return self.profile.engine_version
+
+    @property
     def key(self) -> tuple:
         result = self.result
         asset = self.asset_id
@@ -72,7 +104,7 @@ class NodeEvaluation:
             self.node_id, self.position_hash, self.profile.fingerprint, self.requested_scoring_id,
             self.rules_id, asset, result.value_kind, result.scoring_id, result.source,
             result.candidate_range, result.selective, result.backend, result.completeness, result.bound,
-            getattr(result, "mpc_percent", None),
+            getattr(result, "mpc_percent", None), result.search_policy,
         )
 
 
@@ -142,19 +174,41 @@ class StudyAnalysis:
                 return result == native_terminal_result(
                     node.position, terminal, config.profile, config.scoring_id,
                 )
+            counts = terminal.counts
+            margin = counts.black - counts.white
+            if result.perspective is Cell.WHITE:
+                margin = -margin
+            if config.scoring_id == "wdl":
+                expected = (0 if terminal.winner is None else 1 if terminal.winner is result.perspective else -1)
+                score_type = ("win_draw_loss", "wdl", expected)
+            else:
+                score_type = ("terminal_disc_difference", "actual_discs", margin)
             return (
-                result.value_kind == "terminal_disc_difference" and result.scoring_id == "actual_discs"
+                (result.value_kind, result.scoring_id, result.score) == score_type
                 and result.status == "complete" and result.bound == result.completeness == "exact"
                 and ex_all_candidates(node.position, result)
             )
         if config.scoring_id is not None and result.scoring_id != config.scoring_id:
             return False
         if config.profile.engine_id is EngineId.EX:
+            if config.profile.engine_version not in EX_ENGINE_VERSIONS or not ex_all_candidates(node.position, result):
+                return False
+            if config.profile.engine_version == EX_NATIVE_VERSION:
+                if result.selective or result.search_policy not in (None, "ex-v6-controller-1", "ex-v6-pvs-1"):
+                    return False
+            # Modern EX records certify each candidate separately. Keep the actual
+            # asset and PV metadata even when a proof survives a backend change.
+            if result.candidate_range is not None and result.completeness == "exact":
+                return (entry.asset_id == (result.asset_id or "builtin")
+                        and _all_ex_proofs(result, node.position))
+            if config.profile.engine_version == EX_NATIVE_VERSION and result.backend == "ex-python-fallback":
+                if result.value_kind == "ex_points" and result.scoring_id != f"ex_pt_v3_{node.position.victory.value}":
+                    return False
+                return (entry.asset_id == result.asset_id == EX_GEOMETRY_WEIGHTS
+                        and self._runtime.ex_fallback_only())
             asset = ex_evaluation_asset(config.profile)
-            return (asset is not None and config.profile.engine_version in EX_ENGINE_VERSIONS
-                    and entry.asset_id == asset
-                    and (result.asset_id == asset or asset == "builtin" and result.asset_id is None)
-                    and ex_all_candidates(node.position, result))
+            return (asset is not None and entry.asset_id == asset
+                    and (result.asset_id == asset or asset == "builtin" and result.asset_id is None))
         return active_asset is not None and entry.asset_id == result.asset_id == active_asset
 
     @staticmethod
@@ -164,6 +218,8 @@ class StudyAnalysis:
         if config.profile.engine_id is EngineId.EX:
             if result.depth is None or result.depth <= 0 or not ex_all_candidates(node.position, result):
                 return False
+            if result.candidate_range is not None and config.scoring_id in ("wdl", "actual_discs"):
+                return _all_ex_proofs(result, node.position)
             if config.scoring_id == "wdl":
                 return (
                     result.score in (-1, 0, 1) and result.value_kind == "win_draw_loss"
