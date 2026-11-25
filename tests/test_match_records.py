@@ -16,7 +16,8 @@ from reversi_ex.domain import Cell, DiscCounts, IllegalMove, MatchResult, Mode, 
 from reversi_ex.storage.json_files import read_json, write_json
 from reversi_ex.storage.legacy_board import parse_legacy_board
 from reversi_ex.storage.match_records import (
-    ExpLedger, load_match, load_mode_setups, match_from_dict, match_to_dict, save_match, save_mode_setups,
+    ExpLedger, hidden_match_archives, hide_match_archive, load_match, load_match_by_id, load_mode_setups, match_from_dict,
+    match_record_path, match_to_dict, restore_match_archive, save_match, save_mode_setups, visible_match_archives,
 )
 
 
@@ -25,6 +26,49 @@ class MatchRecordTests(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+
+    def test_archive_visibility_does_not_remove_authoritative_records_or_checkpoints(self):
+        source = GameSession.start(initial_position(), match_id="parent-sandbox", mode=Mode.SANDBOX, animate=False)
+        source.submit_move((3, 2))
+        source.show_first()
+        trial = source.retry_from_displayed(match_id="child-sandbox")
+        archive = match_record_path(self.root, source.match_id)
+        child_archive = match_record_path(self.root, trial.match_id)
+        slot = self.root / "match.json"
+        save_match(archive, source)
+        save_match(child_archive, trial)
+        save_match(slot, source)
+        with self.assertRaisesRegex(ValueError, "needed to continue play"):
+            hide_match_archive(self.root, source.match_id)
+        self.assertEqual(set(visible_match_archives(self.root)), {archive, child_archive})
+        slot.write_text("{", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            hide_match_archive(self.root, source.match_id)
+        self.assertEqual(set(visible_match_archives(self.root)), {archive, child_archive})
+        slot.unlink()
+
+        hide_match_archive(self.root, source.match_id)
+        hide_match_archive(self.root, source.match_id)
+        self.assertEqual(visible_match_archives(self.root), (child_archive,))
+        restored = load_match_by_id(self.root, trial.match_id)
+        self.assertEqual(restored.trial_parent, trial.trial_parent)
+        self.assertEqual(load_match_by_id(self.root, restored.trial_parent.match_id).history, source.history)
+        self.assertEqual(hidden_match_archives(self.root), (archive,))
+        marker = archive.with_suffix(".hidden")
+        original_marker = read_json(marker)
+        write_json(marker, original_marker | {"match_id": trial.match_id})
+        with self.assertRaisesRegex(ValueError, "another match"):
+            restore_match_archive(self.root, source.match_id)
+        self.assertTrue(marker.exists())
+        write_json(marker, original_marker)
+        restore_match_archive(self.root, source.match_id)
+        restore_match_archive(self.root, source.match_id)
+        self.assertFalse(marker.exists())
+        self.assertEqual(hidden_match_archives(self.root), ())
+        self.assertEqual(set(visible_match_archives(self.root)), {archive, child_archive})
+        self.assertEqual(load_match_by_id(self.root, source.match_id).history, source.history)
+        with self.assertRaises(FileNotFoundError):
+            hide_match_archive(self.root, "missing")
 
     def test_match_restores_profiles_cursor_revision_and_events_without_search(self):
         game = GameSession.start(

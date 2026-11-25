@@ -16,10 +16,11 @@ from reversi_ex.application.configuration import AnalysisConfig
 from reversi_ex.application.match import MatchSession
 from reversi_ex.domain import Cell, Coordinate, Mode, Position, Victory, apply_move, resolve_turn
 from reversi_ex.storage.json_files import read_json, write_json
-from reversi_ex.storage.legacy_board import parse_legacy_board, serialize_legacy_board
+from reversi_ex.storage.legacy_board import legacy_board_size, parse_legacy_board, serialize_legacy_board
 from reversi_ex.study import StudyDocument, StudyMetadata, StudyNode
 
 _SCHEMA_VERSION = 1
+_RETIRED_BRANCH_SCHEMA_VERSION = 2
 _FIXED_STUDY = "study.rexstudy.json"
 _OLD_STUDY = "study.json"
 _STUDY_SUFFIX = ".rexstudy.json"
@@ -47,9 +48,10 @@ def _study_record(document: StudyDocument) -> dict:
     nodes = document.nodes
     mainline = document.mainline
     metadata = document.metadata
+    retired = document.retired_branch_roots
     return {
         "type": "study",
-        "schema_version": _SCHEMA_VERSION,
+        "schema_version": _RETIRED_BRANCH_SCHEMA_VERSION if retired else _SCHEMA_VERSION,
         "rules_id": RULES_ID,
         "document_id": document.document_id,
         "source_match_id": document.source_match_id,
@@ -64,9 +66,13 @@ def _study_record(document: StudyDocument) -> dict:
         },
         "mainline": _mainline_actions(mainline),
         "branches": [
-            {"parent_id": node.parent_id, "move": list(node.move)}
+            {
+                "parent_id": node.parent_id, "move": list(node.move),
+                **({"node_id": node.node_id} if retired else {}),
+            }
             for node in nodes[len(mainline):]
         ],
+        **({"retired_branch_roots": list(retired)} if retired else {}),
         "annotations": [
             {"node_id": node.node_id, "text": node.annotation}
             for node in nodes if node.annotation
@@ -166,6 +172,17 @@ class StudyLibrary:
             raise ValueError("Saved study does not match its library entry.")
         return study
 
+    def delete(self, document_id: str) -> None:
+        """Remove the saved study and only compatibility slots for the same identity."""
+        path = self._path(document_id)
+        for slot in self._fixed:
+            previous = self._read_entry(slot)
+            if previous is not None and previous[0].document_id == document_id:
+                slot.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+        identity = sha256(document_id.encode()).hexdigest()
+        (self._root / f"study-{identity}.analysis.json").unlink(missing_ok=True)
+
     def search(self, query: str = "", *, source_match_id: str | None = None) -> tuple[StudySummary, ...]:
         terms = tuple(_normalize_text(query).split())
         entries: dict[str, StudySummary] = {}
@@ -200,7 +217,8 @@ def _normalize_text(value: str) -> str:
 def _study_summary(value: dict, path: Path) -> StudySummary:
     _check_header(value)
     source = value["source_match_id"]
-    position = _read_position(value["initial_position"])
+    initial = _object(value["initial_position"], "initial_position")
+    _study_color(initial["side_to_move"])
     name = value["name"]
     if not isinstance(name, str):
         raise ValueError("Study name must be text.")
@@ -209,7 +227,7 @@ def _study_summary(value: dict, path: Path) -> StudySummary:
         _nonempty_text(value["document_id"], "document ID"),
         None if source is None else _nonempty_text(source, "source match ID"),
         name, _read_metadata(value), None if value.get("mode") is None else Mode(value["mode"]),
-        position.victory, (position.topology.width, position.topology.height),
+        Victory(initial["victory"]), legacy_board_size(initial["board"], canonical=True),
         path.stat().st_mtime_ns if saved_at is None else _integer(saved_at, "save timestamp"),
     )
 
@@ -218,7 +236,6 @@ def save_study_analysis(
     path: Path | str, document: StudyDocument, evaluations: tuple[NodeEvaluation, ...],
 ) -> None:
     """Replace an independent analysis cache without touching the study tree."""
-    nodes = document.nodes
     write_json(path, {
         "type": "study_analysis",
         "schema_version": _SCHEMA_VERSION,
@@ -227,7 +244,7 @@ def save_study_analysis(
             {
                 **asdict(replace(entry, result=replace(
                     entry.result,
-                    candidates=legal_candidates(nodes[entry.node_id].position, entry.result),
+                    candidates=legal_candidates(document.node_by_id(entry.node_id).position, entry.result),
                 ))),
                 "profile": {**asdict(entry.profile), "fingerprint": entry.profile.fingerprint},
             }
@@ -243,10 +260,9 @@ def load_study_analysis(path: Path | str, document: StudyDocument) -> tuple[Node
             raise ValueError("Unsupported study analysis schema version.")
         if value["document_id"] != document.document_id:
             raise ValueError("Analysis cache belongs to a different study.")
-        nodes = document.nodes
         entries = {}
         for item in _array(value["evaluations"], "evaluations"):
-            entry = _read_evaluation(_object(item, "evaluation"), nodes)
+            entry = _read_evaluation(_object(item, "evaluation"), document)
             if entry.key in entries:
                 raise ValueError("Duplicate evaluation in the study analysis cache.")
             entries[entry.key] = entry
@@ -385,11 +401,9 @@ def _restore_legacy_ex_scores(position: Position, result: EngineResult) -> Engin
     return replace(result, candidates=candidates, bound=None if result.score == 0 else result.bound)
 
 
-def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation:
+def _read_evaluation(item: dict, document: StudyDocument) -> NodeEvaluation:
     node_id = _integer(item["node_id"], "analysis node")
-    if node_id >= len(nodes):
-        raise ValueError(f"Unknown analysis node: {node_id}.")
-    node = nodes[node_id]
+    node = document.node_by_id(node_id)
     if item["position_hash"] != node.position.position_hash or item["rules_id"] != RULES_ID:
         raise ValueError(f"Analysis identity does not match node {node_id}.")
     saved = _object(item["result"], "engine result")
@@ -407,8 +421,8 @@ def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation
     )
     score = saved["score"]
     if score is None and not (
-        saved["value_kind"] == "uncomputed" and saved["scoring_id"] == "actual_discs"
-        and saved["source"] == "search" and saved["status"] in ("incomplete", "partial")
+        saved["value_kind"] == "uncomputed" and saved["scoring_id"] in ("actual_discs", "wdl")
+        and saved["source"] == "search" and saved["status"] in ("incomplete", "partial", "timeout")
         and candidates and all(isinstance(candidate, ExCandidate) for candidate in candidates)
     ):
         raise ValueError("An evaluated score must be an integer.")
@@ -425,6 +439,10 @@ def _read_evaluation(item: dict, nodes: tuple[StudyNode, ...]) -> NodeEvaluation
         legal_count=_optional_integer(saved.get("legal_count"), "legal move count"),
         pv_complete=_optional_boolean(saved.get("pv_complete"), "PV completeness"),
         selective=selective,
+        backend=_optional_text(saved.get("backend"), "search backend"),
+        search_policy=_optional_text(saved.get("search_policy"), "search policy"),
+        search_revision=_optional_text(saved.get("search_revision"), "search revision"),
+        termination_reason=_optional_text(saved.get("termination_reason"), "termination reason"),
     )
     asset_id = _nonempty_text(item["asset_id"], "asset identity")
     result_asset_id = _optional_text(saved.get("asset_id"), "result asset identity")
@@ -480,11 +498,15 @@ def _score(value: object) -> int:
     return value
 
 
-def _check_header(value: dict) -> None:
-    if value["type"] != "study" or _integer(value["schema_version"], "schema_version") != _SCHEMA_VERSION:
+def _check_header(value: dict) -> int:
+    version = _integer(value["schema_version"], "schema_version")
+    if value["type"] != "study" or version not in (_SCHEMA_VERSION, _RETIRED_BRANCH_SCHEMA_VERSION):
         raise ValueError("Unsupported study document type or schema version.")
     if value["rules_id"] != RULES_ID:
         raise ValueError("Unsupported study rules version.")
+    if ("retired_branch_roots" in value) != (version == _RETIRED_BRANCH_SCHEMA_VERSION):
+        raise ValueError("Study tombstones do not match the document version.")
+    return version
 
 
 def _read_metadata(value: dict) -> StudyMetadata:
@@ -507,7 +529,7 @@ def _read_metadata(value: dict) -> StudyMetadata:
 
 
 def _read_study(value: dict) -> StudyDocument:
-    _check_header(value)
+    retired_schema = _check_header(value) == _RETIRED_BRANCH_SCHEMA_VERSION
     initial_position = _read_position(value["initial_position"])
     analysis = _object(value["analysis"], "analysis")
     config = AnalysisConfig(
@@ -544,7 +566,9 @@ def _read_study(value: dict) -> StudyDocument:
         branch = _object(item, "branch")
         document.select_node(branch["parent_id"])
         document.preview_move(_coordinate(branch["move"]))
-        document.create_branch()
+        added = document.create_branch()
+        if retired_schema and added.node_id != _integer(branch["node_id"], "branch node_id"):
+            raise ValueError("Saved branch ID does not match its original append order.")
 
     annotated = set()
     for item in _array(value["annotations"], "annotations"):
@@ -554,6 +578,13 @@ def _read_study(value: dict) -> StudyDocument:
             raise ValueError(f"Duplicate annotation for study node {node_id}.")
         document.set_annotation(annotation["text"], node_id=node_id)
         annotated.add(node_id)
+    if retired_schema:
+        roots = tuple(_integer(root, "retired root ID")
+                      for root in _array(value["retired_branch_roots"], "retired branch roots"))
+        if not roots:
+            raise ValueError("A retired-branch document must have at least one tombstone.")
+        document.select_node(0)
+        document.restore_retired_branches(roots)
     document.select_node(value["selected_node_id"])
     return document
 
@@ -570,17 +601,19 @@ def _mainline_actions(mainline: tuple[StudyNode, ...]) -> list[dict]:
     return actions
 
 
+def _study_color(turn: object) -> Cell:
+    if turn == "black":
+        return Cell.BLACK
+    if turn == "white":
+        return Cell.WHITE
+    raise ValueError("Initial study turn must be black or white.")
+
+
 def _read_position(value: object) -> Position:
     record = _object(value, "initial_position")
-    turn = record["side_to_move"]
-    if turn == "black":
-        color = Cell.BLACK
-    elif turn == "white":
-        color = Cell.WHITE
-    else:
-        raise ValueError("Initial study turn must be black or white.")
     board = record["board"]
-    position = parse_legacy_board(board, side_to_move=color, victory=Victory(record["victory"]))
+    position = parse_legacy_board(board, side_to_move=_study_color(record["side_to_move"]),
+                                  victory=Victory(record["victory"]))
     if board != serialize_legacy_board(position):
         raise ValueError("Study board must contain canonical .BW# rows.")
     return position

@@ -8,19 +8,29 @@ import unittest
 from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 from unittest.mock import patch
 
 import pygame
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
+from reversi_ex.ai.profiles import EX_EXPERIMENTAL_VERSION, DifficultyId, EngineId, resolve_profile
 from reversi_ex.ai.runtime import SearchRuntime
-from reversi_ex.application.game import MatchPhase
+from reversi_ex.application.game import GameSession, MatchPhase
+from reversi_ex.domain import Mode, Victory, initial_position
+from reversi_ex.editor import BoardDraft
+from reversi_ex.presentation.camera import BoardGeometry
 from reversi_ex.presentation.editor_fields import position_text_input
 from reversi_ex.presentation.game import GameUI, draw_game, run_game
+from reversi_ex.presentation.library_view import HomeLibrary
 from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
-from reversi_ex.storage.match_records import load_match
+from reversi_ex.presentation.workspace_layout import toolbar_controls, workspace_layout
+from reversi_ex.storage.board_records import BoardLibrary
+from reversi_ex.storage.legacy_board import parse_legacy_board
+from reversi_ex.storage.match_records import load_match, match_record_path, save_match, save_match_by_id
+from reversi_ex.storage.study_records import StudyLibrary
 from reversi_ex.storage.view_preferences import MotionMode, load_view_preferences
+from reversi_ex.study import StudyDocument, StudyMetadata
 from tests.pygame_support import init_dummy_display
 from tests.test_runtime_windows import post, visible_windows
 
@@ -93,6 +103,34 @@ class HomeUITests(unittest.TestCase):
         start.assert_not_called()
         select.assert_not_called()
 
+    def test_quick_play_and_experimental_profile_save_and_study_selection(self):
+        self.click("home-quick")
+        self.assertIs(self.game.session.mode, Mode.NORMAL)
+        self.assertEqual(self.game.session.settings.white.profile, resolve_profile(EngineId.EX, DifficultyId.NORMAL))
+        self.click("new")
+        self.click("profile-2")
+        self.click("difficulty-very_hard")
+        self.click("ex-experiment")
+        self.click("choose-profile")
+        self.click("confirm-setup")
+        chosen = self.game.session.settings.white.profile
+        self.assertEqual((chosen.engine_version, chosen.budget_ms), (EX_EXPERIMENTAL_VERSION, 2400))
+        self.click("save")
+
+        self.game = GameUI(self.runtime, self.directory, start_home=True)
+        self.click("home-continue")
+        self.assertEqual(self.game.session.settings.white.profile, chosen)
+        self.click("home")
+        self.click("home-study")
+        self.click("research-difficulty")
+        self.click("research-picker-engine-ex")
+        self.click("research-picker-difficulty-master")
+        self.click("research-picker-ex-experiment")
+        self.click("research-profile-close")
+        research = self.game.study.analysis_profile
+        self.assertEqual((research.engine_version, research.budget_ms), (EX_EXPERIMENTAL_VERSION, 6000))
+        self.assertEqual(self.game.session.settings.white.profile, chosen)
+
     def test_saved_game_continues_and_can_open_as_a_study(self):
         self.click("home-play")
         self.click("human-2")
@@ -116,12 +154,152 @@ class HomeUITests(unittest.TestCase):
 
         self.game = GameUI(self.runtime, self.directory, start_home=True)
         self.click("home-records")
-        self.click(f"home-record-{document_id}")
+        self.click(f"home-record-study-{document_id}")
         self.assertEqual(self.game.study.document_id, document_id)
         self.click("home")
         self.click("home-continue")
         self.assertEqual(self.game.session.match_id, match.match_id)
         self.assertEqual(self.game.session.history, match.history)
+
+    def test_library_filters_metadata_and_previews_exports_and_deletes_a_board(self):
+        boards = BoardLibrary(self.directory / "boards")
+        position = initial_position(Mode.NORMAL, 7, 9, victory=Victory.LEAST)
+        board = boards.save("壁つき盤面", BoardDraft(position).state)
+        studies = StudyLibrary(self.directory)
+        study = StudyDocument(initial_position(), mode=Mode.NORMAL, name="ＡＢＣ大会",
+                              metadata=StudyMetadata(tags=("重点",), memo="次回に再検討"))
+        studies.save(study)
+        self.game.skin.text_scale = 1.5
+        self.game.skin.language_id = "en"
+        self.click("home-records")
+        self.click("home-library-search")
+        self.game.handle(pygame.event.Event(pygame.TEXTINPUT, text="abc 重点 再検討"), self.viewport)
+        self.key(pygame.K_RETURN)
+        self.assertIn(f"home-record-study-{study.document_id}", self.buttons())
+        self.assertNotIn(f"home-record-board-{board.record_id}", self.buttons())
+        self.click("home-library-clear")
+        self.click("home-library-board")
+        self.click("home-library-filters")
+        self.click("home-library-mode-normal")
+        self.assertNotIn(f"home-record-board-{board.record_id}", self.buttons())
+        self.click("home-library-mode-sandbox")
+        self.click("home-library-rule-least")
+        self.click(f"home-library-preview-board-{board.record_id}")
+        self.click("home-library-export")
+        [export] = (self.directory / "exports").glob("library-board-*.txt")
+        self.assertEqual(parse_legacy_board(export.read_text(), victory=Victory.LEAST), position)
+        self.click("home-library-remove")
+        self.assertEqual(set(self.buttons()), {"home-library-delete-confirm", "home-library-delete-cancel"})
+        self.key(pygame.K_ESCAPE)
+        self.assertEqual(boards.load(board.record_id), board)
+        keys = self.buttons()
+        self.assertEqual(len(keys), len(self.game.skin.buttons))
+        self.assertIn("home-library-study-board", keys)
+        self.game.skin.focus = "home-library-study-board"
+        self.key(pygame.K_RETURN)
+        self.assertEqual(self.game.study.initial_position, position)
+        self.assertEqual(self.game.study.name, board.name)
+        self.click("home")
+        self.click("home-records")
+        self.click(f"home-library-preview-board-{board.record_id}")
+        self.click("home-library-remove")
+        self.click("home-library-delete-confirm")
+        self.assertNotIn(f"home-record-board-{board.record_id}", self.buttons())
+        self.assertEqual(studies.load(study.document_id).name, study.name)
+
+    def test_library_rematch_preserves_the_saved_match(self):
+        self.click("home-play")
+        self.click("human-2")
+        self.click("confirm-setup")
+        original = self.game.session
+        self.game.play_square((3, 2))
+        self.click("save")
+        self.click("home")
+        self.click("home-records")
+        self.click("home-library-preview-current")
+        self.click("home-library-rematch")
+        self.assertIsNone(self.game.home_records)
+        self.assertFalse(self.game.in_home)
+        self.assertNotEqual(self.game.session.match_id, original.match_id)
+        self.assertEqual(self.game.session.initial_position, original.initial_position)
+        self.assertEqual(self.game.session.events, ())
+        archive = match_record_path(self.directory, original.match_id)
+        self.assertEqual(load_match(archive).history, original.history)
+
+    def test_library_archive_removal_preserves_the_study_source_and_final_reward(self):
+        source = GameSession.start(
+            parse_legacy_board(".WB#\n####\n####\n####"), mode=Mode.SANDBOX, animate=False,
+        )
+        source.submit_move((0, 0))
+        self.assertGreater(source.reward.exp, 0)
+        save_match_by_id(self.directory, source, ledger=self.game.ledger, settle=True)
+        archive = match_record_path(self.directory, source.match_id)
+        study = StudyDocument.from_match(source)
+        StudyLibrary(self.directory).save(study)
+        initial_bytes = archive.read_bytes(), (self.directory / "exp.json").read_bytes()
+        self.game.skin.language_id = "en"
+        self.game.skin.text_scale = 1.5
+        self.click("home-records")
+        self.click("home-library-match")
+        self.click(f"home-library-preview-{archive.stem}")
+        self.click("home-library-remove")
+        self.key(pygame.K_ESCAPE)
+        self.assertIn(f"home-record-{archive.stem}", self.buttons())
+        self.click("home-library-remove")
+        self.click("home-library-delete-confirm")
+        self.assertNotIn(f"home-record-{archive.stem}", self.buttons())
+        self.assertEqual((archive.read_bytes(), (self.directory / "exp.json").read_bytes()), initial_bytes)
+
+        cold = GameUI(self.runtime, self.directory, start_home=True)
+        self.game = cold
+        self.click("home-records")
+        self.assertNotIn(f"home-record-{archive.stem}", self.buttons())
+        self.click("home-library-trash")
+        self.click(f"home-library-preview-{archive.stem}")
+        entry = self.game.home_records._selected
+        self.assertEqual((entry.mode, entry.victory, entry.size), (Mode.SANDBOX, Victory.MOST, (4, 4)))
+        self.assertEqual((entry.saved_at_ns, entry.size_bytes), (archive.stat().st_mtime_ns, len(initial_bytes[0])))
+        self.assertEqual(self.game.home_records._trash_bytes, entry.size_bytes)
+        self.click("home-library-restore")
+        self.assertEqual(self.game.home_records._trash_bytes, 0)
+        self.assertNotIn(f"home-library-preview-{archive.stem}", self.buttons())
+        self.click("home-library-all")
+        self.assertIn(f"home-record-{archive.stem}", self.buttons())
+        self.assertEqual((archive.read_bytes(), (self.directory / "exp.json").read_bytes()), initial_bytes)
+        self.click(f"home-record-study-{study.document_id}")
+        self.click("research-return-source")
+        self.assertEqual(cold.session.history, source.history)
+        self.assertEqual(cold.ledger.total, source.reward.exp)
+
+    def test_library_reading_large_catalog_leaves_filters_and_close_available(self):
+        archive = match_record_path(self.directory, "large-library-match")
+        save_match(archive, GameSession.start(match_id="large-library-match"))
+        for index in range(50):
+            (archive.parent / f"bad-{index}.json").write_text("{", encoding="utf-8")
+        entered, release = Event(), Event()
+        original = HomeLibrary._read_catalog
+
+        def delayed_scan(library, cancelled=None):
+            entered.set()
+            release.wait(2)
+            return original(library, cancelled)
+
+        with patch.object(HomeLibrary, "_read_catalog", delayed_scan):
+            try:
+                self.click("home-records")
+                self.assertTrue(entered.wait(0.5))
+                self.assertNotIn(f"home-record-{archive.stem}", self.buttons())
+                self.click("home-library-filters")
+                self.assertIn("home-library-mode-normal", self.buttons())
+                release.set()
+                deadline = monotonic() + 2
+                while f"home-record-{archive.stem}" not in self.buttons() and monotonic() < deadline:
+                    sleep(0.01)
+                self.assertIn(f"home-record-{archive.stem}", self.buttons())
+                self.click("home-records-close")
+                self.assertIsNone(self.game.home_records)
+            finally:
+                release.set()
 
     def test_match_analysis_selection_survives_home_restart_and_mode_changes(self):
         self.click("home-play")
@@ -262,8 +440,8 @@ class WindowsHomeSmoke(unittest.TestCase):
             return rect.right, rect.bottom
 
         def click(x, y):
-            rect = Viewport.fit(client_size()).window_rect
-            x, y = rect.x + x * rect.width // CANVAS_SIZE[0], rect.y + y * rect.height // CANVAS_SIZE[1]
+            viewport = Viewport.responsive(client_size())
+            x, y = viewport.window_bounds(pygame.Rect(x, y, 1, 1)).topleft
             location = x | y << 16
             post(window, 0x0200, 0, location)
             post(window, 0x0201, 1, location)
@@ -283,8 +461,11 @@ class WindowsHomeSmoke(unittest.TestCase):
         self.assertTrue(user32.SetWindowPos(window, None, 0, 0, 1052, 758, 0x0016))
         self.wait_for(lambda: client_size()[0] < 1120)
         sleep(.2)
-        click(609, 325)  # D3 on the board after automatic folding
-        click(909, 42)  # Save match
+        canvas_size = Viewport.responsive(client_size()).canvas_size
+        layout = workspace_layout(canvas_size, compact=True, info_open=False, adaptive=True)
+        geometry = BoardGeometry.fit(initial_position().topology, layout.board)
+        click(*geometry.bounds((3, 2)).center)
+        click(*toolbar_controls(canvas_size[0])[5].center)  # Save match
         match_path = data / "match.json"
         self.wait_for(match_path.is_file)
         match = load_match(match_path)

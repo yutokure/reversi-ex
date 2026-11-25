@@ -287,6 +287,36 @@ bool evaluate_iteration(Job& job, Board board, uint64_t outside, int depth, uint
     return job.running();
 }
 
+// Normal/book-off can finish a complete one-ply comparison before clearing the
+// previous job's large TT. These are the pinned search's depth-zero leaves and
+// wipeout shortcut. Neither the values nor their one-move PV reads the TT.
+bool normal_checkpoint(Job& job, Board board, int player, Profile profile) {
+    int target_depth;
+    bool midgame;
+    uint_fast8_t mpc;
+    get_level(profile.level, board.n_discs() - 4, &midgame, &target_depth, &mpc);
+    if (target_depth <= 1) {
+        return true;
+    }
+    Evaluations moves;
+    Search search(&board, MPC_100_LEVEL, false, false);
+    for (uint64_t legal = board.get_legal(); legal && job.running(); legal &= legal - 1) {
+        const int move = first_bit(&legal);
+        Flip flip;
+        calc_flip(&flip, &board, move);
+        const bool wipeout = flip.flip == board.opponent;
+        search.move(&flip);
+        const int value = wipeout ? SCORE_MAX : -mid_evaluate_diff(&search);
+        search.undo(&flip);
+        moves.push_back({move, value, 1, 100, false, false});
+    }
+    if (!job.running() || moves.empty()) {
+        return false;
+    }
+    rank(moves);
+    return publish(job, board, player, profile, moves, true, true);
+}
+
 bool capped(Job& job, Board board, int player, Profile profile) {
     const uint64_t legal = board.get_legal();
     uint64_t outside = legal;
@@ -403,10 +433,11 @@ void run_job(Job& job, Board board, int player, Profile profile, bool clear_tt) 
                 }
             });
             send({{"event", "started"}, {"job_id", job.id}, {"profile", profile.to_json()}});
-            if (clear_tt && job.running()) {
+            const bool ready = profile.level != 6 || normal_checkpoint(job, board, player, profile);
+            if (ready && clear_tt && job.running()) {
                 transposition_table.init();
             }
-            complete = job.running() && (profile.timed()
+            complete = ready && job.running() && (profile.timed()
                 ? time_iterative(job, board, player, profile) : capped(job, board, player, profile));
         }
     } catch (const std::exception&) {
@@ -464,6 +495,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     send({{"event", "ready"}, {"protocol", protocol}, {"engine_id", "egaroucid"},
+          {"search_revision", "egaroucid-bridge-r2"},
           {"engine_version", engine_version},
           {"cpu_target", cpu_target}, {"levels", levels}, {"time_iterative", true}});
     bool book_loaded = false;

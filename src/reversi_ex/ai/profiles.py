@@ -41,10 +41,21 @@ class EngineProfile:
         return sha256(payload.encode("ascii")).hexdigest()
 
 
+# Semantics of the Python search used in 4fa622f. Backend, policy and evaluation
+# asset are separate parts of the identity; old records omit the revision.
+EX_PYTHON_SEARCH_REVISION = "ex-python-r1"
+EX_PYTHON_POLICY = "ex-python-pvs"
+EX_TRIAL_POLICY = "ex-python-v5-preset"
+
 EX_ENGINE_VERSION = "ex-v3"
+EX_EXPERIMENTAL_VERSION = "ex-v5-experiment"
+EX_NATIVE_VERSION = "ex-v6-native"
+EX_NATIVE_ASSET = "ex-v6-native-v3-1"
 EX_PROFILE_VERSION = 2
+EX_NATIVE_PROFILE_VERSION = 3
 EX_GEOMETRY_WEIGHTS = "ex-v3-geometry-1"
-EX_ENGINE_VERSIONS = frozenset(("ex-v1", "ex-v2", EX_ENGINE_VERSION))
+EX_ENGINE_VERSIONS = frozenset(("ex-v1", "ex-v2", EX_ENGINE_VERSION, EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION))
+_UPPER_EX_LEVELS = (DifficultyId.VERY_HARD, DifficultyId.MASTER)
 
 _LEGACY_EX_LIMITS = {
     DifficultyId.VERY_EASY: (100, 1),
@@ -84,11 +95,12 @@ def resolve_profile(
     difficulty_id = DifficultyId(difficulty_id)
     if engine_id is EngineId.EX:
         budget, depth = _EX_LIMITS[difficulty_id]
-        return EngineProfile(
+        profile = EngineProfile(
             engine_id, difficulty_id, EX_PROFILE_VERSION, budget, False, None,
             "depth_capped" if depth is not None else "time_iterative",
             depth, EX_ENGINE_VERSION,
         )
+        return set_native_ex(profile) if difficulty_id in _UPPER_EX_LEVELS else profile
 
     budget, level, book = _EGAROUCID_LIMITS[difficulty_id]
     return EngineProfile(
@@ -120,17 +132,56 @@ def upgrade_ex_profile(profile: EngineProfile) -> EngineProfile:
     old = legacy_ex_profile(profile.difficulty_id, engine_version=profile.engine_version)
     if replace(profile, budget_ms=old.budget_ms) != old:
         return profile
-    return replace(resolve_profile(EngineId.EX, profile.difficulty_id), budget_ms=profile.budget_ms)
+    return python_ex_profile(profile)
 
 
 def ex_evaluation_version(profile: EngineProfile) -> int:
     if profile.engine_version == "ex-v1":
         return 1
-    if (profile.engine_version == EX_ENGINE_VERSION
-            and profile.difficulty_id in (DifficultyId.VERY_HARD, DifficultyId.MASTER)):
+    if profile.engine_version == EX_EXPERIMENTAL_VERSION:
+        return 5
+    if profile.engine_version in (EX_ENGINE_VERSION, EX_NATIVE_VERSION) and profile.difficulty_id in _UPPER_EX_LEVELS:
         return 3
     return 2
 
 
-def ex_evaluation_asset(profile: EngineProfile) -> str:
-    return EX_GEOMETRY_WEIGHTS if ex_evaluation_version(profile) == 3 else "builtin"
+def supports_ex_experiment(profile: EngineProfile) -> bool:
+    return (profile.engine_id is EngineId.EX and profile.difficulty_id in _UPPER_EX_LEVELS
+            and profile.engine_version in (EX_ENGINE_VERSION, EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION))
+
+
+def python_ex_profile(profile: EngineProfile) -> EngineProfile:
+    """Recover the fixed compatibility profile with the caller's saved budget."""
+    _, depth = _EX_LIMITS[profile.difficulty_id]
+    return EngineProfile(
+        EngineId.EX, profile.difficulty_id, EX_PROFILE_VERSION, profile.budget_ms, False, None,
+        "depth_capped" if depth is not None else "time_iterative", depth, EX_ENGINE_VERSION,
+    )
+
+
+def set_ex_experiment(profile: EngineProfile, enabled: bool) -> EngineProfile:
+    if not supports_ex_experiment(profile):
+        return profile
+    standard = python_ex_profile(profile)
+    return replace(standard, engine_version=EX_EXPERIMENTAL_VERSION) if enabled else standard
+
+
+def set_native_ex(profile: EngineProfile) -> EngineProfile:
+    if not supports_ex_experiment(profile):
+        return profile
+    return replace(profile, engine_version=EX_NATIVE_VERSION, profile_version=EX_NATIVE_PROFILE_VERSION,
+                   search_mode="time_iterative", level=None)
+
+
+def ex_evaluation_asset(profile: EngineProfile) -> str | None:
+    if profile.engine_version == EX_NATIVE_VERSION:
+        return EX_NATIVE_ASSET
+    version = ex_evaluation_version(profile)
+    if version == 5:
+        from .evaluation import verified_learned_asset
+
+        try:
+            return verified_learned_asset()
+        except ValueError:
+            return None
+    return EX_GEOMETRY_WEIGHTS if version == 3 else "builtin"

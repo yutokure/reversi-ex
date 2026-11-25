@@ -1,6 +1,6 @@
 """Shared engine results expressed from the original position's turn."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 from ..domain.board import Color, Coordinate
@@ -42,7 +42,8 @@ class EngineResult:
     request may still carry evaluated candidates. An EX root with
     unresolved siblings can report the best terminal line's disc margin as
     terminal_line_disc_difference. Only exact_disc_difference certifies a
-    searched position's optimal disc margin.
+    searched position's optimal disc margin. An optional backend identifies
+    which implementation computed the checkpoint.
     """
 
     candidates: tuple[Candidate, ...]
@@ -61,3 +62,13 @@ class EngineResult:
     legal_count: int | None = None
     pv_complete: bool | None = None
     selective: bool = False
+    backend: str | None = None
+    search_policy: str | None = None
+    search_revision: str | None = field(default=None, kw_only=True)
+    termination_reason: str | None = field(default=None, kw_only=True)
+
+    def has_unresolved_proof(self, requested: str | None) -> bool:
+        """A verified iteration exists, but the requested root proof is outstanding."""
+        return (requested in ("actual_discs", "wdl") and self.scoring_id == requested
+                and self.source == "search" and self.completeness != "exact"
+                and bool(self.candidates) and isinstance(self.candidates[0], ExCandidate))

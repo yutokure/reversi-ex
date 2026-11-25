@@ -88,14 +88,17 @@ class EditorScreenTests(unittest.TestCase):
     def test_legacy_clipboard_trial_displayed_export_and_edit_then_undo(self):
         old_text = "x 0 _ -\r\n . w b .\r\n . b w .\r\n e . . .\r\n"
         pygame.scrap.put_text(old_text)
+        self.button("editor-files")
         self.button("paste")
         self.assertEqual(self.draft.position, parse_legacy_board(old_text))
         pygame.scrap.put_text("bad board")
         self.button("paste")
         self.assertEqual(self.draft.position, parse_legacy_board(old_text))
         self.assertTrue(self.screen.notice)
+        self.button("editor-tools")
         self.button("paint-wall")
         self.drag((3, 0), (3, 0))
+        self.button("editor-board")
         self.button("player")
         draft_before_play = self.draft.state
         self.button("try")
@@ -115,13 +118,16 @@ class EditorScreenTests(unittest.TestCase):
         self.assertIs(self.game.latest, latest)
         self.button("undo")
         self.assertIs(self.draft.state, draft_before_play)
+        self.button("editor-files")
         self.button("copy")
         self.assertEqual(parse_legacy_board(pygame.scrap.get_text()).stones, draft_before_play.position.stones)
 
     def test_legacy_text_export_describes_metadata_loss_and_works_without_clipboard(self):
         self.button("stamp")
+        self.button("editor-board")
         self.button("victory")
         position = self.draft.position
+        self.button("editor-files")
         with patch("pygame.scrap.put_text", side_effect=pygame.error("Clipboard unavailable")) as copy:
             self.button("copy")
             self.assertIn("Clipboard unavailable", self.screen.notice)
@@ -162,6 +168,7 @@ class EditorScreenTests(unittest.TestCase):
         self.button("stamp")
         self.assertEqual(self.draft.position.cell_at((4, 3)), Cell.BLACK)
         before_resize = self.draft.position
+        self.button("editor-board")
         self.button("resize")
         self.text("5")
         self.key(pygame.K_TAB)
@@ -187,21 +194,72 @@ class EditorScreenTests(unittest.TestCase):
         record, = self.library.listing().records
         self.assertEqual((record.name, record.state), ("洞窟盤面", self.draft.state))
         self.assertFalse(self.draft.dirty)
+        self.button("editor-files")
         self.draw()
-        preview_color = self.canvas.get_at((1000, 460))
-        self.assertNotEqual(preview_color, self.canvas.get_at((1060, 471)))
+        bounds = next(button.rect for button in self.screen.skin.buttons if button.key == f"record-{record.record_id}")
+        self.assertNotEqual(self.canvas.get_at((bounds.x + 40, bounds.centery)),
+                            self.canvas.get_at((bounds.right - 8, bounds.centery)))
 
         self.drag((0, 0), (0, 0))
         self.assertTrue(self.draft.dirty)
+        unsaved = self.draft.state
         self.button(f"record-{record.record_id}")
         self.button("load")
+        self.button("dialog-cancel")
+        self.assertIs(self.draft.state, unsaved)
+        self.button("load")
+        self.button("dialog-confirm")
         self.assertEqual(self.draft.state, record.state)
+        self.button("undo")
+        self.assertIs(self.draft.state, unsaved)
+        self.button("redo")
         self.button("delete")
         self.button("dialog-cancel")
         self.assertEqual(self.library.listing().records, (record,))
         self.button("delete")
         self.button("dialog-confirm")
         self.assertEqual(self.library.listing().records, ())
+
+    def test_workspace_tabs_keyboard_focus_and_clickable_overview(self):
+        self.screen.skin.text_scale = 1.5
+        self.button("editor-board")
+        self.button("resize")
+        self.draw()
+        self.assertEqual(self.screen.skin.focus, "dialog-field-0")
+        self.assertNotIn("exit", {button.key for button in self.screen.skin.buttons})
+        self.key(pygame.K_ESCAPE)
+        self.draw()
+        self.assertEqual(self.screen.skin.focus, "resize")
+        self.assertEqual(self.exits, 0)
+        previous_width = self.screen.board.area.width
+        self.button("editor-panel")
+        self.draw()
+        self.assertGreater(self.screen.board.area.width, previous_width)
+        self.assertNotIn("resize", {button.key for button in self.screen.skin.buttons})
+        self.button("editor-panel")
+        self.button("resize")
+        self.text("64")
+        self.key(pygame.K_TAB)
+        self.text("64")
+        self.key(pygame.K_RETURN)
+
+        self.draw()
+        board = self.screen.board
+        self.assertLess(board.geometry.tile, 24)
+        minimap = board.camera.minimap_rect(board.minimap_area)
+        point = minimap.right - 2, minimap.bottom - 2
+        self.send(pygame.MOUSEBUTTONDOWN, pos=point, button=1)
+        self.send(pygame.MOUSEBUTTONUP, pos=point, button=1)
+        self.assertGreaterEqual(board.geometry.tile, 24)
+        self.assertTrue(board.area.collidepoint(board.geometry.bounds((63, 63)).center))
+        self.assertEqual(self.draft.position.cell_at((63, 63)), Cell.EMPTY)
+        self.draw()
+        self.screen.skin.focus = None
+        self.key(pygame.K_TAB, pygame.KMOD_SHIFT)
+        self.assertEqual(self.screen.skin.focus, "board")
+        self.key(pygame.K_RIGHT)
+        self.key(pygame.K_RETURN)
+        self.assertEqual(self.draft.position.cell_at((33, 32)), Cell.BLACK)
 
     def test_overview_press_only_zooms_then_focus_loss_cancels_drag(self):
         self.draft.resize(64, 64)

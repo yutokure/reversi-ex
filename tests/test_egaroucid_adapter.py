@@ -391,7 +391,8 @@ if stay_open:
             return SearchReply(request, "complete")
 
         with self.assert_runtime(BRIDGE) as runtime:
-            with (patch.object(runtime._native, "warm", side_effect=warm),
+            with (patch.object(runtime, "native_profile_status", return_value=None),
+                  patch.object(runtime._native, "warm", side_effect=warm),
                   patch.object(runtime._native, "ready_for", side_effect=lambda _: warmed.is_set()),
                   patch("reversi_ex.ai.runtime._guarded_search", side_effect=execute),
                   patch.object(runtime, "_run_ex", side_effect=lambda job, _: execute(job.request))):
@@ -580,7 +581,8 @@ if stay_open:
             return SearchReply(job.request, "complete")
 
         with self.assert_runtime(BRIDGE) as runtime:
-            with (patch.object(runtime._native, "warm", side_effect=warm),
+            with (patch.object(runtime, "native_profile_status", return_value=None),
+                  patch.object(runtime._native, "warm", side_effect=warm),
                   patch.object(runtime, "_run_ex", side_effect=execute)):
                 self.assertEqual(runtime.prepare_native(current), "native_preparing")
                 self.assertTrue(warming.wait(3))
@@ -609,7 +611,8 @@ if stay_open:
                     self.assertTrue(ready.is_set())
                     return SearchReply(request, "complete")
 
-                with (patch.object(runtime._native, "warm", side_effect=warm) as measure_warm,
+                with (patch.object(runtime, "native_profile_status", return_value=None),
+                      patch.object(runtime._native, "warm", side_effect=warm) as measure_warm,
                       patch.object(runtime._native, "ready_for", side_effect=lambda _: ready.is_set()),
                       patch.object(runtime._native, "close", side_effect=ready.clear),
                       patch.object(runtime, "_run_ex", side_effect=execute_game),
@@ -706,6 +709,28 @@ if stay_open:
         with self.bridge(STARTED, ROOT_ONLY):
             result = native.search_native(position(), profile(budget_ms=500))
         self.assertEqual((result.status, result.candidates), ("bridge_exited", ()))
+
+    def test_normal_preliminary_result_can_survive_timeout_but_cannot_complete_level_six(self):
+        setting = profile(DifficultyId.NORMAL, budget_ms=400)
+        normal = LEVEL | {"level": 6}
+        started = STARTED | {"profile": normal}
+        preliminary = COMPLETED | {"profile": normal, "preliminary": True}
+        with self.bridge(started, preliminary, DONE | {"status": "timeout"}):
+            result = native.search_native(position(), setting)
+        self.assertEqual((result.status, result.depth, result.preliminary, result.all_candidates),
+                         ("timeout", 1, True, True))
+        self.assertEqual(result.completeness, "level_6_presearch")
+        self.assertFalse(result.completes_profile(setting))
+        with self.bridge(started, preliminary, DONE):
+            self.assertEqual(native.search_native(position(), setting).status, "protocol_error")
+        with self.bridge(started, preliminary | {"candidates": [ROOT], "all_candidates": False}, DONE):
+            self.assertEqual(native.search_native(position(), setting).status, "protocol_error")
+        target = COMPLETED | {"profile": normal, "depth": 6,
+                              "candidates": [item | {"depth": 6} for item in LISTING]}
+        with self.bridge(started, preliminary, target, DONE):
+            result = native.search_native(position(), setting)
+        self.assertEqual((result.status, result.depth, result.preliminary), ("complete", 6, False))
+        self.assertTrue(result.completes_profile(setting))
 
     def test_master_retains_latest_complete_comparison_and_cancel_discards_it(self):
         setting = profile(DifficultyId.MASTER, budget_ms=500)
@@ -1045,3 +1070,27 @@ class PinnedBridgeTest(unittest.TestCase):
             with patch.object(native.subprocess, "Popen", side_effect=launch):
                 result = native.search_native(position(), profile(budget_ms=1000), bridge_path=BRIDGE)
         self.assertEqual((result.status, result.candidates), ("hash_initialization_failed", ()))
+
+
+class AutomaticBridgeRecoveryTest(unittest.TestCase):
+    def test_auto_start_reaps_failed_avx2_and_prepares_generic_on_original_deadline(self):
+        bridge = native.NativeBridge()
+        self.addCleanup(bridge.close)
+        optimized = Path("installation") / native._AVX2_EXE
+        setting = profile(DifficultyId.NORMAL)
+        generic = native._Connection(None, None, optimized.with_name(native._GENERIC_EXE),
+                                     {"cpu_target": "Generic"}, None, ())
+        with (patch.object(native, "_execution_path", return_value=optimized),
+              patch.object(bridge, "_connect", side_effect=[native._BridgeFailure("launch_failed"), generic]) as start):
+            self.assertIsNone(bridge.warm(setting, lambda: False))
+            attempts = [call.args for call in start.call_args_list]
+            self.assertEqual([attempt[0] for attempt in attempts], [optimized, generic.path])
+            self.assertEqual(attempts[0][1:], attempts[1][1:])
+
+    def test_asset_failure_is_preserved(self):
+        bridge = native.NativeBridge()
+        self.addCleanup(bridge.close)
+        with (patch.object(native, "_execution_path", return_value=Path(native._AVX2_EXE)),
+              patch.object(bridge, "_connect", side_effect=native._BridgeFailure("eval_initialization_failed")) as start):
+            self.assertEqual(bridge.warm(profile(), lambda: False), "eval_initialization_failed")
+            self.assertEqual(start.call_count, 1)

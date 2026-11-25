@@ -5,6 +5,7 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
+from reversi_ex.ai.native import NativeResult
 from reversi_ex.ai.profiles import DifficultyId, EngineId, resolve_profile
 from reversi_ex.ai.result import Candidate, EngineResult
 from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime
@@ -51,6 +52,26 @@ class _FakeRuntime:
 
 
 class GameSessionTests(unittest.TestCase):
+    def test_normal_egaroucid_preliminary_move_keeps_its_actual_depth_in_replay(self):
+        settings = MatchSettings(black=AiSeatConfig.choose("egaroucid", "normal"), white=None)
+        game = GameSession.start(settings=settings, animate=False)
+        runtime = _FakeRuntime()
+        game.update(runtime)
+        request, = runtime.requests
+        candidate = Candidate(_first_move(game.latest.position), 3)
+        partial = NativeResult(
+            (candidate,), "egaroucid_disc_difference", request.side_to_move, "egaroucid_discs", "search", "timeout",
+            1, score=3, backend="egaroucid-generic", search_policy="level_capped",
+            search_revision="egaroucid-bridge-r2", preliminary=True, completeness="level_6_presearch",
+        )
+        event, = game.accept_ai_reply(SearchReply(request, "timeout", partial))
+        self.assertEqual((event.search.depth, event.search.preliminary), (1, True))
+        saved = match_to_dict(game)
+        self.assertEqual(match_from_dict(saved).latest.last_move.search, event.search)
+        trace = saved["events"][0]["search"]
+        del trace["depth"], trace["preliminary"]
+        self.assertEqual(match_from_dict(saved).latest.last_move.search, replace(event.search, depth=None, preliminary=None))
+
     def test_trial_player_color_and_starting_color_are_independent(self):
         settings = MatchSettings(black=AiSeatConfig.choose("ex", "normal"), white=None)
         opening = initial_position()

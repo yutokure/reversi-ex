@@ -4,18 +4,18 @@ from collections.abc import Iterable
 
 import pygame
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile
+from reversi_ex.ai.profiles import EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION, DifficultyId, EngineId, EngineProfile
 from reversi_ex.ai.result import EngineResult
 from reversi_ex.domain import Cell, Color, Position, count_discs
 
 from . import palette
 from .board_view import draw_stone, square_name
-from .widgets import Skin, panel
+from .widgets import Skin, distribute, panel
 
 BOARD_AREA = pygame.Rect(92, 114, 576, 550)
 WIDE_BOARD_AREA = pygame.Rect(210, 170, 860, 494)
 MINIMAP_AREA = pygame.Rect(43, 679, 75, 43)
-WIDE_MINIMAP_AREA = pygame.Rect(63, 644, 90, 69)
+WIDE_MINIMAP_AREA = pygame.Rect(63, 614, 90, 69)
 SIDE = (723, 100, 505, 618)
 SIDE_LEFT = 744
 SIDE_RIGHT = 1207
@@ -28,7 +28,10 @@ def color_label(skin: Skin, color: Color) -> str:
 
 
 def profile_label(profile: EngineProfile) -> str:
-    return f"{ENGINE_LABELS[profile.engine_id]}  /  {DIFFICULTY_LABELS[profile.difficulty_id]}"
+    engine = {EX_EXPERIMENTAL_VERSION: "EX v5", EX_NATIVE_VERSION: "EX v6"}.get(
+        profile.engine_version, ENGINE_LABELS[profile.engine_id],
+    )
+    return f"{engine}  /  {DIFFICULTY_LABELS[profile.difficulty_id]}"
 
 
 def outcome_label(skin: Skin, score: int) -> str:
@@ -58,54 +61,59 @@ def evaluation_label(skin: Skin, result: EngineResult, score: int | None) -> str
 
 def draw_scores(
     surface: pygame.Surface, skin: Skin, position: Position, *, active: Color | None,
-    black: str, white: str,
+    black: str, white: str, area: pygame.Rect,
 ) -> None:
     counts = count_discs(position)
-    for x, color, count, owner in (
-        (SIDE_LEFT, Cell.BLACK, counts.black, black),
-        (SIDE_LEFT + 236, Cell.WHITE, counts.white, white),
-    ):
-        rect = pygame.Rect(x, 155, 226, 89)
+    for rect, (color, count, owner) in zip(distribute(area, 2, gap=10), (
+        (Cell.BLACK, counts.black, black), (Cell.WHITE, counts.white, white),
+    )):
+        x, y = rect.topleft
         panel(surface, rect, color=palette.CONTROL_HOVER if color is active else palette.BACKGROUND)
         if color is active:
             pygame.draw.rect(surface, palette.ACCENT, rect, width=1, border_radius=14)
-        draw_stone(surface, color, 13, (x + 25, 183))
+        draw_stone(surface, color, 13, (x + 25, y + 28))
         number = str(count)
         number_size = 27 if count >= 1000 else 34
-        label_width = 152 - skin.font(number_size, True).size(number)[0]
-        skin.text(surface, color_label(skin, color), (x + 47, 182), size=16, bold=True,
+        label_width = rect.width - 74 - skin.font(number_size, True).size(number)[0]
+        skin.text(surface, color_label(skin, color), (x + 47, y + 27), size=16, bold=True,
                   align="midleft", width=label_width)
-        skin.text(surface, number, (x + 209, 182), size=number_size, bold=True, align="midright")
-        skin.text(surface, owner, (x + 17, 209), size=15, color=palette.TEXT_MUTED, width=195)
+        skin.text(surface, number, (rect.right - 17, y + 27), size=number_size, bold=True, align="midright")
+        skin.text(surface, owner, (x + 17, y + 54), size=15, color=palette.TEXT_MUTED, width=rect.width - 31)
 
 
-def draw_compact_scores(surface: pygame.Surface, skin: Skin, position: Position, active: Color | None) -> None:
+def draw_compact_scores(
+    surface: pygame.Surface, skin: Skin, position: Position, active: Color | None, area: pygame.Rect,
+) -> None:
     counts = count_discs(position)
-    for index, (color, count) in enumerate(((Cell.BLACK, counts.black), (Cell.WHITE, counts.white))):
-        x = 325 + 150 * index
-        rect = pygame.Rect(x, 97, 143, 43)
+    for rect, (color, count) in zip(distribute(area, 2), ((Cell.BLACK, counts.black), (Cell.WHITE, counts.white))):
+        x = rect.x
         panel(surface, rect, color=palette.CONTROL_HOVER if color is active else palette.BACKGROUND)
         if color is active:
             pygame.draw.rect(surface, palette.ACCENT, rect, width=1, border_radius=14)
-        draw_stone(surface, color, 10, (x + 17, 119))
+        draw_stone(surface, color, 10, (x + 17, rect.centery))
         number = str(count)
-        label_width = 96 - skin.font(19, True).size(number)[0]
-        skin.text(surface, color_label(skin, color), (x + 31, 118), size=14, align="midleft", width=label_width)
-        skin.text(surface, number, (x + 133, 118), size=19, bold=True, align="midright")
+        number_size = 17 if count >= 1000 else 19
+        label_width = rect.width - 47 - skin.font(number_size, True).size(number)[0]
+        label = color_label(skin, color)
+        if skin.font(14, False).size(label)[0] > label_width and skin.language_id == "en":
+            label = label[0]
+        skin.text(surface, label, (x + 31, rect.centery), size=14, align="midleft", width=label_width)
+        skin.text(surface, number, (rect.right - 10, rect.centery), size=number_size, bold=True, align="midright")
 
 
 def draw_recent(
     surface: pygame.Surface, skin: Skin, moves: Iterable[tuple[int, Color, tuple[int, int]]],
+    area: pygame.Rect,
 ) -> None:
-    skin.text(surface, skin.language("直近の着手", "RECENT MOVES"), (SIDE_LEFT, 469), size=16, bold=True)
+    skin.text(surface, skin.language("直近の着手", "Recent moves"), area.topleft, size=16, bold=True)
     moves = tuple(moves)
     if not moves:
         skin.text(surface, skin.language("最初の着手を待っています", "Waiting for the opening move"),
-                  (SIDE_LEFT, 507), size=18, color=palette.TEXT_MUTED)
+                  (area.x, area.y + 38), size=18, color=palette.TEXT_MUTED)
     for index, (number, color, coordinate) in enumerate(moves):
-        y = 497 + index * 35
-        pygame.draw.line(surface, palette.SEPARATOR, (SIDE_LEFT, y), (SIDE_RIGHT, y))
-        skin.text(surface, str(number).zfill(2), (SIDE_LEFT + 2, y + 7), size=15, color=palette.TEXT_DIM)
-        draw_stone(surface, color, 7, (SIDE_LEFT + 50, y + 17))
-        skin.text(surface, color_label(skin, color), (SIDE_LEFT + 72, y + 5), size=16, color=palette.TEXT_MUTED)
-        skin.text(surface, square_name(coordinate), (SIDE_RIGHT - 4, y + 4), size=18, bold=True, align="topright")
+        y = area.y + 28 + index * 35
+        pygame.draw.line(surface, palette.SEPARATOR, (area.left, y), (area.right, y))
+        skin.text(surface, str(number).zfill(2), (area.left + 2, y + 7), size=15, color=palette.TEXT_DIM)
+        draw_stone(surface, color, 7, (area.left + 63, y + 17))
+        skin.text(surface, color_label(skin, color), (area.left + 86, y + 5), size=16, color=palette.TEXT_MUTED)
+        skin.text(surface, square_name(coordinate), (area.right - 4, y + 4), size=18, bold=True, align="topright")

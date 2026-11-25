@@ -1,7 +1,7 @@
 """Versioned match records and an idempotent local EXP ledger."""
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -10,13 +10,13 @@ from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, legacy
 from reversi_ex.ai.runtime import RULES_ID
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
 from reversi_ex.application.game import DungeonSource, GameSession, MatchPhase, StudySource, TrialParent
-from reversi_ex.application.match import AiConfigurationChanged, MatchEnded, MatchEvent, MoveApplied, TurnPassed
+from reversi_ex.application.match import AiConfigurationChanged, MatchEnded, MatchEvent, MoveApplied, SearchTrace, TurnPassed
 from reversi_ex.application.rewards import ExpReward, RewardOutcome
-from reversi_ex.domain import Capture, Cell, Color, DiscCounts, MatchResult, Mode, Move, Victory
+from reversi_ex.domain import Capture, Cell, Color, Coordinate, DiscCounts, MatchResult, Mode, Move, Victory
 from reversi_ex.generation import DungeonAttempt, DungeonProvenance
 
 from .json_files import read_json, write_json
-from .legacy_board import parse_legacy_board, serialize_legacy_board
+from .legacy_board import legacy_board_size, parse_legacy_board, serialize_legacy_board
 
 _SCHEMA_VERSION = 1
 
@@ -150,6 +150,8 @@ def _write_event(event: MatchEvent) -> dict:
     if isinstance(event, TurnPassed):
         return data | {"type": "pass"}
     if isinstance(event, MoveApplied):
+        if event.search is not None:
+            data["search"] = asdict(event.search)
         return data | {"type": "move", "move": {
             "coordinate": list(event.move.coordinate),
             "captures": [
@@ -189,7 +191,19 @@ def _read_event(value: object, legacy_ex: bool) -> MatchEvent:
     if kind == "pass":
         return TurnPassed(match_id, sequence, color)
     if kind == "move":
-        return MoveApplied(match_id, sequence, color, _read_move(data.get("move")))
+        search = None
+        if data.get("search") is not None:
+            trace = _object(data["search"])
+            search = SearchTrace(
+                _string(trace.get("engine_version")), _string(trace.get("backend")),
+                depth=_integer(trace["depth"]) if trace.get("depth") is not None else None,
+                **{key: _string(trace[key]) for key in (
+                    "asset_id", "search_policy", "search_revision", "source", "completeness", "candidate_range",
+                )
+                   if trace.get(key) is not None},
+                preliminary=None if trace.get("preliminary") is None else _boolean(trace["preliminary"]),
+            )
+        return MoveApplied(match_id, sequence, color, _read_move(data.get("move")), search)
     if kind == "ai_change":
         return AiConfigurationChanged(
             match_id, sequence, color, AiSeatConfig(_read_profile(data.get("before"), legacy_ex)),
@@ -297,10 +311,15 @@ def _read_dungeon_source(value: object) -> DungeonSource:
     return DungeonSource(data.get("seed"), data.get("generator_id"), data.get("generator_version"), trace)
 
 
-def match_from_dict(value: object, *, animate: bool = True) -> GameSession:
+def _read_match_header(value: object) -> dict:
     data = _read_envelope(value, "match")
     if data.get("rules_id") != RULES_ID or data.get("origin") not in ("reversi_ex", "legacy_ex"):
         raise ValueError("Unknown match rules version or provenance.")
+    return data
+
+
+def match_from_dict(value: object, *, animate: bool = True) -> GameSession:
+    data = _read_match_header(value)
     legacy_ex = data["origin"] == "legacy_ex"
     initial = _object(data.get("initial_position"))
     current = _read_settings(data.get("current_settings"), legacy_ex)
@@ -350,10 +369,75 @@ def load_match(path: Path | str, *, animate: bool = True) -> GameSession:
     return match_from_dict(read_json(path), animate=animate)
 
 
+@dataclass(frozen=True, slots=True)
+class MatchSummary:
+    match_id: str
+    mode: Mode
+    victory: Victory
+    size: Coordinate
+    saved_at_ns: int
+    size_bytes: int
+
+
+def load_match_summary(path: Path) -> MatchSummary:
+    """Read library metadata without replaying a saved match."""
+    data = _read_match_header(read_json(path))
+    initial = _object(data.get("initial_position"))
+    stat = path.stat()
+    return MatchSummary(
+        _string(data.get("match_id")), Mode(data.get("mode")), Victory(initial.get("victory")),
+        legacy_board_size(_string(initial.get("board"))), stat.st_mtime_ns, stat.st_size,
+    )
+
+
 def match_record_path(root: Path, match_id: str) -> Path:
     """Locate the existing per-match record without treating an ID as a path."""
     identity = sha256(_string(match_id).encode("utf-8")).hexdigest()
     return root / "matches" / f"{identity}.json"
+
+
+def visible_match_archives(root: Path) -> tuple[Path, ...]:
+    """List catalog paths. Hidden records remain available by match identity."""
+    directory = root / "matches"
+    hidden = {marker.stem for marker in directory.glob("*.hidden") if marker.is_file()}
+    return tuple(path for path in directory.glob("*.json") if path.stem not in hidden)
+
+
+def hidden_match_archives(root: Path) -> tuple[Path, ...]:
+    return tuple(marker.with_suffix(".json") for marker in (root / "matches").glob("*.hidden") if marker.is_file())
+
+
+def restore_match_archive(root: Path, match_id: str) -> None:
+    """Restore catalog visibility without replaying the match or settling its reward."""
+    archive = match_record_path(root, match_id)
+    with _record_lock(archive):
+        if load_match_summary(archive).match_id != match_id:
+            raise ValueError("Archived match ID does not match the requested match.")
+        marker = archive.with_suffix(".hidden")
+        try:
+            removal = _read_envelope(read_json(marker), "match_library_removal")
+        except FileNotFoundError:
+            return
+        if removal.get("match_id") != match_id:
+            raise ValueError("Removal marker belongs to another match.")
+        marker.unlink()
+
+
+def hide_match_archive(root: Path, match_id: str) -> None:
+    """Remove a record from the catalog while retaining its history and reward."""
+    archive = match_record_path(root, match_id)
+    with _record_lock(archive):
+        if load_match_summary(archive).match_id != match_id:
+            raise ValueError("Archived match ID does not match the requested match.")
+        try:
+            checkpoint_id = load_match_summary(root / "match.json").match_id
+        except FileNotFoundError:
+            checkpoint_id = None
+        if checkpoint_id == match_id:
+            raise ValueError("The saved match is needed to continue play.")
+        marker = archive.with_suffix(".hidden")
+        if not marker.is_file():
+            write_json(marker, _envelope("match_library_removal") | {"match_id": match_id})
 
 
 class TerminalMatchConflict(ValueError):

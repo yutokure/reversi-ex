@@ -4,7 +4,6 @@ import os
 import sys
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime
 from functools import lru_cache
 from logging import getLogger
 from pathlib import Path
@@ -14,8 +13,10 @@ from typing import Literal
 import pygame
 
 from reversi_ex.ai.native import check_native_installation
-from reversi_ex.ai.profiles import DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile
-from reversi_ex.ai.runtime import SearchReply, SearchRequest, SearchRuntime
+from reversi_ex.ai.profiles import (
+    DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile, set_ex_experiment, set_native_ex,
+)
+from reversi_ex.ai.runtime import SearchReply, SearchRequest, SearchRuntime, capability_reason
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
 from reversi_ex.application.dungeon import DungeonReply, DungeonRequest, DungeonRuntime
 from reversi_ex.application.game import AnimationToken, DungeonSource, GameSession, MatchPhase, StudySource
@@ -26,9 +27,9 @@ from reversi_ex.domain import (
 )
 from reversi_ex.editor import BoardDraft, DraftState, GenerationSource, TrialStart
 from reversi_ex.generation import DungeonProvenance
-from reversi_ex.storage.board_records import BoardLibrary
+from reversi_ex.storage.board_records import BoardLibrary, BoardRecord
 from reversi_ex.storage.match_records import (
-    ExpLedger, TerminalMatchConflict, load_match, load_match_by_id, load_mode_setups, match_record_path,
+    ExpLedger, TerminalMatchConflict, hide_match_archive, load_match, load_match_by_id, load_mode_setups, match_record_path,
     save_match_by_id, save_mode_setups, settle_match_by_id,
 )
 from reversi_ex.storage.study_records import StudyLibrary, StudySummary, load_study
@@ -42,10 +43,12 @@ from .camera import BoardCamera, BoardGeometry
 from .editor import EditorScreen, copy_board_text, export_board_text, legacy_board_format_note
 from .game_view import draw_game as draw_workspace
 from .home_view import draw_home
+from .library_view import HomeLibrary
 from .motion import MoveAnimation, make_move_animation
 from .research import ResearchPanel
-from .table_view import BOARD_AREA, MINIMAP_AREA, WIDE_BOARD_AREA, WIDE_MINIMAP_AREA, color_label, profile_label
+from .table_view import BOARD_AREA, color_label, profile_label
 from .widgets import CANVAS_SIZE, Skin, Viewport, dialog_panel
+from .workspace_layout import WorkspaceLayout, workspace_layout
 
 
 @dataclass(slots=True)
@@ -80,13 +83,6 @@ class MatchStudyDialog:
     analysis: AnalysisConfig | None
     match_has_advanced: bool
     error: str = ""
-    page: int = 0
-
-
-@dataclass(slots=True)
-class HomeRecords:
-    matches: tuple[tuple[Path, datetime], ...]
-    studies: tuple[StudySummary, ...]
     page: int = 0
 
 
@@ -143,7 +139,7 @@ class GameUI:
         self.in_home = start_home
         self.has_match = session is not None or not start_home
         self.home_help = False
-        self.home_records: HomeRecords | None = None
+        self.home_records: HomeLibrary | None = None
         self.setup_mode = Mode.NORMAL
         self.mode_setups = {mode: ModeSetup.defaults(mode) for mode in Mode}
         self.dungeon = dungeon
@@ -174,8 +170,9 @@ class GameUI:
         topology = self.session.displayed.position.topology
         self._match_board_focus: Coordinate = (topology.width // 2 - 1, topology.height // 2 - 1)
         self._study_board_focus: Coordinate = (3, 3)
-        self._compact = False
+        self._viewport = Viewport.fit(CANVAS_SIZE)
         self._info_open: bool | None = None
+        self.match_tools_open = False
         self._match_camera = BoardCamera(BOARD_AREA, topology)
         self._study_camera: BoardCamera | None = None
         self._study_cursor: StudyNode | None = None
@@ -257,9 +254,8 @@ class GameUI:
 
     @property
     def camera(self) -> BoardCamera:
-        area = BOARD_AREA if self.info_open else WIDE_BOARD_AREA
         camera = self._study_camera if self.in_study else self._match_camera
-        camera.configure(area, self.display.position.topology)
+        camera.configure(self.workspace.board, self.display.position.topology)
         return camera
 
     @property
@@ -279,17 +275,36 @@ class GameUI:
 
     @property
     def minimap_area(self) -> pygame.Rect:
-        return MINIMAP_AREA if self.info_open else WIDE_MINIMAP_AREA
+        return self.workspace.overview
+
+    @property
+    def compact(self) -> bool:
+        bounds = self._viewport.window_rect
+        return bounds.width < 1120 or (
+            self._viewport.adaptive and (bounds.width * 100 < bounds.height * 136
+                                         or (bounds.width < 1200 and self.skin.text_scale >= 1.3))
+        )
 
     @property
     def info_open(self) -> bool:
-        return self._info_open if self._info_open is not None else not self._compact
+        return self._info_open if self._info_open is not None else not self.compact
+
+    @property
+    def workspace(self) -> WorkspaceLayout:
+        return workspace_layout(
+            self._viewport.canvas_size, compact=self.compact, info_open=self.info_open, adaptive=self._viewport.adaptive,
+        )
 
     def update_layout(self, viewport: Viewport) -> None:
-        self._compact = viewport.window_rect.width < 1120
+        if self._viewport != viewport:
+            self.skin.cancel_press()
+            self._pan_button = self._pan_point = None
+            self._viewport = viewport
 
     def toggle_info(self) -> None:
         self._info_open = not self.info_open
+        if self.workspace.panel_page and self.skin.focus == "board":
+            self.skin.focus = "show-info"
 
     def animation_for_display(self, now_ms: int) -> MoveAnimation | None:
         if not self.in_study:
@@ -383,13 +398,13 @@ class GameUI:
     def heading(self) -> str:
         t = self.skin.language
         if self.in_study:
-            return t("局面研究", "Position study")
+            return t("局面研究", "Study")
         if self.display.result is not None:
             return t("対局結果", "Match result")
         if not self.session.at_latest:
-            return t("棋譜を閲覧中", "Reviewing the record")
+            return t("棋譜を閲覧中", "Move history")
         color = color_label(self.skin, self.display.position.side_to_move)
-        return t(f"{color}の手番", f"{color} to move")
+        return t(f"{color}の手番", f"{color} turn")
 
     def owner(self, color: Color) -> str:
         t = self.skin.language
@@ -412,6 +427,11 @@ class GameUI:
         if reply is not None and (reply.status not in _RESULT_STATUSES or not reply.result or not reply.result.candidates):
             return reply
         return None
+
+    @property
+    def can_retry_ex(self) -> bool:
+        failure = self._seat_failure
+        return bool(self.can_change_seats and failure is not None and failure.request.profile.engine_id is EngineId.EX)
 
     @property
     def can_switch_failed_seat(self) -> bool:
@@ -451,6 +471,8 @@ class GameUI:
             return passed + t("対局は一時停止中です。", "The match is paused.")
         if self.session.ai_reply is not None and self.session.ai_reply.status == "native_preparing":
             return passed + self._reply_status(self.session.ai_reply)
+        if self.session.ex_preparing:
+            return passed + t("EXを準備中…", "Preparing EX…")
         if self.animation is not None:
             if self.animation.reduced:
                 return passed + t("着手を表示中", "Showing the move")
@@ -538,7 +560,9 @@ class GameUI:
             details.append(t(f"深さ {result.depth}", f"Depth {result.depth}"))
         if status in {"partial", "timeout"}:
             details.append(t("完了した範囲の評価", "Last completed evaluation"))
-        if result.completeness and result.completeness.startswith("level_"):
+        if getattr(result, "preliminary", False):
+            details.append(t("予備比較", "Preliminary comparison"))
+        elif result.completeness and result.completeness.startswith("level_"):
             details.append(f"Lv{result.completeness.removeprefix('level_')}")
         if result.passed is not None:
             color = color_label(self.skin, result.passed)
@@ -658,6 +682,7 @@ class GameUI:
             else:
                 self.session.end()
         self.session = game
+        self.match_tools_open = False
         self._suspended_matches.pop(game.match_id, None)
         game.activate()
         self.in_home = self.in_study = self.in_editor = False
@@ -685,6 +710,12 @@ class GameUI:
 
     def open_setup(self) -> None:
         self._open_settings(live=False)
+
+    def start_standard_match(self) -> None:
+        """Start the standard opening without overwriting the saved setup."""
+        candidate = GameSession.start(initial_position(), settings=self._next_match_settings(MatchSettings()))
+        if (preserve := self._prepare_match_switch(preserve=False)) is not None:
+            self._replace_match(candidate, preserve_previous=preserve)
 
     def open_seats(self) -> None:
         self._open_settings(live=True)
@@ -778,6 +809,12 @@ class GameUI:
         self.settings.choices = replace(choices, **{color.name.lower(): seat})
         self._clear_setup_issue()
 
+    def choose_match_type(self, ai_count: int) -> None:
+        settings = self.settings.choices
+        human_is_white = ai_count == 1 and settings.black is not None and settings.white is None
+        self.choose_owner(Cell.BLACK, ai=ai_count == 2 or human_is_white)
+        self.choose_owner(Cell.WHITE, ai=ai_count != 0 and not human_is_white)
+
     def open_seat_profile(self, color: Color) -> None:
         if self.generating:
             self._cancel_generation()
@@ -811,18 +848,42 @@ class GameUI:
         if profile.difficulty_id is DifficultyId.MASTER and budget_ms in master_ms_options(profile.engine_id):
             self.picker = replace(profile, budget_ms=budget_ms), target
 
-    def profile_warning(self, profile: EngineProfile) -> str:
+    def pick_ex_experiment(self, enabled: bool) -> None:
+        if self.picker is not None:
+            profile, target = self.picker
+            self.picker = set_ex_experiment(profile, enabled), target
+
+    def pick_ex_native(self) -> None:
+        if self.picker is not None:
+            profile, target = self.picker
+            self.picker = set_native_ex(profile), target
+
+    def _profile_position(self) -> Position | None:
         dialog = self.settings
-        position = self.display.position
         if dialog is not None and not dialog.live:
             origin = dialog.trial or dialog.study_origin
-            position = origin.position if origin is not None else self.setup_position
-            if position is None:
-                return ""
+            return origin.position if origin is not None else self.setup_position
+        return self.display.position
+
+    def profile_incompatibility(self, profile: EngineProfile) -> str:
+        if profile.engine_id is EngineId.EX:
+            return ""
+        position = self._profile_position()
+        reason = (capability_reason(position, profile) if position is not None
+                  else "Egaroucid requires a board without walls.")
+        return self.capability_text(reason) if reason else ""
+
+    def profile_warning(self, profile: EngineProfile) -> str:
+        if reason := self.profile_incompatibility(profile):
+            return reason
+        if (position := self._profile_position()) is None:
+            return ""
         status = self.runtime.native_profile_status(position, profile)
         return "" if status is None else self._engine_status_text(status)
 
     def apply_profile(self, profile: EngineProfile, target: Color | None) -> None:
+        if self.profile_incompatibility(profile):
+            return
         self.picker = None
         if target is None:
             config = self.analysis_config
@@ -1246,6 +1307,7 @@ class GameUI:
                 self._match_request = self.session.request_analysis(self.runtime)
 
     def toggle_analysis(self) -> None:
+        self.match_tools_open = False
         self._change_analysis(replace(self.analysis_config, visible=not self.analysis_config.visible))
 
     def switch_analysis_to_ex(self) -> None:
@@ -1289,37 +1351,114 @@ class GameUI:
 
     def open_home_records(self) -> None:
         try:
-            paths = (self.save_dir / "matches").glob("*.json")
-            matches = sorted(((path, datetime.fromtimestamp(path.stat().st_mtime)) for path in paths),
-                             key=lambda entry: entry[1], reverse=True)
-            self.home_records = HomeRecords(tuple(matches), self._study_library.search())
+            self.home_records = HomeLibrary(self.save_dir, self._study_library)
         except (OSError, ValueError) as error:
-            self.notice = self.skin.language(f"棋譜と研究を開けませんでした。 {error}",
-                                             f"Could not open records and studies. {error}")
+            self.notice = self.skin.language(f"ライブラリを開けませんでした。 {error}",
+                                             f"Could not open the library. {error}")
+        else:
+            self.notice = ""
+
+    def close_home_records(self) -> None:
+        if self.home_records is not None:
+            self.home_records.close()
+            self.home_records = None
+
+    def _library_match(self, path: Path, *, animate: bool = True) -> GameSession:
+        record = load_match(path, animate=animate)
+        if path != self.save_dir / "match.json" and path != match_record_path(self.save_dir, record.match_id):
+            raise ValueError("Archived match ID does not match the requested match.")
+        return load_match_by_id(self.save_dir, record.match_id, animate=animate, ledger=self.ledger, checkpoint=record)
+
+    def preview_library_match(self, path: Path) -> Position:
+        return self._library_match(path, animate=False).displayed.position
+
+    def remove_library_match(self, match_id: str) -> None:
+        if self.has_match and self.session.match_id == match_id:
+            raise ValueError(self.skin.language("現在の対局は削除できません。", "The current match cannot be deleted."))
+        hide_match_archive(self.save_dir, match_id)
 
     def open_saved_record(self, path: Path) -> None:
         try:
-            record = load_match(path)
-            if path != self.save_dir / "match.json" and path != match_record_path(self.save_dir, record.match_id):
-                raise ValueError("Archived match ID does not match the requested match.")
-            match = load_match_by_id(self.save_dir, record.match_id, ledger=self.ledger, checkpoint=record)
+            match = self._library_match(path)
             study = self._new_study(StudyDocument.from_match(match))
         except (OSError, ValueError) as error:
             self.notice = self.skin.language(f"棋譜を読み込めませんでした。 {error}",
                                              f"Could not load the match record. {error}")
         else:
-            self.home_records = None
+            self.close_home_records()
             self._open_study(study)
 
-    def open_home_study(self, document_id: str) -> None:
+    def open_home_study(self, document_id: str, *, files: bool = False) -> None:
         try:
             study = self._study_library.load(document_id)
         except (OSError, ValueError) as error:
             self.notice = self.skin.language(f"研究を読み込めませんでした。 {error}",
                                              f"Could not load the study. {error}")
         else:
-            self.home_records = None
+            self.close_home_records()
             self._open_study(study)
+            if files:
+                self.research.show_file_tools()
+
+    def resume_library_match(self) -> None:
+        self.load()
+        if not self.in_home:
+            self.close_home_records()
+
+    def rematch_library_match(self, path: Path) -> None:
+        try:
+            match = self._library_match(path).rematch(pause_source=False)
+        except (OSError, ValueError) as error:
+            self.notice = self.skin.language(f"再戦できませんでした。 {error}", f"Could not start a rematch. {error}")
+            return
+        if issues := match.start_issues():
+            issue = next(iter(issues.values()))
+            self.notice = self.skin.language(f"再戦設定を確認してください。 {issue}",
+                                             f"Match settings need attention. {issue}")
+            return
+        preserve = self._prepare_match_switch(preserve=True)
+        if preserve is not None:
+            self.close_home_records()
+            self._replace_match(match, preserve_previous=preserve)
+            self.notice = ""
+
+    def _read_library_board(self, record_id: str) -> BoardRecord | None:
+        try:
+            return BoardLibrary(self.save_dir / "boards").load(record_id)
+        except (OSError, ValueError) as error:
+            self.notice = self.skin.language(f"保存盤面を開けませんでした。 {error}",
+                                             f"Could not open the saved board. {error}")
+            return None
+
+    def open_home_board(self, record_id: str) -> None:
+        record = self._read_library_board(record_id)
+        if record is None:
+            return
+        self.open_editor()
+        if self.in_editor:
+            self.close_home_records()
+            self.editor.open_saved_board(record)
+
+    def study_library_board(self, record_id: str) -> None:
+        record = self._read_library_board(record_id)
+        if record is not None and self._checkpoint_foreground_match():
+            state = record.state
+            position = state.position.with_turn(state.starting_color or state.player_color)
+            study = self._new_study(StudyDocument(position, mode=Mode.SANDBOX, name=record.name))
+            self.close_home_records()
+            self._open_study(study)
+
+    def open_library_import(self, *, board: bool) -> None:
+        if board:
+            self.open_editor()
+            if self.in_editor:
+                self.close_home_records()
+                self.editor.show_file_tools()
+        else:
+            self.show_study()
+            if self.in_study:
+                self.close_home_records()
+                self.research.show_file_tools()
 
     def show_match(self) -> None:
         if self.in_study:
@@ -1612,7 +1751,10 @@ class GameUI:
             self.notice = t("研究を読み込みました。", "Study loaded.") if self.in_study else t("対局を読み込みました。", "Match loaded.")
 
     def handle(self, event: pygame.event.Event, viewport: Viewport) -> None:
-        if event.type == pygame.WINDOWFOCUSLOST or (event.type == pygame.KEYUP and event.key == pygame.K_SPACE):
+        if event.type == pygame.WINDOWFOCUSLOST:
+            self.skin.cancel_press()
+            self._space_held = False
+        elif event.type == pygame.KEYUP and event.key == pygame.K_SPACE:
             self._space_held = False
         if self.in_editor and self.settings is None and not self.preferences_open:
             self.editor.handle_event(event, viewport)
@@ -1620,13 +1762,20 @@ class GameUI:
         modal = (self.settings is not None or self.picker is not None or self.match_study_dialog is not None
                  or self.dungeon_details_open
                  or self.preferences_open or self.legacy_export is not None)
+        if self.in_home and not modal and self.home_records is not None and self.home_records.handle(event, viewport):
+            return
         if self.in_study and not modal and self.research.handle(event, viewport):
             return
+        board_visible = not (modal or self.in_home or self.workspace.panel_page)
         if event.type == pygame.MOUSEBUTTONUP and event.button == self._pan_button:
+            self.skin.cancel_press()
             self._pan_button = self._pan_point = None
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if not self.skin.press(viewport.logical(event.pos)) and board_visible:
+                self._handle_camera_input(event, viewport)
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             point = viewport.logical(event.pos)
-            if not self.skin.click(point) and not (modal or self.in_home):
+            if not self.skin.click(point) and board_visible:
                 if self.camera.minimap_click(point, self.minimap_area):
                     return
                 if (square := self.camera.square_at(point)) is not None:
@@ -1637,7 +1786,7 @@ class GameUI:
             self._handle_key(event.key, getattr(event, "mod", 0))
         elif event.type == pygame.WINDOWFOCUSLOST:
             self._pan_point = None
-        elif not (modal or self.in_home):
+        elif board_visible:
             self._handle_camera_input(event, viewport)
 
     def _handle_camera_input(self, event: pygame.event.Event, viewport: Viewport) -> None:
@@ -1673,8 +1822,9 @@ class GameUI:
         workspace = not (self.in_home or self.preferences_open or self.settings is not None or
                          self.picker is not None or self.match_study_dialog is not None or self.legacy_export is not None
                          or self.dungeon_details_open)
+        board_visible = workspace and not self.workspace.panel_page
         if key == pygame.K_TAB:
-            self.skin.cycle_focus(bool(mods & pygame.KMOD_SHIFT), board=workspace)
+            self.skin.cycle_focus(bool(mods & pygame.KMOD_SHIFT), board=board_visible)
             if self.skin.focus == "board":
                 self.camera.reveal(self.board_focus)
         elif key == pygame.K_ESCAPE:
@@ -1690,19 +1840,21 @@ class GameUI:
                 self.close_dialog()
             elif self.in_home:
                 self.home_help = False
-                self.home_records = None
+                self.close_home_records()
             elif self.in_study:
                 self.show_match()
             else:
                 self.toggle_pause()
         elif key in (pygame.K_RETURN, pygame.K_KP_ENTER) and self.skin.activate_focused():
             return
+        elif key in _ARROWS and self.skin.focus_direction(_ARROWS[key]):
+            return
         elif workspace:
-            if key in _ARROWS:
+            if key in _ARROWS and board_visible:
                 self._move_focus(_ARROWS[key])
-            elif key == self.key_for("legal_move"):
+            elif key == self.key_for("legal_move") and board_visible:
                 self._cycle_legal(bool(mods & pygame.KMOD_SHIFT))
-            elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            elif key in (pygame.K_RETURN, pygame.K_KP_ENTER) and board_visible:
                 self._activate_square()
             elif key == pygame.K_SPACE:
                 self._space_held = True
@@ -1728,9 +1880,13 @@ def draw_game(surface: pygame.Surface, game: GameUI, pointer: tuple[int, int], n
     if game.in_home:
         draw_home(surface, game, pointer)
     draw_workspace(surface, game, pointer, now)
-    dialog = game.match_study_dialog
-    if dialog is None:
-        return
+    if game.match_study_dialog is not None:
+        _draw_match_study_dialog(surface, game)
+    game.skin.finish(surface)
+
+
+def _draw_match_study_dialog(surface: pygame.Surface, game: GameUI) -> None:
+    assert (dialog := game.match_study_dialog) is not None
     skin = game.skin
     t = skin.language
     dialog_panel(surface, skin, (270, 145, 740, 510))
@@ -1783,14 +1939,29 @@ def run_game() -> int:
     try:
         window = pygame.display.set_mode(CANVAS_SIZE, pygame.RESIZABLE)
         pygame.display.set_caption("リバーシEX")
-        canvas = pygame.Surface(CANVAS_SIZE)
         game = GameUI(runtime, data_directory(), dungeon=dungeon, start_home=True)
         clock = pygame.time.Clock()
+        viewport = None
+        canvas = scaled = None
+
+        def fit_window() -> None:
+            nonlocal window, viewport, canvas, scaled
+            surface = pygame.display.get_surface()
+            fitted = Viewport.responsive(surface.get_size(), window_size=pygame.display.get_window_size())
+            if fitted != viewport or window is not surface:
+                window = surface
+                viewport = fitted
+                game.update_layout(viewport)
+                canvas = pygame.Surface(viewport.canvas_size).convert(window)
+                scaled = None
+                if viewport.rect.size != viewport.canvas_size:
+                    scaled = (window if viewport.rect == window.get_rect()
+                              else pygame.Surface(viewport.rect.size).convert(window))
+
+        fit_window()
         draw_game(canvas, game, (-1, -1), 0)
         while True:
-            window = pygame.display.get_surface()
-            viewport = Viewport.fit(window.get_size(), window_size=pygame.display.get_window_size())
-            game.update_layout(viewport)
+            fit_window()
             now = pygame.time.get_ticks()
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
@@ -1808,17 +1979,22 @@ def run_game() -> int:
                     pygame.WINDOWRESIZED, pygame.WINDOWSIZECHANGED,
                 ):
                     if event.type in (pygame.WINDOWRESIZED, pygame.WINDOWSIZECHANGED):
-                        window = pygame.display.get_surface()
-                        viewport = Viewport.fit(window.get_size(), window_size=pygame.display.get_window_size())
-                        game.update_layout(viewport)
+                        fit_window()
+                        draw_game(canvas, game, viewport.logical(pygame.mouse.get_pos()), now)
                     game.handle(event, viewport)
                     if event.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONUP, pygame.WINDOWRESIZED, pygame.WINDOWSIZECHANGED):
                         draw_game(canvas, game, viewport.logical(pygame.mouse.get_pos()), now)
             game.update(now)
             draw_game(canvas, game, viewport.logical(pygame.mouse.get_pos()), now)
-            window.fill(palette.BACKGROUND)
-            image = canvas if viewport.rect.size == CANVAS_SIZE else pygame.transform.smoothscale(canvas, viewport.rect.size)
-            window.blit(image, viewport.rect)
+            if viewport.rect != window.get_rect():
+                window.fill(palette.BACKGROUND)
+            if scaled is None:
+                window.blit(canvas, viewport.rect)
+            else:
+                scale = pygame.transform.scale if viewport.integer_upscale else pygame.transform.smoothscale
+                scale(canvas, viewport.rect.size, scaled)
+                if scaled is not window:
+                    window.blit(scaled, viewport.rect)
             pygame.display.flip()
             clock.tick(60)
     finally:

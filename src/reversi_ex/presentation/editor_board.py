@@ -8,7 +8,9 @@ from reversi_ex.domain import Cell, Coordinate, Position
 from reversi_ex.editor import BoardDraft
 
 from . import palette
-from .board_view import OVERVIEW_COLORS, board_overview, draw_board_stone, draw_grid, draw_minimap, draw_wall
+from .board_view import (
+    OVERVIEW_COLORS, board_overview, draw_board_stone, draw_grid, draw_minimap, draw_square_cursor, draw_wall,
+)
 from .camera import MIN_INTERACTION_TILE, BoardCamera, BoardGeometry
 
 
@@ -23,6 +25,7 @@ class EditorBoard:
     def __init__(self, draft: BoardDraft, area: pygame.Rect) -> None:
         self.draft = draft
         self.area = area
+        self.minimap_area = pygame.Rect(0, 0, 0, 0)
         self._camera = BoardCamera(area, draft.position.topology)
 
     @property
@@ -53,12 +56,33 @@ class EditorBoard:
     def reveal(self, square: Coordinate) -> None:
         self.camera.reveal(square)
 
+    @staticmethod
+    def _shows_minimap(geometry: BoardGeometry) -> bool:
+        return geometry.tile < MIN_INTERACTION_TILE or geometry.visible_rect != geometry.rect
+
+    def use_minimap(self, point: Coordinate) -> bool:
+        camera = self.camera
+        geometry = camera.geometry
+        if not self._shows_minimap(geometry):
+            return False
+        if geometry.tile >= MIN_INTERACTION_TILE:
+            return camera.minimap_click(point, self.minimap_area)
+        minimap = camera.minimap_rect(self.minimap_area)
+        if not minimap.collidepoint(point):
+            return False
+        x, y = point
+        topology = geometry.topology
+        camera.show_last(((x - minimap.x) * topology.width // minimap.width,
+                          (y - minimap.y) * topology.height // minimap.height))
+        return True
+
     def draw(self, surface: pygame.Surface, pointer: tuple[int, int], paint: Cell,
              focus: Coordinate | None, resize: tuple[int, int] | None) -> None:
         camera = self.camera
         geometry = camera.geometry
         hover = geometry.square_at(pointer)
         preview = hover if geometry.tile >= MIN_INTERACTION_TILE and not self.draft.painting else None
+        painting = self.draft.painting
         clip = surface.get_clip()
         board_clip = clip.clip(geometry.visible_rect)
         cells = geometry.visible_cells(board_clip)
@@ -69,21 +93,21 @@ class EditorBoard:
                 for x in range(cells.left, cells.right):
                     square = x, y
                     bounds = geometry.bounds(square)
-                    self._draw_square(surface, bounds, square, pointer_hover=square == preview, paint=paint)
+                    cell = self.draft.cell_at(square)
+                    self._draw_square(surface, bounds, cell, pointer_hover=square == preview, paint=paint)
+                    if painting and cell is not self.draft.position.cell_at(square):
+                        pygame.draw.rect(surface, palette.ACCENT_SOFT, bounds.inflate(-2, -2), width=1)
                     if resize is not None and (x >= resize[0] or y >= resize[1]):
-                        pygame.draw.line(surface, "#F0A885", bounds.bottomleft, bounds.topright, width=2)
-                    if square == focus or square == hover:
-                        pygame.draw.rect(surface, palette.ACCENT, bounds, width=2)
+                        pygame.draw.line(surface, palette.DANGER, bounds.bottomleft, bounds.topright, width=2)
+                    if square == hover or square == focus:
+                        draw_square_cursor(surface, bounds, focused=square == focus, hovered=square == hover)
         finally:
             surface.set_clip(clip)
-        if geometry.tile < MIN_INTERACTION_TILE or geometry.visible_rect != geometry.rect:
-            # Keep the overview in the header so it never covers a paintable cell.
-            minimap = pygame.Rect(self.area.x, self.area.y - 62, 112, 40)
-            draw_minimap(surface, camera, self.draft.position, minimap)
+        if self._shows_minimap(geometry) and self.minimap_area:
+            draw_minimap(surface, camera, self.draft.position, self.minimap_area)
 
-    def _draw_square(self, surface: pygame.Surface, bounds: pygame.Rect, square: Coordinate, *,
+    def _draw_square(self, surface: pygame.Surface, bounds: pygame.Rect, cell: Cell, *,
                      pointer_hover: bool, paint: Cell) -> None:
-        cell = self.draft.cell_at(square)
         if cell is Cell.WALL:
             draw_wall(surface, bounds, OVERVIEW_COLORS[cell])
         elif cell is not Cell.EMPTY:

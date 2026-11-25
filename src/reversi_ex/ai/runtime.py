@@ -1,23 +1,32 @@
 """One supervised search slot shared by games and analysis."""
 
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from multiprocessing import get_context
+from multiprocessing.connection import Connection
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from threading import Condition, Event, Thread
 from time import monotonic
 from uuid import uuid4
 
-from reversi_ex.domain import Cell, Color, MatchResult, Position, TurnResolution, Victory, resolve_turn
+from reversi_ex.domain import Cell, Color, Coordinate, MatchResult, Position, TurnResolution, Victory, apply_move, resolve_turn
 
 from . import native
-from .profiles import EX_ENGINE_VERSIONS, DifficultyId, EngineId, EngineProfile, resolve_profile
+from .ex_core import CoreInstallation, core_installation, midgame_load_failed
+from .profiles import (
+    EX_ENGINE_VERSIONS, EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION, DifficultyId, EngineId, EngineProfile,
+    resolve_profile,
+)
 from .result import CandidateRange, EngineResult
 
 RULES_ID = "reversi-ex-v1"
 _STOP_GRACE = 0.15
 _EX_STARTUP_TIMEOUT = 3.0
+_EX_RETRY_DELAY = 15.0
+_CORE_PROFILES = (EX_NATIVE_VERSION, EX_EXPERIMENTAL_VERSION)
 
 
 class SearchKind(IntEnum):
@@ -75,12 +84,12 @@ class SearchReply:
     result: EngineResult | None = None
     error: str | None = None
     terminal: MatchResult | None = None
+    unavailable_ex: CoreInstallation | None = None
 
     def has_checkpoint(self) -> bool:
         result = self.result
         return result is not None and (result.score is not None or (
-            self.request.profile.engine_id is EngineId.EX and self.request.scoring_id == "actual_discs"
-            and result.scoring_id == self.request.scoring_id and result.source == "search" and bool(result.candidates)
+            self.request.profile.engine_id is EngineId.EX and result.has_unresolved_proof(self.request.scoring_id)
         ))
 
 
@@ -140,6 +149,7 @@ def _execute(
     bridge: native.NativeBridge | None, deadline: float | None,
     checkpoint_cutoff: Callable[[], float | None],
     on_checkpoint: Callable[[float, SearchReply], None] | None,
+    native_preferred: Coordinate | None,
 ) -> SearchReply:
     if request.profile.engine_id is EngineId.EX:
         def publish(completed_at: float, result: EngineResult) -> None:
@@ -147,19 +157,20 @@ def _execute(
             on_checkpoint(completed_at, _result_reply(request, resolution, result))
 
         publish_checkpoint = publish if on_checkpoint is not None else None
-        if request.kind == SearchKind.GAME:
+        if request.kind == SearchKind.GAME or request.profile.engine_version == EX_NATIVE_VERSION:
             from .search import search_ex
 
             result = search_ex(
                 resolution.position, request.profile, cancelled=cancelled, on_checkpoint=publish_checkpoint,
-                candidate_range=request.candidate_range, scoring_id=request.scoring_id,
+                candidate_range=request.candidate_range, scoring_id=request.scoring_id, deadline=deadline,
+                retain_completed_on_cancel=request.kind != SearchKind.GAME, native_preferred=native_preferred,
             )
         else:
             from .worker import search_ex_checkpoint
 
             result = search_ex_checkpoint(
                 resolution.position, request.profile, cancelled=cancelled, scoring_id=request.scoring_id,
-                on_checkpoint=publish_checkpoint,
+                on_checkpoint=publish_checkpoint, deadline=deadline,
             )
     else:
         result = native.search_native(
@@ -197,21 +208,148 @@ def _guarded_search(
     bridge: native.NativeBridge | None = None, deadline: float | None = None,
     checkpoint_cutoff: Callable[[], float | None] = lambda: None,
     on_checkpoint: Callable[[float, SearchReply], None] | None = None,
+    native_preferred: Coordinate | None = None,
 ) -> SearchReply:
     try:
-        return _execute(request, resolution, cancelled, bridge, deadline, checkpoint_cutoff, on_checkpoint)
+        return _execute(request, resolution, cancelled, bridge, deadline, checkpoint_cutoff, on_checkpoint,
+                        native_preferred)
     except Exception as exc:
         return SearchReply(request, "failed", error=f"{type(exc).__name__}: {exc}")
 
 
-def _ex_worker(request, resolution, ready, stopped, connection) -> None:
-    with connection:
-        def publish(completed_at: float, reply: SearchReply) -> None:
-            connection.send((completed_at, reply))
+class _NativeOrder:
+    """Bounded move hints scoped to one owner, profile, rule set and candidate purpose."""
 
+    def __init__(self) -> None:
+        self.hints: OrderedDict[tuple, dict[str, Coordinate]] = OrderedDict()
+
+    @staticmethod
+    def _scope(request: SearchRequest) -> tuple:
+        return (request.kind, request.document_id, request.profile, request.settings_revision,
+                request.rules_id, request.scoring_id)
+
+    def preferred(self, request: SearchRequest) -> Coordinate | None:
+        scope = self._scope(request)
+        if scope not in self.hints:
+            return None
+        self.hints.move_to_end(scope)
+        return self.hints[scope].get(request.position_hash)
+
+    def update(self, reply: SearchReply) -> None:
+        request, result = reply.request, reply.result
+        if (result is None or result.backend not in ("ex-native-generic-v2", "ex-native-avx2-v2")
+                or not result.candidates or result.legal_count is None or result.legal_count > 32
+                or len(request.position.stones) > 512):
+            return
+        position = request.position
+        hints = {}
+        try:
+            for index, move in enumerate(result.candidates[0].pv[:3]):
+                current = resolve_turn(position)
+                if current.result is not None:
+                    break
+                hints[position.position_hash] = move
+                if current.passed is not None:
+                    hints[current.position.position_hash] = move
+                if index < 2:
+                    position = apply_move(current.position, move)[0]
+        except ValueError:
+            return
+        scope = self._scope(request)
+        self.hints[scope] = hints
+        self.hints.move_to_end(scope)
+        if len(self.hints) > 16:
+            self.hints.popitem(last=False)
+
+
+_NATIVE_ORDER = _NativeOrder()
+
+
+def _ex_worker(request, resolution, deadline, stopped, connection) -> None:
+    native = request.profile.engine_version == EX_NATIVE_VERSION
+    installation = core_installation() if native and request.kind != SearchKind.GAME else None
+
+    def publish(completed_at: float | None, reply: SearchReply) -> None:
+        if (installation is not None and reply.result is not None
+                and reply.result.backend == "ex-python-fallback" and midgame_load_failed()):
+            reply = replace(reply, unavailable_ex=installation)
+        connection.send((completed_at, reply))
+
+    preferred = _NATIVE_ORDER.preferred(request) if native else None
+    reply = _guarded_search(
+        request, resolution, stopped.is_set, deadline=deadline, on_checkpoint=publish, native_preferred=preferred,
+    )
+    publish(None, reply)
+    if native and not stopped.is_set():
+        _NATIVE_ORDER.update(reply)
+
+
+def _ex_worker_loop(connection: Connection, ready, stopped, run_request, python_only: bool,
+                    preload_core: bool, startup) -> None:
+    """Serve one job at a time with bounded geometry and native move-order hints."""
+    startup[0] = monotonic()
+    from . import search  # Load before reporting readiness.
+    startup[1] = monotonic()
+    if python_only:
+        from .ex_core import disable_core_for_worker
+
+        disable_core_for_worker()
+    elif preload_core:
+        from .ex_core import available_core
+
+        available_core()
+
+    with connection:
+        startup[2] = monotonic()
         ready.set()
-        reply = _guarded_search(request, resolution, stopped.is_set, on_checkpoint=publish)
-        connection.send((None, reply))
+        while True:
+            try:
+                request, resolution, deadline = connection.recv()
+                run_request(request, resolution, deadline, stopped, connection)
+            except (EOFError, OSError):
+                return
+
+
+class _ExProcess:
+    def __init__(self, python_only: bool, preload_core: bool) -> None:
+        self.launched_at = monotonic()
+        self.installation = core_installation()
+        context = get_context("spawn")
+        self.startup = context.RawArray("d", 3)
+        self.connection, child = context.Pipe()
+        self.ready = context.Event()
+        self.stopped = context.Event()
+        self.messages: SimpleQueue[tuple[float | None, SearchReply] | None] = SimpleQueue()
+        self._reader = Thread(target=self._read, name="reversi-ex-replies", daemon=True)
+        self.process = context.Process(
+            target=_ex_worker_loop, args=(child, self.ready, self.stopped, _ex_worker, python_only,
+                                          preload_core, self.startup),
+        )
+        try:
+            with child:
+                self.process.start()
+            self._reader.start()
+        except BaseException:
+            self.close()
+            raise
+
+    def _read(self) -> None:
+        try:
+            while True:
+                self.messages.put(self.connection.recv())
+        except (EOFError, OSError):
+            self.messages.put(None)
+
+    def close(self) -> None:
+        self.connection.close()
+        if self.process.pid is not None:
+            self.process.join(0.02)
+            if self.process.is_alive():
+                self.process.kill()
+                self.process.join()
+        self.process.close()
+        if self._reader.ident is not None:
+            self._reader.join(0.05)
 
 
 @dataclass(slots=True)
@@ -221,6 +359,8 @@ class _Job:
     discard: bool = False
     checkpoint_cutoff: float | None = None
     needs_native_ready: bool = False
+    submitted_at: float = field(default_factory=monotonic)
+    phase: str = "queued"
 
 
 class SearchRuntime:
@@ -229,6 +369,17 @@ class SearchRuntime:
     def __init__(self, *, bridge_path: Path | None = None) -> None:
         self._bridge_path = bridge_path
         self._native = native.NativeBridge(bridge_path)
+        self._ex_process: _ExProcess | None = None
+        self._ex_python_only = False
+        self._ex_crashes = 0
+        self._ex_retry_at = 0.0
+        self._crashed_installation: CoreInstallation | None = None
+        self._reconnect_ex = Event()
+        self._ex_warm_profile: EngineProfile | None = None
+        self._return_cost: dict[tuple[bool, CandidateRange], float] = {}
+        self.ex_startup_ms: tuple[float, float, float, float] | None = None
+        self._failed_ex_installation: CoreInstallation | None = None
+        self._ex_identity: tuple[CoreInstallation, str, str, str] | None = None
         self._condition = Condition()
         self._pending: dict[str, _Job] = {}
         self._replies: dict[str, SearchReply] = {}
@@ -282,6 +433,49 @@ class SearchRuntime:
     def native_asset_id(self, profile: EngineProfile) -> str | None:
         """Return a verified asset ID only while the installed resources still match."""
         return self._native.asset_id(profile) if profile.engine_id is EngineId.EGAROUCID else None
+
+    def matches_ex_search(self, result: EngineResult) -> bool:
+        """Verify native estimates against a worker that actually loaded this installation."""
+        identity = self._ex_identity
+        return (not self._ex_python_only and identity is not None
+                and identity == (core_installation(), result.backend, result.search_policy, result.search_revision))
+
+    def egaroucid_search(self) -> tuple[str, str | None] | None:
+        return self._native.verified_search
+
+    def ex_fallback_only(self) -> bool:
+        """Whether this runtime can safely reuse a Python v6 fallback estimate."""
+        installation = core_installation()
+        return (not installation or self._failed_ex_installation == installation
+                or (self._ex_python_only and self._crashed_installation == installation
+                    and (self._ex_crashes >= 2 or monotonic() < self._ex_retry_at)))
+
+    def prewarm_ex(self, profile: EngineProfile) -> None:
+        """Prepare once while a human owns the board; the supervisor owns the process."""
+        with self._condition:
+            if not self._closed and self._ex_process is None:
+                self._ex_warm_profile = profile
+                self._condition.notify()
+
+    def ex_preparing(self, request: SearchRequest | None) -> bool:
+        if request is None or request.profile.engine_id is not EngineId.EX:
+            return False
+        with self._condition:
+            job = self._active
+            if job is not None and job.request == request:
+                return job.phase in ("preparing", "reconnecting")
+            return request.job_id in self._pending and (
+                self._ex_process is None or not self._ex_process.ready.is_set()
+            )
+
+    def reconnect_ex(self) -> None:
+        """Allow one fresh native attempt after an explicit request from the user."""
+        with self._condition:
+            if not self._ex_python_only and self._failed_ex_installation is None:
+                return
+            self._ex_crashes = 0
+            self._ex_retry_at = 0.
+            self._reconnect_ex.set()
 
     @staticmethod
     def _owner(request: SearchRequest) -> tuple[SearchKind, str]:
@@ -424,10 +618,14 @@ class SearchRuntime:
         try:
             self._service()
         finally:
-            self._native.close()
+            try:
+                self._close_ex()
+            finally:
+                self._native.close()
 
     def _service(self) -> None:
         while True:
+            warm_ex = None
             with self._condition:
                 while not self._closed:
                     job = min(self._pending.values(), key=lambda entry: entry.request.kind, default=None)
@@ -457,6 +655,9 @@ class SearchRuntime:
                         self._warming = _Job(preparation)
                         break
                     # A ready higher-priority request keeps the slot until its owner claims or cancels it.
+                    if preparation is None and self._ex_warm_profile is not None:
+                        warm_ex, self._ex_warm_profile = self._ex_warm_profile, None
+                        break
                     self._condition.wait()
                 if self._closed:
                     return
@@ -464,6 +665,13 @@ class SearchRuntime:
                 self._native.close()
                 with self._condition:
                     self._releasing_native = self._prepared_only = False
+                continue
+            if warm_ex is not None:
+                try:
+                    if self._ensure_ex_ready(warm_ex, None) is not None:
+                        self._close_ex()
+                except (OSError, RuntimeError):
+                    self._close_ex()
                 continue
             if job is None:
                 self._warm_native()
@@ -544,13 +752,59 @@ class SearchRuntime:
             with self._condition:
                 self._releasing_native = self._prepared_only = False
 
-    @staticmethod
-    def _run_ex(job: _Job, resolution: TurnResolution) -> SearchReply:
-        context = get_context("spawn")
-        parent, child = context.Pipe(duplex=False)
-        ready = context.Event()
-        stopped = context.Event()
-        process = context.Process(target=_ex_worker, args=(job.request, resolution, ready, stopped, child))
+    def _close_ex(self) -> None:
+        if self._ex_process is not None:
+            process, self._ex_process = self._ex_process, None
+            process.close()
+
+    def _ensure_ex_ready(self, profile: EngineProfile, job: _Job | None) -> tuple[str, str] | None:
+        worker = self._ex_process
+        if worker is not None and worker.process.is_alive() and worker.ready.is_set():
+            return None
+        self._close_ex()
+        if job is not None:
+            job.phase = "reconnecting" if self._ex_crashes else "preparing"
+        load_core = profile.engine_version in _CORE_PROFILES
+        worker = self._ex_process = _ExProcess(self._ex_python_only, load_core)
+        startup_by = worker.launched_at + _EX_STARTUP_TIMEOUT
+        while not worker.ready.is_set():
+            if self._closed or (job is not None and job.stopped.is_set()):
+                return "cancelled", "EX preparation was cancelled."
+            if job is None:
+                with self._condition:
+                    if (self._preparations
+                            or any(p.request.profile.engine_id != EngineId.EX for p in self._pending.values())):
+                        return "preempted", "Another engine owns the search slot."
+            entered, imported, _ = worker.startup
+            phase = "core initialization" if imported else "search import" if entered else "process bootstrap"
+            remaining = startup_by - monotonic()
+            alive = worker.process.is_alive()
+            if not alive or remaining <= 0:
+                if load_core and imported and not self._ex_python_only:
+                    self._record_ex_crash()
+                if not alive:
+                    return "failed", f"EX worker exited during {phase} (code {worker.process.exitcode})."
+                return "startup_timeout", f"EX worker exceeded its startup limit during {phase}."
+            worker.ready.wait(min(.005, remaining))
+        entered, imported, prepared = worker.startup
+        if prepared > startup_by:
+            if load_core and imported <= startup_by and not self._ex_python_only:
+                self._record_ex_crash()
+            return "startup_timeout", "EX worker exceeded its startup limit during preparation."
+        self.ex_startup_ms = tuple(1000 * (end - start) for start, end in (
+            (worker.launched_at, entered), (entered, imported), (imported, prepared), (prepared, monotonic()),
+        ))
+        return None
+
+    def _record_ex_crash(self) -> None:
+        self._ex_identity = None
+        self._crashed_installation = core_installation()
+        self._ex_crashes += 1
+        self._ex_retry_at = monotonic() + _EX_RETRY_DELAY
+        self._ex_python_only = True
+
+    def _run_ex(self, job: _Job, resolution: TurnResolution) -> SearchReply:
+        request = job.request
         checkpoint: tuple[float, EngineResult] | None = None
 
         def interrupted_reply(status: str = "timeout") -> SearchReply:
@@ -560,63 +814,111 @@ class SearchRuntime:
             if checkpoint is not None and (cutoff is None or checkpoint[0] <= cutoff):
                 if cutoff is not None:
                     status = "partial"
-                return SearchReply(job.request, status, replace(checkpoint[1], status=status))
+                result = checkpoint[1]
+                reason = result.termination_reason
+                if result.has_unresolved_proof(request.scoring_id):
+                    reason = "cancelled" if cutoff is not None else ("worker_exit" if status == "partial" else status)
+                return SearchReply(job.request, status, replace(result, status=status, termination_reason=reason))
             return SearchReply(job.request, "timeout" if cutoff is None else "cancelled")
 
-        with parent, child:
-            try:
-                started_at = monotonic()
-                startup_by = started_at + _EX_STARTUP_TIMEOUT
-                process.start()
-                child.close()
-                reap_by = None
-                cancel_by = None
-                while True:
-                    now = monotonic()
-                    if cancel_by is None and job.stopped.is_set():
-                        stopped.set()
-                        cancel_by = now + _STOP_GRACE
-                    if cancel_by is not None and now >= cancel_by:
-                        return interrupted_reply()
-                    if reap_by is None:
-                        if ready.is_set():
-                            # The engine owns its soft deadline and returns a completed iteration.
-                            reap_by = now + job.request.profile.budget_ms / 1000 + _STOP_GRACE
-                        elif now >= startup_by:
-                            return SearchReply(job.request, "startup_timeout")
-                    if reap_by is not None and now >= reap_by:
-                        return interrupted_reply()
-                    try:
-                        if not parent.poll(0.005):
-                            continue
-                        message = parent.recv()
-                    except (EOFError, OSError):
-                        message = None
-                    received_at = monotonic()
-                    if ((reap_by is not None and received_at >= reap_by)
-                            or (cancel_by is not None and received_at >= cancel_by)):
-                        return interrupted_reply()
-                    if message is None:
-                        if job.checkpoint_cutoff is not None:
-                            return interrupted_reply()
-                        if job.request.kind is SearchKind.GAME and checkpoint is not None:
-                            return interrupted_reply("partial")
-                        return SearchReply(job.request, "failed", error="EX worker exited without a reply.")
-                    completed_at, reply = message
-                    if reply.request != job.request:
-                        return SearchReply(job.request, "failed", error="EX worker returned the wrong request.")
-                    cutoff = job.checkpoint_cutoff
-                    if completed_at is None:
-                        return interrupted_reply() if cutoff is not None else reply
-                    if (reply.result is not None and reply.has_checkpoint()
-                            and started_at <= completed_at <= received_at
-                            and (cutoff is None or completed_at <= cutoff)
-                            and (checkpoint is None or completed_at > checkpoint[0])):
-                        checkpoint = completed_at, reply.result
-            finally:
-                if process.pid is not None:
-                    process.join(0.02)
-                    if process.is_alive():
-                        process.kill()
-                        process.join()
-                process.close()
+        reusable = False
+        try:
+            if request.profile.engine_version in _CORE_PROFILES:
+                installation = core_installation()
+                repaired = self._ex_python_only and self._crashed_installation != installation
+                retry = self._ex_python_only and self._ex_crashes < 2 and monotonic() >= self._ex_retry_at
+                manual = self._reconnect_ex.is_set()
+                changed = self._ex_process is not None and self._ex_process.installation != installation
+                if repaired or retry or manual or changed:
+                    self._close_ex()
+                    self._ex_identity = None
+                    if repaired or manual:
+                        self._ex_crashes = 0
+                    self._ex_python_only = False
+                    self._reconnect_ex.clear()
+                if manual or self._failed_ex_installation != installation:
+                    self._failed_ex_installation = None
+            preparation_error = self._ensure_ex_ready(request.profile, job)
+            if preparation_error:
+                status, detail = preparation_error
+                return SearchReply(request, status, error=detail)
+            worker = self._ex_process
+            assert worker is not None
+            if job.stopped.is_set():
+                reusable = True
+                return interrupted_reply()
+            worker.stopped.clear()
+            started_at = monotonic()
+            budget = request.profile.budget_ms / 1000
+            reply_by = max(job.submitted_at, worker.startup[2]) + budget
+            wide = len(request.position.stones) > 512
+            cost_key = wide, request.candidate_range
+            typical_return = .006 + (.006 if wide else 0) + (.003 if request.kind != SearchKind.GAME else 0)
+            reserve = min(budget * .065, .060, max(typical_return, self._return_cost.get(cost_key, 0)))
+            deadline = reply_by - reserve
+            if deadline <= started_at:
+                reusable = True
+                return SearchReply(request, "timeout", error="The queued EX request reached its response deadline.")
+            job.phase = "searching"
+            worker.connection.send((request, resolution, deadline))
+            # The search already has its hard deadline. Give a late IPC frame time
+            # to finish before killing a healthy process and forcing another cold start.
+            reap_by = reply_by + _STOP_GRACE
+            cancel_by = None
+            while True:
+                now = monotonic()
+                if cancel_by is None and job.stopped.is_set():
+                    worker.stopped.set()
+                    cancel_by = now + _STOP_GRACE
+                    reap_by = min(reap_by, cancel_by)
+                if now >= reap_by:
+                    return interrupted_reply()
+                try:
+                    message = worker.messages.get(timeout=min(0.005, reap_by - now))
+                except Empty:
+                    continue
+                if message is None:
+                    raise EOFError
+                completed_at, reply = message
+                received_at = monotonic()
+                if received_at >= reap_by:
+                    return interrupted_reply()
+                if reply.request != request:
+                    return SearchReply(request, "failed", error="EX worker returned the wrong request.")
+                if reply.unavailable_ex is not None:
+                    self._failed_ex_installation = reply.unavailable_ex
+                    self._ex_identity = None
+                result = reply.result
+                if (request.profile.engine_version == EX_NATIVE_VERSION and result is not None
+                        and result.backend in ("ex-native-generic-v2", "ex-native-avx2-v2")
+                        and result.search_revision is not None and result.search_policy is not None):
+                    self._ex_identity = (worker.installation, result.backend, result.search_policy, result.search_revision)
+                cutoff = job.checkpoint_cutoff
+                if completed_at is None:
+                    reusable = True
+                    if result is not None and result.backend and result.backend.startswith("ex-native-"):
+                        self._ex_crashes = 0
+                    if reply.status == "timeout" or received_at >= reply_by:
+                        cost = max(0., received_at - deadline) + .003
+                        self._return_cost[cost_key] = min(.060, max(cost, .9 * reserve))
+                    return interrupted_reply() if cutoff is not None else reply
+                if (reply.result is not None and reply.has_checkpoint()
+                        and started_at <= completed_at <= min(deadline, received_at)
+                        and (cutoff is None or completed_at <= cutoff)
+                        and (checkpoint is None or completed_at > checkpoint[0])):
+                    checkpoint = completed_at, reply.result
+        except (EOFError, OSError):
+            if job.stopped.is_set():
+                return interrupted_reply()
+            native_failed = (not self._ex_python_only
+                             and request.profile.engine_version in _CORE_PROFILES)
+            if native_failed:
+                self._record_ex_crash()
+            if (request.kind is SearchKind.GAME or native_failed) and checkpoint is not None:
+                return interrupted_reply("partial")
+            error = ("EX native worker exited without a reply. The next search will use Python."
+                     if native_failed else "EX worker exited without a reply.")
+            return SearchReply(request, "failed", error=error)
+        finally:
+            if not reusable:
+                self._close_ex()

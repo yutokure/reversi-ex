@@ -26,7 +26,7 @@ from reversi_ex.domain.modes import assemble_dungeon_position
 from reversi_ex.storage.legacy_board import parse_legacy_board
 
 
-def _ex_worker_at_stop_boundary(request, resolution, ready, stopped, connection, *, at_boundary, sent_late):
+def _ex_worker_at_stop_boundary(request, resolution, deadline, stopped, connection, *, at_boundary, sent_late):
     """Hold the last root move of depth two until the real supervisor forwards stop."""
     root_moves = len(legal_moves(resolution.position))
     play = _Search.play
@@ -43,21 +43,21 @@ def _ex_worker_at_stop_boundary(request, resolution, ready, stopped, connection,
                     raise TimeoutError("Supervisor did not forward stop.")
         return line
 
-    def publish_checkpoint(position, profile, *, cancelled, scoring_id, on_checkpoint):
+    def publish_checkpoint(position, profile, *, cancelled, scoring_id, on_checkpoint, deadline):
         def publish(completed_at, result):
             on_checkpoint(completed_at, result)
             if result.depth == 2:
                 sent_late.set()
 
         return search_ex_checkpoint(
-            position, profile, cancelled=cancelled, scoring_id=scoring_id, on_checkpoint=publish,
+            position, profile, cancelled=cancelled, scoring_id=scoring_id, on_checkpoint=publish, deadline=deadline,
         )
 
     with (
         patch.object(_Search, "play", delayed_play),
         patch("reversi_ex.ai.worker.search_ex_checkpoint", side_effect=publish_checkpoint),
     ):
-        run_ex_worker(request, resolution, ready, stopped, connection)
+        run_ex_worker(request, resolution, deadline, stopped, connection)
 
 
 def _reference_features(position, perspective):

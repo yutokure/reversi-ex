@@ -5,11 +5,11 @@ from pathlib import Path
 from re import fullmatch
 from uuid import uuid4
 
-from reversi_ex.domain import Cell, Color, Victory
+from reversi_ex.domain import Cell, Color, Coordinate, Victory
 from reversi_ex.editor import DraftState, GenerationSource
 
 from .json_files import read_json, write_json
-from .legacy_board import parse_legacy_board, serialize_legacy_board
+from .legacy_board import legacy_board_size, parse_legacy_board, serialize_legacy_board
 
 _SCHEMA_VERSION = 1
 MAX_BOARD_NAME = 80
@@ -34,13 +34,22 @@ class BoardRecord:
     state: DraftState
 
     def __post_init__(self) -> None:
-        if not _valid_id(self.record_id):
-            raise ValueError("Invalid board record ID.")
-        if (not isinstance(self.name, str) or not self.name.strip() or len(self.name) > MAX_BOARD_NAME
-                or not self.name.isprintable()):
-            raise ValueError(f"A board name must contain 1 to {MAX_BOARD_NAME} printable characters.")
+        _validate_identity(self.record_id, self.name)
         if not isinstance(self.state, DraftState):
             raise ValueError("A board record requires a draft state.")
+
+
+def _validate_identity(record_id: str, name: str) -> None:
+    if not _valid_id(record_id):
+        raise ValueError("Invalid board record ID.")
+    if (not isinstance(name, str) or not name.strip() or len(name) > MAX_BOARD_NAME or not name.isprintable()):
+        raise ValueError(f"A board name must contain 1 to {MAX_BOARD_NAME} printable characters.")
+
+
+def _check_header(value: object) -> None:
+    if (not isinstance(value, dict) or value.get("type") != "board"
+            or type(value.get("schema_version")) is not int or value["schema_version"] != _SCHEMA_VERSION):
+        raise ValueError("Unknown board document type or schema version.")
 
 
 def board_to_dict(record: BoardRecord) -> dict:
@@ -60,9 +69,7 @@ def board_to_dict(record: BoardRecord) -> dict:
 
 
 def board_from_dict(value: object) -> BoardRecord:
-    if (not isinstance(value, dict) or value.get("type") != "board"
-            or type(value.get("schema_version")) is not int or value["schema_version"] != _SCHEMA_VERSION):
-        raise ValueError("Unknown board document type or schema version.")
+    _check_header(value)
     try:
         source = value["generation"]
         generation = None
@@ -85,6 +92,15 @@ def board_from_dict(value: object) -> BoardRecord:
 class BoardListing:
     records: tuple[BoardRecord, ...]
     unreadable: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BoardSummary:
+    record_id: str
+    name: str
+    victory: Victory
+    size: Coordinate
+    saved_at_ns: int
 
 
 class BoardLibrary:
@@ -121,6 +137,24 @@ class BoardLibrary:
                 unreadable.append(path.name)
         records.sort(key=lambda record: (record.name.casefold(), record.record_id))
         return BoardListing(tuple(records), tuple(unreadable))
+
+    def summaries(self) -> tuple[tuple[BoardSummary, ...], int]:
+        """Read names and rules without allocating a draft or topology per board."""
+        summaries = []
+        unreadable = 0
+        for path in self.directory.glob("*.json"):
+            try:
+                value = read_json(path)
+                _check_header(value)
+                record_id, name = value["id"], value["name"]
+                _validate_identity(record_id, name)
+                if record_id != path.stem:
+                    raise ValueError("Board record ID disagrees with the file name.")
+                summaries.append(BoardSummary(record_id, name, Victory(value["victory"]),
+                                              legacy_board_size(value["board"]), path.stat().st_mtime_ns))
+            except (OSError, KeyError, ValueError):
+                unreadable += 1
+        return tuple(summaries), unreadable
 
     def delete(self, record_id: str) -> None:
         self._path(record_id).unlink()

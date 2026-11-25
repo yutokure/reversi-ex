@@ -1,10 +1,15 @@
 from dataclasses import replace
 from random import Random
 from unittest import TestCase
+from unittest.mock import patch
 
+from reversi_ex.ai import _learned_v4
 from reversi_ex.ai.bitboard import BitBoard, bit_indices
-from reversi_ex.ai.evaluation import Evaluation, _min_flips, stable_stones
+from reversi_ex.ai.evaluation import Evaluation, V4_FEATURE_NAMES, V4_WEIGHTS_ID, _learned_v4 as load_weights
+from reversi_ex.ai.evaluation import _min_flips, stable_stones
+from reversi_ex.ai.profiles import resolve_profile
 from reversi_ex.ai.result import EX_POINT_LIMIT
+from reversi_ex.ai.search import search_ex
 from reversi_ex.domain import Cell, Victory, apply_move, initial_position, legal_moves, resolve_turn
 from reversi_ex.domain.board import opponent
 from reversi_ex.storage.legacy_board import parse_legacy_board
@@ -174,3 +179,63 @@ class ExEvaluationTest(TestCase):
         self.assertNotEqual(
             evaluation.score(Cell.WHITE, white, black), -most.score(Cell.WHITE, white, black),
         )
+
+    def test_v4_preserves_color_mirror_and_rotation_symmetry_on_rectangular_terrain(self):
+        rows = (".WB.##B...", "BWW.##B...", "#######...", ".#####....")
+        transpose = tuple("".join(column) for column in zip(*rows))
+        for victory in Victory:
+            vectors = []
+            for grid in (rows, transpose):
+                for orient in (grid, grid[::-1]):
+                    for mirror in (False, True):
+                        transformed = tuple(row[::-1] if mirror else row for row in orient)
+                        case = parse_legacy_board("\n".join(transformed), victory=victory)
+                        eval_v4, black, white = _evaluation(case, 4)
+                        vector = eval_v4.feature_vector(Cell.BLACK, black, white)
+                        vectors.append(vector)
+                        self.assertEqual(len(vector), len(V4_FEATURE_NAMES[victory]))
+                        self.assertEqual(vector, tuple(-v for v in eval_v4.feature_vector(Cell.WHITE, white, black)))
+                        self.assertEqual(eval_v4.asset_id, V4_WEIGHTS_ID)
+                        self.assertEqual(eval_v4.scoring_id, f"ex_pt_v4_{victory.value}")
+                        self.assertLess(abs(eval_v4.score(Cell.BLACK, black, white)), EX_POINT_LIMIT)
+                        swapped = tuple(row.translate(str.maketrans("BW", "WB")) for row in transformed)
+                        colors, sw_black, sw_white = _evaluation(
+                            parse_legacy_board("\n".join(swapped), victory=victory), 4,
+                        )
+                        self.assertEqual(vector, colors.feature_vector(Cell.WHITE, sw_white, sw_black))
+            self.assertTrue(all(vector == vectors[0] for vector in vectors))
+
+    def test_v4_material_keeps_closed_regions_out_of_positional_features(self):
+        open_rows = (".WB.##....", "BWW.##....", "#######...", ".#####....")
+        closed_rows = (".WB.##B...", "BWW.##B...", "#######...", ".#####....")
+        for victory in Victory:
+            closed, closed_black, closed_white = _evaluation(
+                parse_legacy_board("\n".join(closed_rows), victory=victory), 4,
+            )
+            open_board, open_black, open_white = _evaluation(
+                parse_legacy_board("\n".join(open_rows), victory=victory), 4,
+            )
+            closed_vector = closed.feature_vector(Cell.BLACK, closed_black, closed_white)
+            open_vector = open_board.feature_vector(Cell.BLACK, open_black, open_white)
+            self.assertEqual(closed_vector[2:], open_vector[2:])
+            self.assertGreater(closed_vector[1], 0)
+            self.assertEqual(open_vector[1], 0)
+
+    def test_learned_v4_reports_verified_asset_and_a_distinct_scale(self):
+        profile = resolve_profile("ex", "very_hard")
+        self.assertNotEqual(search_ex(initial_position(), profile, fixed_depth=2).asset_id,
+                            f"sha256:{_learned_v4.SHA256}")
+        for victory in Victory:
+            position = initial_position(victory=victory)
+            learned, black, white = _evaluation(position, 5)
+            self.assertEqual(learned.score(Cell.BLACK, black, white), -learned.score(Cell.WHITE, white, black))
+            result = search_ex(position, profile, fixed_depth=2, evaluation_version=5)
+            self.assertEqual(result.asset_id, f"sha256:{_learned_v4.SHA256}")
+            self.assertEqual(result.scoring_id, f"ex_pt_v5_{victory.value}")
+
+    def test_corrupt_learned_asset_is_reported_instead_of_silently_replaced(self):
+        load_weights.cache_clear()
+        self.addCleanup(load_weights.cache_clear)
+        with patch.object(_learned_v4, "PAYLOAD", _learned_v4.PAYLOAD + b" "):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                _evaluation(initial_position(), 5)

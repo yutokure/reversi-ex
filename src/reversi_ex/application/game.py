@@ -7,7 +7,9 @@ from hashlib import blake2b
 from random import Random
 from uuid import uuid4
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId
+from reversi_ex.ai.native import NativeResult
+from reversi_ex.ai.result import CandidateRange
+from reversi_ex.ai.profiles import EX_ENGINE_VERSION, DifficultyId, EngineId
 from reversi_ex.ai.runtime import SearchKind, SearchReply, SearchRequest, SearchRuntime, capability_reason
 from reversi_ex.domain import (
     MODE_DEFINITIONS, Cell, Color, Coordinate, Mode, Position, initial_position, legal_moves, move_at, opponent,
@@ -16,7 +18,9 @@ from reversi_ex.domain import (
 from reversi_ex.generation import DungeonProvenance
 
 from .configuration import AiSeatConfig, AnalysisConfig, MatchSettings
-from .match import AiConfigurationChanged, HistoryEntry, MatchEnded, MatchEvent, MatchSession, MatchStateError, MoveApplied
+from .match import (
+    AiConfigurationChanged, HistoryEntry, MatchEnded, MatchEvent, MatchSession, MatchStateError, MoveApplied, SearchTrace,
+)
 from .rewards import ExpReward, match_reward
 
 
@@ -259,6 +263,10 @@ class GameSession:
         return self._ai_reply
 
     @property
+    def ex_preparing(self) -> bool:
+        return isinstance(self._runtime, SearchRuntime) and self._runtime.ex_preparing(self._game_request)
+
+    @property
     def analysis_reply(self) -> SearchReply | None:
         return self._analysis_reply
 
@@ -437,9 +445,9 @@ class GameSession:
         upgrades = self._upgrade_live_seats() if self._legal(coordinate) else ()
         return upgrades + self._commit_move(coordinate)
 
-    def _commit_move(self, coordinate: Coordinate) -> tuple[MatchEvent, ...]:
+    def _commit_move(self, coordinate: Coordinate, search: SearchTrace | None = None) -> tuple[MatchEvent, ...]:
         color = self.controller_color
-        events = self._match.submit_move(coordinate)
+        events = self._match.submit_move(coordinate, search=search)
         if self.settings.seat(color) is not None:
             self._decision_numbers[color] += 1
         self._invalidate()
@@ -519,7 +527,22 @@ class GameSession:
         reply, coordinate = self._pending_move
         self._pending_move = None
         if self._accepts_ai(reply) and self._legal(coordinate):
-            return self._commit_move(coordinate)
+            result = reply.result
+            search = None
+            if result is not None and result.backend is not None:
+                version = (EX_ENGINE_VERSION if result.backend == "ex-python-fallback"
+                           else reply.request.profile.engine_version)
+                scope = result.candidate_range
+                if isinstance(result, NativeResult):
+                    scope = CandidateRange.ALL_CANDIDATES if result.all_candidates else CandidateRange.BEST_MOVE
+                if result.source == "fallback":
+                    scope = None  # A legal move was found before a ranked comparison completed.
+                search = SearchTrace(
+                    version, result.backend, result.asset_id, result.search_policy, result.search_revision,
+                    source=result.source, depth=result.depth, completeness=result.completeness, candidate_range=scope,
+                    preliminary=result.preliminary if isinstance(result, NativeResult) else None,
+                )
+            return self._commit_move(coordinate, search)
         return ()
 
     def _bind_runtime(self, runtime: SearchRuntime) -> None:
@@ -527,6 +550,12 @@ class GameSession:
             self._invalidate_game_search()
             self._invalidate_analysis()
             self._runtime = runtime
+            if isinstance(runtime, SearchRuntime):
+                seats = (self.settings.black, self.settings.white)
+                for seat in seats:
+                    if seat is not None and seat.profile.engine_id is EngineId.EX:
+                        runtime.prewarm_ex(seat.profile)
+                        break
 
     def request_analysis(self, runtime: SearchRuntime) -> SearchRequest | None:
         if self._suspended or self.phase is MatchPhase.STOPPED:

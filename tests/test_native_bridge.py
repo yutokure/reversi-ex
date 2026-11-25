@@ -164,7 +164,7 @@ class NativeBridgeTest(unittest.TestCase):
 
     def assert_ready(self, probe):
         self.assertEqual(probe.receive(), {
-            "event": "ready", "protocol": 3, "engine_id": "egaroucid",
+            "event": "ready", "protocol": 3, "engine_id": "egaroucid", "search_revision": "egaroucid-bridge-r2",
             "engine_version": self.lock["upstream"]["commit"], "cpu_target": self.cpu_target,
             "levels": [1, 3, 6, 10, 18], "time_iterative": True,
         })
@@ -197,6 +197,28 @@ class NativeBridgeTest(unittest.TestCase):
             completed.append(result)
         return completed
 
+    def test_normal_preliminary_uses_pinned_one_ply_scores_on_irregular_starts(self):
+        # A pass after f4, a wipeout, a both-colours early ending, and four tied moves.
+        empty = "........"
+        cases = (
+            ([".BB.W...", "W..B....", ".WW.W..."] + [empty] * 5, {"b4": 2, "f4": -2}),
+            (["BW.B...."] + [empty] * 6 + ["B......."], {"c1": 64}),
+            (["BW.B...."] + [empty] * 6 + ["B......W"], {"c1": -1}),
+            (["B.......", empty, empty, "...WB...", "...BW...", empty, empty, ".......B"],
+             {"d3": -2, "c4": -2, "f5": -2, "e6": -2}),
+        )
+        with BridgeProbe(self.bridge) as probe:
+            self.assert_ready(probe)
+            for index, (rows, expected) in enumerate(cases):
+                stages = self.search(probe, f"unusual-{index}", "".join(rows), "B", 6)
+                first, final = stages[0], stages[-1]
+                self.assertTrue(first["preliminary"] and first["all_candidates"])
+                self.assertEqual(first["score"]["bound"], "unreported")
+                self.assertEqual({(c["depth"], c["mpc_percent"]) for c in first["candidates"]}, {(1, 100)})
+                self.assertEqual({c["move"]: c["score"]["value"] for c in first["candidates"]}, expected)
+                self.assertTrue(final["all_candidates"])
+                self.assertFalse(final["preliminary"])
+
     def test_fixed_console_position_search_and_book(self):
         play = [f"play {('black', 'white')[index % 2]} {move}" for index, move in enumerate(WHITE_TRANSCRIPT)]
         replies = gtp(self.console, [
@@ -216,7 +238,15 @@ class NativeBridgeTest(unittest.TestCase):
                 self.assertEqual(set(position["legal_moves"]), set(expected.lower().split()))
             for level in (1, 3, 6, 10):
                 with self.subTest(level=level):
-                    result, comparison = self.search(probe, f"level-{level}", WHITE, "W", level)
+                    stages = self.search(probe, f"level-{level}", WHITE, "W", level)
+                    if level == 6:
+                        shallow, result, comparison = stages
+                        self.assertTrue(shallow["preliminary"])
+                        self.assertEqual((shallow["depth"], shallow["all_candidates"]), (1, True))
+                        self.assertEqual({item["move"]: item["score"]["value"] for item in shallow["candidates"]},
+                                         console_hints(self.console, [f"setboard {WHITE} W", "hint 64"], "-nobook", "-l", "1"))
+                    else:
+                        result, comparison = stages
                     self.assertEqual(result["depth"], level)
                     self.assertEqual(result["mpc_percent"], 100)
                     self.assertTrue(comparison["all_candidates"])

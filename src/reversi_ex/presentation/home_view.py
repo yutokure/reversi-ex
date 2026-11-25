@@ -8,14 +8,13 @@ from reversi_ex.domain import Mode, initial_position
 
 from . import palette
 from .board_view import board_preview
-from .widgets import dialog_panel, panel
+from .widgets import dialog_panel, distribute, panel, split_layout
 
 if TYPE_CHECKING:
     from .game import GameUI
 
 
 _STARTING_POSITION = initial_position(Mode.NORMAL)
-RECORDS_PER_PAGE = 5
 
 
 def draw_home(surface: pygame.Surface, game: "GameUI", pointer: tuple[int, int]) -> None:
@@ -23,8 +22,12 @@ def draw_home(surface: pygame.Surface, game: "GameUI", pointer: tuple[int, int])
     t = s.language
     s.begin(pointer)
     surface.fill(palette.BACKGROUND)
+    width, height = surface.get_size()
     pygame.draw.rect(surface, palette.ACCENT, (68, 79, 5, 48), border_radius=2)
     s.text(surface, t("リバーシEX", "Reversi EX"), (88, 67), size=49, bold=True)
+    bottom = height - 152
+    content = pygame.Rect(68, 144, width - 147, bottom - 174)
+    shortcuts, preview = split_layout(content, max(420, content.width * 492 // 1133), gap=61)
 
     for index, (key, label, description, action) in enumerate((
         ("home-play", t("対局する", "Play a match"),
@@ -34,28 +37,37 @@ def draw_home(surface: pygame.Surface, game: "GameUI", pointer: tuple[int, int])
         ("home-editor", t("盤面を作る", "Create a board"),
          t("石や壁を配置して、作った盤面で試遊する", "Place discs and walls, then test your board"), game.open_editor),
     )):
-        y = 173 + index * 121
-        s.button(surface, key, label, (68, y, 492, 59), action, primary=index == 0, text_size=25)
-        s.text(surface, description, (68, y + 66), size=18, color=palette.TEXT_MUTED, width=492)
+        y = 174 + index * 112
+        s.button(surface, key, label, (shortcuts.x, y, shortcuts.width, 51), action, text_size=23)
+        s.paragraph(surface, description, pygame.Rect(shortcuts.x, y + 57, shortcuts.width, 50), size=16)
 
-    panel(surface, (621, 144, 580, 474))
-    surface.blit(board_preview(_STARTING_POSITION, (548, 442)), (637, 160))
+    panel(surface, preview)
+    picture, quick = split_layout(preview.inflate(-32, -32), preview.height - 98, gap=16, vertical=True)
+    surface.blit(board_preview(_STARTING_POSITION, picture.size), picture.topleft)
+    s.button(surface, "home-quick", t("通常8×8を始める", "Quick play · standard 8×8"),
+             quick, game.start_standard_match, primary=True,
+             tooltip=t("黒を担当し、白はEX Normalです。", "Play Black against EX Normal."))
 
+    return_buttons = []
     if game.has_match:
-        s.button(surface, "home-current", t("現在の対局へ戻る", "Return to current match"),
-                 (68, 549, 238, 42), game.show_match)
+        return_buttons.append(("home-current", t("現在の対局へ", "Current match"), game.show_match))
     if game.has_saved_match:
-        s.button(surface, "home-continue", t("つづきから", "Continue saved match"),
-                 (322 if game.has_match else 68, 549, 238, 42), game.load)
+        return_buttons.append(("home-continue", t("つづきから", "Resume save"), game.load))
+    if return_buttons:
+        for bounds, (key, caption, action) in zip(
+            distribute((shortcuts.x, bottom - 106, shortcuts.width, 49), len(return_buttons)), return_buttons,
+        ):
+            s.button(surface, key, caption, bounds, action)
 
-    pygame.draw.line(surface, palette.SEPARATOR, (68, 648), (1201, 648))
-    s.button(surface, "home-records", t("棋譜と研究", "Records and studies"),
-             (68, 673, 190, 44), game.open_home_records)
-    s.button(surface, "home-help", t("遊び方", "How to play"), (270, 673, 158, 44),
+    pygame.draw.line(surface, palette.SEPARATOR, (content.left, bottom), (content.right, bottom))
+    s.button(surface, "home-records", t("ライブラリ", "Library"),
+             (68, bottom + 25, 190, 44), game.open_home_records)
+    s.button(surface, "home-help", t("遊び方", "How to play"), (270, bottom + 25, 158, 44),
              lambda: setattr(game, "home_help", True))
-    s.button(surface, "home-preferences", t("設定", "Settings"), (440, 673, 137, 44), game.open_preferences)
+    s.button(surface, "home-preferences", t("設定", "Settings"), (440, bottom + 25, 137, 44), game.open_preferences)
     if game.notice:
-        s.text(surface, game.notice, (68, 742), size=17, color=palette.NOTICE, width=1133)
+        s.paragraph(surface, game.notice, pygame.Rect(content.left, bottom + 84, content.width, 54),
+                    size=17, color=palette.NOTICE)
 
     if game.home_help:
         _draw_help(surface, game)
@@ -84,36 +96,4 @@ def _draw_help(surface: pygame.Surface, game: "GameUI") -> None:
 
 
 def _draw_records(surface: pygame.Surface, game: "GameUI") -> None:
-    s = game.skin
-    t = s.language
-    records = game.home_records
-    dialog_panel(surface, s, (226, 110, 828, 580))
-    s.text(surface, t("棋譜と研究", "Records and studies"), (257, 136), size=29, bold=True)
-    s.button(surface, "home-records-close", t("閉じる", "Close"), (905, 134, 120, 40),
-             lambda: setattr(game, "home_records", None))
-    entries = []
-    if game.has_saved_match:
-        entries.append(("current", t("保存した対局の棋譜", "Record of the saved match"),
-                        lambda: game.open_saved_record(game.save_dir / "match.json")))
-    for study in records.studies:
-        name = study.name or t("無題", "Untitled")
-        entries.append((study.document_id, t(f"研究 · {name}", f"Study · {name}"),
-                        lambda identity=study.document_id: game.open_home_study(identity)))
-    for path, saved in records.matches:
-        stamp = saved.strftime("%Y-%m-%d %H:%M:%S")
-        entries.append((path.stem, t(f"保存棋譜 · {stamp}", f"Archived match · {stamp}"),
-                        lambda path=path: game.open_saved_record(path)))
-
-    start = records.page * RECORDS_PER_PAGE
-    for index, (key, label, action) in enumerate(entries[start:start + RECORDS_PER_PAGE]):
-        s.button(surface, f"home-record-{key}", label, (257, 204 + index * 61, 768, 48), action)
-    if not entries:
-        s.text(surface, t("保存された棋譜や研究はありません。", "There are no saved matches or studies yet."),
-               (257, 204), size=20, color=palette.TEXT_MUTED)
-    if len(entries) > RECORDS_PER_PAGE:
-        s.button(surface, "home-records-prev", t("前", "Previous"), (257, 520, 120, 40),
-                 lambda: setattr(records, "page", records.page - 1), enabled=records.page > 0)
-        s.button(surface, "home-records-next", t("次", "Next"), (905, 520, 120, 40),
-                 lambda: setattr(records, "page", records.page + 1), enabled=start + RECORDS_PER_PAGE < len(entries))
-    if game.notice:
-        s.paragraph(surface, game.notice, pygame.Rect(257, 579, 768, 75), color=palette.NOTICE)
+    game.home_records.draw(surface, game)

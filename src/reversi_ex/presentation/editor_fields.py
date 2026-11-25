@@ -5,18 +5,12 @@ from dataclasses import dataclass, field
 import pygame
 
 from . import palette
-from .widgets import CANVAS_SIZE, Skin, Viewport
+from .widgets import Skin, Viewport
 
 
 def position_text_input(bounds: pygame.Rect, viewport: Viewport | None) -> None:
     if viewport is not None:
-        view = viewport.window_rect
-        bounds = pygame.Rect(
-            view.x + bounds.x * view.width // CANVAS_SIZE[0],
-            view.y + bounds.y * view.height // CANVAS_SIZE[1],
-            max(1, bounds.width * view.width // CANVAS_SIZE[0]),
-            max(1, bounds.height * view.height // CANVAS_SIZE[1]),
-        )
+        bounds = viewport.window_bounds(bounds)
     pygame.key.set_text_input_rect(bounds)
 
 
@@ -83,7 +77,8 @@ class EditorField:
 
     def draw(self, surface: pygame.Surface, skin: Skin, bounds: pygame.Rect, *, focused: bool) -> None:
         if self.label:
-            skin.text(surface, self.label, (bounds.x, bounds.y - 19), size=15, color=palette.TEXT_MUTED)
+            label_y = bounds.y - skin.font(15, False).get_height() - 3
+            skin.text(surface, self.label, (bounds.x, label_y), size=15, color=palette.TEXT_MUTED)
         pygame.draw.rect(surface, palette.CONTROL_HOVER if focused and self.selected else palette.CONTROL,
                          bounds, border_radius=6)
         pygame.draw.rect(surface, palette.ACCENT if focused else palette.EDGE, bounds,

@@ -1,7 +1,10 @@
 from dataclasses import FrozenInstanceError, replace
 import unittest
 
-from reversi_ex.ai.profiles import EX_ENGINE_VERSION, EX_PROFILE_VERSION, DifficultyId, EngineId, resolve_profile
+from reversi_ex.ai.profiles import (
+    EX_ENGINE_VERSION, EX_NATIVE_PROFILE_VERSION, EX_NATIVE_VERSION, EX_PROFILE_VERSION, DifficultyId, EngineId,
+    python_ex_profile, resolve_profile,
+)
 
 
 class EngineProfileTest(unittest.TestCase):
@@ -11,7 +14,7 @@ class EngineProfileTest(unittest.TestCase):
             (DifficultyId.EASY, 200, 2, 200, 3, False),
             (DifficultyId.NORMAL, 400, 4, 400, 6, False),
             (DifficultyId.HARD, 1200, 6, 1200, 10, False),
-            (DifficultyId.VERY_HARD, 2400, 12, 2400, 18, True),
+            (DifficultyId.VERY_HARD, 2400, None, 2400, 18, True),
             (DifficultyId.MASTER, 6000, None, 3000, None, True),
         )
         fingerprints = set()
@@ -26,7 +29,10 @@ class EngineProfileTest(unittest.TestCase):
                 )
                 self.assertEqual(ex.search_mode, "depth_capped" if depth else "time_iterative")
                 self.assertEqual((ex.book_enabled, ex.book_accuracy), (False, None))
-                self.assertEqual((ex.engine_version, ex.profile_version), (EX_ENGINE_VERSION, EX_PROFILE_VERSION))
+                upper = difficulty in (DifficultyId.VERY_HARD, DifficultyId.MASTER)
+                expected_version = ((EX_NATIVE_VERSION, EX_NATIVE_PROFILE_VERSION) if upper
+                                    else (EX_ENGINE_VERSION, EX_PROFILE_VERSION))
+                self.assertEqual((ex.engine_version, ex.profile_version), expected_version)
                 self.assertEqual(
                     (native.engine_id, native.difficulty_id, native.budget_ms, native.level),
                     (EngineId.EGAROUCID, difficulty, native_budget, level),
@@ -38,6 +44,12 @@ class EngineProfileTest(unittest.TestCase):
                 for profile in (ex, native):
                     fingerprints.add(profile.fingerprint)
         self.assertEqual(len(fingerprints), 12)
+
+    def test_historical_v3_can_keep_its_depth_limit_and_custom_budget(self):
+        native = replace(resolve_profile("ex", "very_hard"), budget_ms=2000)
+        historical = python_ex_profile(native)
+        self.assertEqual((historical.level, historical.budget_ms, historical.engine_version), (12, 2000, "ex-v3"))
+        self.assertNotEqual(native.fingerprint, historical.fingerprint)
 
     def test_fingerprint_tracks_effective_overrides_and_versions(self):
         profile = resolve_profile(EngineId.EGAROUCID, DifficultyId.MASTER)

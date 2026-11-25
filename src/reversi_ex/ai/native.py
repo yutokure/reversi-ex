@@ -27,7 +27,9 @@ _ASSET_LOCK_PATH = _NATIVE_DIR / "asset-lock.json"
 _GENERIC_EXE = "egaroucid-bridge-generic.exe"
 _AVX2_EXE = "egaroucid-bridge-avx2.exe"
 _FORCE_GENERIC = "REVERSI_EX_FORCE_GENERIC"
-_CPU_PROBE_TIMEOUT = 1.0
+# The Generic process can take several seconds to launch on a cold system.
+# Charge the probe to preparation and reserve time for the selected bridge.
+_CPU_PROBE_TIMEOUT = 6.0
 _cpu_support: dict[Path, bool] = {}
 _VERIFY_ASSETS = "--verify-assets"
 _PROTOCOL = 3
@@ -151,7 +153,7 @@ def _supports_avx2(
 def _probe_avx2(directory: Path, deadline: float | None, cancelled: Callable[[], bool] | None) -> bool:
     if deadline is None and cancelled is None:
         return _supports_avx2(directory)
-    remaining = _CPU_PROBE_TIMEOUT if deadline is None else min(_CPU_PROBE_TIMEOUT, deadline - monotonic())
+    remaining = _CPU_PROBE_TIMEOUT if deadline is None else min(_CPU_PROBE_TIMEOUT, (deadline - monotonic()) * 0.6)
     return remaining > 0 and _supports_avx2(directory, remaining, cancelled)
 
 
@@ -399,6 +401,9 @@ def _validate_ready(message: dict, profile: EngineProfile, cpu_target: str) -> N
         or message["protocol"] != _PROTOCOL
         or message.get("engine_id") != EngineId.EGAROUCID
         or message.get("cpu_target") != cpu_target
+        or ("search_revision" in message and not (
+            isinstance(message["search_revision"], str) and 0 < len(message["search_revision"]) <= 96
+        ))
         or not isinstance(levels, list)
         or any(type(level) is not int for level in levels)
         or type(message.get("time_iterative")) is not bool
@@ -594,7 +599,8 @@ def _completed_result(
         or root.move != _coord(message.get("move"))
         or (root.score, root.source, root.depth, root.mpc_percent) != (value, source, depth, mpc)
         or (bound == "exact" and any(candidate.bound != "exact" for candidate in candidates))
-        or (preliminary and (profile.level != 18 or not all_candidates or comparison != {(1, 100)}))
+        or (preliminary and (profile.level not in (6, 18) or not all_candidates or comparison != {(1, 100)}
+                             or bound == "exact" or any(candidate.bound == "exact" for candidate in candidates)))
     ):
         raise _BridgeFailure("protocol_error")
 
@@ -610,7 +616,7 @@ def _completed_result(
         value = -value
     comparison_depth, comparison_mpc = next(iter(comparison), (None, None))
     completeness = (
-        "level_18_presearch" if preliminary else "exact" if bound == "exact" else "book" if source == "book"
+        f"level_{profile.level}_presearch" if preliminary else "exact" if bound == "exact" else "book" if source == "book"
         else "time_iteration" if profile.level is None else f"level_{profile.level}"
     )
     return NativeResult(
@@ -664,6 +670,8 @@ class _Connection:
 
 @dataclass(frozen=True, slots=True)
 class _VerifiedAssets:
+    backend: str
+    search_revision: str | None
     engine_version: str
     digests: dict[str, str]
     base: _AssetStamps
@@ -710,6 +718,11 @@ class NativeBridge:
         except _BridgeFailure:
             return None
 
+    @property
+    def verified_search(self) -> tuple[str, str | None] | None:
+        verified = self._verified
+        return (verified.backend, verified.search_revision) if verified is not None else None
+
     def _observe_assets(self, connection: _Connection) -> None:
         if connection.assets is not None:
             previous = self._verified
@@ -717,7 +730,21 @@ class NativeBridge:
             if (book is None and previous is not None and previous.base == connection.base
                     and previous.digests == connection.assets):
                 book = previous.book
-            self._verified = _VerifiedAssets(connection.ready["engine_version"], connection.assets, connection.base, book)
+            self._verified = _VerifiedAssets(
+                f"egaroucid-{connection.ready['cpu_target'].lower()}", connection.ready.get("search_revision"),
+                connection.ready["engine_version"], connection.assets, connection.base, book,
+            )
+
+    def _connect(
+        self, path: Path, profile: EngineProfile, deadline: float,
+        cancelled: Callable[[], bool], timeout_status: str,
+    ) -> _Connection:
+        with ExitStack() as opening:
+            child, inbox = opening.enter_context(_bridge_process(path))
+            ready, assets, base = _initialize_bridge(child, inbox, deadline, cancelled, profile, path, timeout_status)
+            connection = _Connection(child, inbox, path, ready, assets, base)
+            self._stack.enter_context(opening.pop_all())
+        return connection
 
     def _prepare(
         self, profile: EngineProfile, deadline: float, cancelled: Callable[[], bool],
@@ -732,9 +759,17 @@ class NativeBridge:
         if connection is None:
             path = _execution_path(self._bridge_path, deadline, cancelled, timeout_status)
             check()
-            child, inbox = self._stack.enter_context(_bridge_process(path))
-            ready, assets, base = _initialize_bridge(child, inbox, deadline, cancelled, profile, path, timeout_status)
-            connection = self._connection = _Connection(child, inbox, path, ready, assets, base)
+            try:
+                connection = self._connect(path, profile, deadline, cancelled, timeout_status)
+            except _BridgeFailure as exc:
+                # Only auto-selection may retry a launch failure. Both children
+                # share the original deadline and verify the same pinned assets.
+                if (self._bridge_path is not None or path.name.lower() != _AVX2_EXE
+                        or exc.status not in ("bridge_missing", "launch_failed", "bridge_exited", "cpu_unsupported")):
+                    raise
+                check()
+                connection = self._connect(path.with_name(_GENERIC_EXE), profile, deadline, cancelled, timeout_status)
+            self._connection = connection
             self._observe_assets(connection)
         else:
             cpu_target = "AVX2" if connection.path.name.lower() == _AVX2_EXE else "Generic"
@@ -781,7 +816,8 @@ class NativeBridge:
             nonlocal latest
             current = _completed_result(message, original, position, profile, legal)
             _check_progress(latest, current)
-            latest = replace(current, asset_id=asset_id)
+            latest = replace(current, asset_id=asset_id, backend=f"egaroucid-{connection.ready['cpu_target'].lower()}",
+                             search_policy=profile.search_mode, search_revision=connection.ready.get("search_revision"))
 
         try:
             try:

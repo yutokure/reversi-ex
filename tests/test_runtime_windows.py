@@ -128,9 +128,9 @@ class WindowsRuntimeTests(unittest.TestCase):
         user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # per-monitor v2, test process only
 
     @contextmanager
-    def launch(self, *args, force_generic=False):
+    def launch(self, *args, force_generic=False, executable=None):
         source = SMOKE_TARGET == "source"
-        command = [sys.executable, "-m", "reversi_ex"] if source else [str(Path(SMOKE_TARGET).resolve(strict=True))]
+        command = [sys.executable, "-m", "reversi_ex"] if source else [str(Path(executable or SMOKE_TARGET).resolve(strict=True))]
         with tempfile.TemporaryDirectory(prefix="reversi-smoke-") as root:
             directory = Path(root, "日本語の作業場所")
             directory.mkdir()
@@ -217,11 +217,17 @@ class WindowsRuntimeTests(unittest.TestCase):
 
     def close_app(self, process, window, pids):
         owner = window_owner(window)
-        watched = {owner, *pids, *child_processes(owner)}
+        children = child_processes(owner)
+        watched = {owner, *pids, *children}
+        if hasattr(ctypes.WinDLL("ntdll"), "wine_get_version"):
+            # Wine can bootstrap its session-wide desktop as a child of the first window.
+            watched.difference_update(pid for pid, name in children.items() if name.lower() == "explorer.exe")
         post(window, 0x0010)  # WM_CLOSE
         self.assertEqual(process.wait(timeout=8), 0)
-        for pid in watched:
-            self.assertFalse(process_is_alive(pid), f"PID {pid} remained after closing the window")
+        deadline = monotonic() + 3
+        while (alive := {pid for pid in watched if process_is_alive(pid)}) and monotonic() < deadline:
+            sleep(0.025)
+        self.assertFalse(alive, f"PIDs {sorted(alive)} remained after closing the window")
 
     @staticmethod
     def key(window, code, scan):
@@ -243,6 +249,11 @@ class WindowsRuntimeTests(unittest.TestCase):
         post(window, 0x0201, 1, location)  # WM_LBUTTONDOWN
         post(window, 0x0202, 0, location)  # WM_LBUTTONUP
 
+    def click_through(self, window, *points):
+        for x, y in points:
+            self.click(window, x, y)
+            sleep(0.12)  # Allow the next screen to draw and register its new controls.
+
     def window(self, process):
         def find_window():
             # Windows venv python.exe can launch a separate CPython process.
@@ -260,13 +271,13 @@ class WindowsRuntimeTests(unittest.TestCase):
         def save_and_check():
             nonlocal next_save
             if monotonic() >= next_save:
-                self.click(window, 910, 43)
+                self.click(window, 870, 43)
                 next_save = monotonic() + 0.2
             return check()
 
         return self.wait_for(process, save_and_check, message)
 
-    def save_match(self, process, directory, window, predicate):
+    def save_match(self, process, directory, window, predicate, message="Match did not save the expected moves or mode"):
         path = directory / "ユーザーデータ" / "ReversiEX" / "match.json"
 
         def check():
@@ -276,7 +287,7 @@ class WindowsRuntimeTests(unittest.TestCase):
                 return None
             return record if predicate(record) else None
 
-        return self.save_and_wait(process, window, check, "Match did not save the expected moves or mode")
+        return self.save_and_wait(process, window, check, message)
 
     def test_close_during_work_then_relaunch_and_complete(self):
         self.exercise("spawn", close_pending=True)
@@ -295,54 +306,115 @@ class WindowsRuntimeTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("REVERSI_EX_SMOKE_GAME"), "opt-in full desktop game")
     def test_real_match_with_each_engine(self):
-        for engine in ("ex", "egaroucid"):
-            with self.subTest(engine=engine), self.launch() as (process, directory):
+        verification = {}
+        if PACKAGE_ROOT and SMOKE_TARGET != "source":
+            path = Path(PACKAGE_ROOT) / "ReversiEX" / "package-manifest.json"
+            verification = json.loads(path.read_text(encoding="utf-8")).get("ex_verification", {})
+        expected_ex = expected_egaroucid = os.environ.get("REVERSI_EX_SMOKE_NATIVE_VARIANT")
+        damaged_ex_backend = None
+        cases = [("ex", "normal", None), ("egaroucid", "very_hard", None)]
+        if verification.get("native_midgame"):
+            cases += [("ex", "very_hard", None), ("ex", "master", None)]
+        if PACKAGE_ROOT and SMOKE_TARGET != "source" and expected_egaroucid is None:
+            installed = Path(SMOKE_TARGET).parent
+            internal = installed / "_internal" / "native"
+            bridge_dir = internal / "egaroucid_bridge" / "build"
+            probe = subprocess.run([bridge_dir / "egaroucid-bridge-generic.exe", "--supports-avx2"],
+                                   cwd=bridge_dir, capture_output=True, timeout=15)
+            self.assertIn(probe.returncode, (0, 1), probe.stderr)
+            if probe.returncode == 0:
+                self.assertEqual(probe.stdout.strip(), b"egaroucid-avx2-supported")
+            auto = os.environ.get("REVERSI_EX_FORCE_GENERIC") != "1"
+            optimized = bridge_dir / "egaroucid-bridge-avx2.exe"
+            expected_egaroucid = "avx2" if auto and optimized.exists() and probe.returncode == 0 else "generic"
+            ex_dll = internal / "ex_core" / "reversi_ex_core_avx2.dll"
+            expected_ex = "avx2" if auto and ex_dll.exists() and kernel32.IsProcessorFeaturePresent(40) else "generic"
+            if verification.get("native_midgame"):
+                # Model broken native files in a private copy of the extracted bundle.
+                trial = Path(self.enterContext(tempfile.TemporaryDirectory())) / "障害テスト"
+                shutil.copytree(installed, trial, ignore=shutil.ignore_patterns("sources"))
+                trial_exe = trial / Path(SMOKE_TARGET).name
+                if expected_egaroucid == "avx2":
+                    (trial / optimized.relative_to(installed)).write_bytes(b"invalid test executable")
+                    cases.append(("egaroucid", "very_hard", trial_exe))
+                broken = ex_dll if expected_ex == "avx2" else ex_dll.with_name("reversi_ex_core.dll")
+                (trial / broken.relative_to(installed)).write_bytes(b"invalid test DLL")
+                damaged_ex_backend = "ex-native-generic-v2" if expected_ex == "avx2" else "ex-python-fallback"
+                cases.append(("ex", "very_hard", trial_exe))
+        for engine, difficulty, executable in cases:
+            with (self.subTest(engine=engine, difficulty=difficulty, executable=executable),
+                  self.launch(executable=executable) as (process, directory)):
                 window = self.window(process)
                 ui_pid = window_owner(window)
-                self.click(window, 300, 200)  # Play from home
+                setup = [(300, 200)]  # Play from home
+                if difficulty != "normal":
+                    setup.append((794, 505))  # White profile
+                    if engine == "egaroucid":
+                        setup.append((792, 218))  # Egaroucid, official book enabled
+                    setup.extend(((843 if difficulty == "master" else 641, 318), (822, 650)))
+                self.click_through(window, *setup, (930, 662))  # Start
+                record = self.save_match(process, directory, window, lambda item: item["mode"] == "normal",
+                                         "The New match dialog did not start and save a regular match")
+                profile = record["initial_settings"]["white"]
+                self.assertEqual((profile["engine_id"], profile["difficulty_id"]), (engine, difficulty), profile)
                 if engine == "egaroucid":
-                    self.click(window, 770, 505)  # White profile
-                    self.click(window, 760, 296)  # Egaroucid
-                    self.click(window, 634, 405)  # Very Hard, official book enabled
-                    self.click(window, 780, 634)  # Use profile
-                self.click(window, 930, 662)  # Start
-                self.save_match(process, directory, window, lambda item: item["mode"] == "normal")
+                    self.assertTrue(profile["book_enabled"])
+                elif verification:
+                    self.assertEqual(profile["fingerprint"], verification["profiles"][difficulty])
+                started = monotonic()
                 self.key(window, 0x4C, 0x26)  # L, focus first legal move
                 self.key(window, 0x0D, 0x1C)  # Return, play black
                 children = {}
+                first_bridge = None
 
-                def has_reply(item):
+                def find_moves(item):
+                    nonlocal first_bridge
                     children.update(child_processes(ui_pid))
-                    return len([event for event in item["events"] if event["type"] == "move"]) >= 2
+                    if first_bridge is None and any(name.startswith("egaroucid-bridge-") for name in children.values()):
+                        first_bridge = monotonic() - started
+                    return [(event["color"], event["move"]["coordinate"])
+                            for event in item["events"] if event["type"] == "move"]
 
-                record = self.save_match(process, directory, window, has_reply)
-                profile = record["initial_settings"]["white"]
-                self.assertEqual(profile["engine_id"], engine)
+                first = self.save_match(process, directory, window, find_moves,
+                                        "The first human move could not be saved")
+                first_saved = monotonic() - started
+                self.assertEqual(find_moves(first)[0][0], "black")
+                record = self.save_match(process, directory, window, lambda item: len(find_moves(item)) >= 2,
+                                         f"No {engine} {difficulty} reply after a saved human move")
+                reply_saved = monotonic() - started
+                trace = next(event.get("search", {}) for event in record["events"]
+                             if event["type"] == "move" and event["color"] == "white")
                 if engine == "egaroucid":
-                    self.assertEqual(profile["difficulty_id"], "very_hard")
-                    self.assertTrue(profile["book_enabled"])
-                    self.assertTrue(any(name.startswith("egaroucid-bridge-") for name in children.values()), children)
-                    if variant := os.environ.get("REVERSI_EX_SMOKE_NATIVE_VARIANT"):
-                        self.assertIn(f"egaroucid-bridge-{variant}.exe", children.values())
-                elif PACKAGE_ROOT:
-                    path = Path(PACKAGE_ROOT) / "ReversiEX" / "package-manifest.json"
-                    verification = json.loads(path.read_text(encoding="utf-8")).get("ex_verification")
-                    if verification is not None:
-                        self.assertEqual(profile["engine_version"], verification["engine_version"])
-                        self.assertEqual(profile["profile_version"], verification["profile_version"])
-                        self.assertEqual(profile["fingerprint"], verification["profiles"][profile["difficulty_id"]])
-                moves = [(event["color"], event["move"]["coordinate"]) for event in record["events"][:2]]
-                self.assertEqual([color for color, _ in moves], ["black", "white"])
+                    self.assertIsNotNone(first_bridge, children)
+                    variant = "generic" if executable is not None else expected_egaroucid
+                    self.assertIn(trace["backend"], ("egaroucid-generic", "egaroucid-avx2"))
+                    if variant:
+                        self.assertEqual(trace["backend"], f"egaroucid-{variant}")
+                elif difficulty != "normal":
+                    if executable is not None and damaged_ex_backend == "ex-python-fallback":
+                        self.assertEqual(trace["backend"], damaged_ex_backend)
+                        self.assertEqual(trace["engine_version"], "ex-v3")
+                        self.assertEqual(trace["asset_id"], "ex-v3-geometry-1")
+                    else:
+                        self.assertEqual(trace["engine_version"], profile["engine_version"])
+                        self.assertEqual(trace["asset_id"], verification["native_midgame"]["asset_id"])
+                        self.assertRegex(trace["backend"], r"^ex-native-(generic|avx2)-v2$")
+                        if executable is not None:
+                            self.assertEqual(trace["backend"], damaged_ex_backend)
+                        elif expected_ex:
+                            self.assertEqual(trace["backend"], f"ex-native-{expected_ex}-v2")
+                moves = find_moves(record)
+                self.assertEqual([color for color, _ in moves[:2]], ["black", "white"])
                 self.close_app(process, window, (*children, ui_pid))
-                print(f"Desktop match {engine}, moves {moves}, child processes {children}")
+                print(f"Desktop match {engine} {difficulty}, moves {moves}, first save {first_saved:.3f}s,"
+                      f" reply save {reply_saved:.3f}s, first bridge {first_bridge}, saved trace {trace},"
+                      f" child processes {children}")
 
     @unittest.skipUnless(os.environ.get("REVERSI_EX_SMOKE_GAME"), "opt-in full desktop game")
     def test_real_dungeon(self):
         with self.launch() as (process, directory):
             window = self.window(process)
-            self.click(window, 300, 200)
-            self.click(window, 970, 189)  # Dungeon mode
-            self.click(window, 930, 662)
+            self.click_through(window, (300, 200), (970, 189), (930, 662))  # Dungeon mode
             record = self.save_match(process, directory, window, lambda item: item["mode"] == "dungeon")
             self.assertTrue(record["dungeon_source"]["generator_id"])
             self.assertIsInstance(record["dungeon_source"]["seed"], int)
@@ -365,7 +437,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         print(f"Desktop native stop during {phase}: {children} reaped in {monotonic() - started:.3f}s")
 
     def restart_and_close_native_study(self, process, window, stopped, restarted_children):
-        self.click(window, 1128, 332)  # Analyze the position again
+        self.click(window, 1038, 337)  # Analyze the position again
         resumed = self.wait_for(process, restarted_children, "Native analysis did not restart")
         self.assertTrue(stopped.keys().isdisjoint(resumed))
         self.close_app(process, window, resumed)
@@ -412,7 +484,8 @@ class WindowsRuntimeTests(unittest.TestCase):
             self.click(window, 300, 320)  # Let the initial book lookup finish and warm the bridge.
             self.wait_for_saved_native_study(process, directory, window, lambda result: result["source"] == "book",
                                              "No saved native opening analysis")
-            self.click(window, 1149, 365)  # Skip book and run the timed MASTER search.
+            # Open the analysis profile, skip book and run the timed MASTER search.
+            self.click_through(window, (920, 337), (640, 424), (881, 663))
 
             def searching():
                 return self.native_study_children(ui_pid, variant, searching=True)
@@ -449,7 +522,54 @@ class WindowsPackageTests(unittest.TestCase):
         self.assertIn("sources/egaroucid-upstream.zip", expected)
         with zipfile.ZipFile(folder / "sources/reversi-ex.zip") as app:
             self.assertEqual(app.comment.decode("ascii"), data["app_commit"])
-            if "src/reversi_ex/ai/verification.py" in app.namelist():
+            source_files = set(app.namelist())
+            if "native/ex_core/ex_core.cpp" in source_files:
+                core = data["ex_core"]
+                self.assertEqual(core["source"], "native/ex_core/ex_core.cpp")
+                self.assertEqual(core["binary"], "native/ex_core/reversi_ex_core.dll")
+                self.assertEqual(core["compiler_target"], "x86_64-w64-mingw32")
+                self.assertIn("-march=x86-64", core["flags"])
+                self.assertEqual(core["binary_sha256"], expected[f"_internal/{core['binary']}"])
+                with app.open(core["source"]) as handle:
+                    self.assertEqual(hashlib.file_digest(handle, "sha256").hexdigest(), core["source_sha256"])
+                with (folder / "_internal" / core["binary"]).open("rb") as handle:
+                    self.assertEqual(handle.read(2), b"MZ")
+                if "native/ex_core/midgame.inl" in source_files:
+                    inputs = {
+                        name for name in source_files if name.startswith("native/ex_core/")
+                        and Path(name).suffix in {".cpp", ".cc", ".cxx", ".h", ".hpp", ".inl"}
+                    }
+                    self.assertEqual(set(core["sources"]), inputs)
+                    for name in inputs:
+                        with app.open(name) as handle:
+                            self.assertEqual(hashlib.file_digest(handle, "sha256").hexdigest(), core["sources"][name])
+                    variants = core["variants"]
+                    self.assertEqual(variants["generic"], {
+                        key: core[key] for key in ("binary", "binary_sha256", "flags")
+                    })
+                    generic_flags = core["flags"]
+                    self.assertFalse(any(flag.startswith("-mavx") for flag in generic_flags))
+                    if f"{native}/build/egaroucid-bridge-avx2.exe" in expected:
+                        self.assertEqual(set(variants), {"generic", "avx2"})
+                        optimized = variants["avx2"]
+                        self.assertEqual(optimized["flags"], [*generic_flags, "-mavx2"])
+                        self.assertEqual(optimized["binary"], "native/ex_core/reversi_ex_core_avx2.dll")
+                        self.assertEqual(expected[f"_internal/{optimized['binary']}"], optimized["binary_sha256"])
+                        with (folder / "_internal" / optimized["binary"]).open("rb") as handle:
+                            self.assertEqual(handle.read(2), b"MZ")
+                        info = data["ex_avx2_verification"]
+                        self.assertIn(info["status"], ("verified", "host_unsupported"))
+                        if info["status"] == "verified":
+                            report = info["report"]
+                            self.assertRegex(report["native_core"]["backend"], r"^ex-native-avx2-")
+                            self.assertEqual(
+                                json.dumps(report, sort_keys=True).replace("ex-native-avx2-", "ex-native-generic-"),
+                                json.dumps(data["ex_verification"], sort_keys=True),
+                            )
+                    else:
+                        self.assertEqual(set(variants), {"generic"})
+                        self.assertNotIn("ex_avx2_verification", data)
+            if "src/reversi_ex/ai/verification.py" in source_files:
                 ex = data["ex_verification"]
                 self.assertEqual(ex["engine_id"], "ex")
                 self.assertCountEqual(ex["profiles"], ("very_easy", "easy", "normal", "hard", "very_hard", "master"))
@@ -459,6 +579,29 @@ class WindowsPackageTests(unittest.TestCase):
                     "analysis": {"candidate_range": "all_candidates", "legal_count": 3, "move": [3, 4],
                                  "value_kind": "exact_disc_difference", "score": -4},
                 })
+                if "native/ex_core/ex_core.cpp" in source_files:
+                    self.assertEqual(ex["native_core"], {
+                        "backend": "ex-native-generic-v1", "score": -4, "move": [3, 4],
+                    })
+                if "native/ex_core/midgame.inl" in source_files:
+                    self.assertEqual(ex["native_midgame"], {
+                        "asset_id": "ex-v6-native-v3-1", "backend": "ex-native-generic-v2",
+                        "game": {"depth": 3, "score": 109, "candidates": 1},
+                        "analysis": {"depth": 3, "score": 109, "candidates": 4},
+                    })
+                if ("native/ex_core/ex_core.cpp" in source_files
+                        and b"rex_core_search_endgame(" in app.read("native/ex_core/ex_core.cpp")):
+                    self.assertEqual(ex["native_wdl"], {
+                        "game": {"backend": "ex-native-generic-v2", "scope": "best_move", "scores": [1]},
+                        "analysis": {"backend": "ex-native-generic-v2", "scope": "all_candidates", "scores": [1, 0, 0]},
+                    })
+                if "src/reversi_ex/ai/_learned_v4.py" in source_files:
+                    experiment = ex["experimental"]
+                    self.assertEqual(experiment["engine_version"], "ex-v5-experiment")
+                    self.assertEqual(experiment["backends"], {
+                        "game": "ex-native-generic-v1", "analysis": "ex-python",
+                    })
+                    self.assertRegex(experiment["asset_id"], r"^sha256:[0-9a-f]{64}$")
         native_build = json.loads((folder / "sources/bridge/build-manifest.json").read_text(encoding="utf-8-sig"))
         for name, digest in native_build["binaries"].items():
             packaged = f"{native}/build/{name}"

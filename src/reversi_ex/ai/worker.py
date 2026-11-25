@@ -1,4 +1,4 @@
-"""One-shot worker entry points for startup probes and EX searches."""
+"""Background startup probes and checkpoint-producing EX searches."""
 
 import json
 import os
@@ -19,13 +19,14 @@ def search_ex_checkpoint(
     position: "Position", profile: "EngineProfile", *, cancelled: Callable[[], bool],
     scoring_id: str | None = None,
     on_checkpoint: Callable[[float, "EngineResult"], None] | None = None,
+    deadline: float | None = None,
 ) -> "EngineResult":
     """Return the final EX reply and optionally publish each completed depth."""
     from .search import search_ex
 
     return search_ex(
         position, profile, cancelled=cancelled, retain_completed_on_cancel=True,
-        scoring_id=scoring_id, on_checkpoint=on_checkpoint,
+        scoring_id=scoring_id, on_checkpoint=on_checkpoint, deadline=deadline,
     )
 
 type ProbeKind = Literal["spawn", "miniracer", "generation"]
