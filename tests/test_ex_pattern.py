@@ -19,6 +19,7 @@ class ExPatternTest(unittest.TestCase):
     def setUpClass(cls):
         root = Path(__file__).resolve().parents[1]
         cls.teachers = run_path(str(root / "tools/train-ex-pattern.py"))
+        cls.ranking = run_path(str(root / "tools/research-exrr-teacher.py"))
 
     def test_positions_preserve_pattern_geometry_and_color_symmetry(self):
         position = parse_legacy_board(
@@ -99,6 +100,27 @@ class ExPatternTest(unittest.TestCase):
                 self.assertEqual(oracle(passing, monotonic() + 1), -3 * sign)
                 self.assertEqual(oracle(passing.with_turn(Cell.WHITE), monotonic() + 1), 3 * sign)
                 self.assertEqual(oracle(parse_legacy_board(terminal, victory=rule), monotonic() + 1), sign)
+
+    def test_candidate_teacher_preserves_ties_and_physical_minority_margin(self):
+        position = parse_legacy_board("W...\nBWWW\n.BBW\n..BW")
+        row = self.ranking["compare"](None, position, "end", monotonic() + 3)
+        values = {tuple(c["move"]): (c["teacher_score"], c["rank"]) for c in row["candidates"]}
+        self.assertEqual(values, {(1, 0): (-14, 2), (2, 0): (-14, 2), (3, 0): (-11, 1)})
+        minority = Position(position.topology, position.stones, position.side_to_move, Victory.LEAST)
+        row = self.ranking["compare"](None, minority, "end", monotonic() + 3)
+        for candidate in row["candidates"]:
+            self.assertEqual(candidate["teacher_score"], -candidate["root_disc_margin"])
+
+    def test_candidate_teacher_scores_forced_reply_from_original_mover(self):
+        position = parse_legacy_board(
+            "WWW#WBBBB#\nW#B#W##B.W\nWBBBBBBBBB\nWBWBWBBB##\nBBBWBWBWBW\nWBBBBWBBBB\n"
+            "###.#W#WBW\n...#BWWWWW", side_to_move=Cell.WHITE,
+        )
+        row = self.ranking["compare"](None, position, "end", monotonic() + 3)
+        best = min(row["candidates"], key=lambda c: c["rank"])
+        self.assertEqual((best["move"], best["teacher_score"], best["pass"]), ((8, 1), 3, True))
+        self.assertEqual(best["child_turn"], "BLACK")
+        self.assertEqual(row["bound"], "exact")
 
     def test_dataset_resume_rejects_mislabeled_values_or_fixture_overlap(self):
         validate = self.teachers["validate_dataset"]

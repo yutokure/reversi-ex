@@ -63,6 +63,7 @@ class SearchControls:
     native_v6: bool = False
     baseline_evaluation: int | None = None
     baseline_experiment: bool = False
+    node_controller: str | None = None
 
 
 def _candidate_profile(level, *, native_v6=False):
@@ -318,7 +319,7 @@ class PreparedNative:
 
 
 @contextmanager
-def search_limits(module, limit, *, native_v6=False, align_iterations=False):
+def search_limits(module, limit, *, native_v6=False, align_iterations=False, node_controller=None, observed=None):
     reached = False
     if limit is None and not align_iterations:
         yield lambda: reached
@@ -348,6 +349,14 @@ def search_limits(module, limit, *, native_v6=False, align_iterations=False):
             nonlocal reached
             if limit is not None:
                 kwargs["node_limit"] = limit
+                # A time-based proof forecast estimates an entirely different
+                # resource from the remaining visit count. The frozen baseline
+                # has no controller argument and only supports full iterations.
+                if node_controller == "iterations" and "endgame_mode" in kwargs:
+                    kwargs["endgame_mode"] = 0
+                if observed is not None:
+                    modes = ("iterations", "adaptive", "margin", "wdl")
+                    observed["native_node_controller"] = modes[kwargs.get("endgame_mode", 0)]
             if align_iterations:
                 # Python's fixed-depth entry searches every depth up to the cap.
                 kwargs["fixed"] = False
@@ -364,8 +373,12 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
             controls=SearchControls(), baseline_evaluator=None):
     checkpoint_ms = []
     depth = depth or controls.fixed_depth
+    default_native_nodes = (controls.node_limit is not None and side == "new" and controls.experiment is None
+                            and (evaluation_version or controls.evaluation_version) in (None, 3)
+                            and resolve_profile("ex", level).engine_version == candidate_profiles.EX_NATIVE_VERSION)
     native_candidate = level in ("very_hard", "master") and (
-        side == "new" and controls.native_v6 or side == "old" and baseline.commit == V6_BASELINE_COMMIT
+        side == "new" and (controls.native_v6 or default_native_nodes)
+        or side == "old" and baseline.commit == V6_BASELINE_COMMIT
     )
     if controls.node_limit is not None and not native_candidate:
         depth = depth or 128
@@ -392,7 +405,7 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
             metrics = module.SearchMetrics() if diagnostics or controls.node_limit is not None else None
             kwargs.update(candidate_range=purpose.value, metrics=metrics, fixed_depth=depth,
                           evaluation_version=controls.baseline_evaluation or baseline_evaluator)
-            if depth is not None:
+            if depth is not None or controls.node_limit is not None:
                 profile = replace(profile, budget_ms=FIXED_BUDGET_MS)
         elif depth is not None:
             profile = replace(profile, level=depth, budget_ms=FIXED_BUDGET_MS)
@@ -424,8 +437,10 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
 
     if budget_override is not None:
         profile = replace(profile, budget_ms=budget_override)
+    observed = {}
     with (egaroucid.cpu_check() if side == "native" else nullcontext(),
           search_limits(module, controls.node_limit, native_v6=native_candidate,
+                        node_controller=controls.node_controller, observed=observed,
                         align_iterations=native_candidate and depth is not None) as limit_reached):
         cpu_started = process_time()
         started = perf_counter()
@@ -437,6 +452,7 @@ def measure(side, level, position, baseline, egaroucid=None, *, depth=None, purp
     if peak_rss is not None and sys.platform != "darwin":
         peak_rss *= 1024
     measurement = {
+        **observed,
         "ms": elapsed_ms, "budget_ms": profile.budget_ms, "depth": result.depth, "status": result.status,
         "engine_version": profile.engine_version,
         "move": notation(applied.move) if applied is not None else None, "score": result.score,
@@ -824,6 +840,8 @@ def main():
     parser.add_argument("--level", action="append", choices=LEVELS)
     parser.add_argument("--evaluation-version", choices=(2, 3, 4, 5), type=int)
     parser.add_argument("--fixed-depth", type=int)
+    parser.add_argument("--node-controller", choices=("iterations", "product"),
+                        help="Native node-limited study: use full iterations (default) or each build's product controller.")
     parser.add_argument("--node-limit", type=int, help="Stop after this many visited EX nodes (modern baselines only).")
     parser.add_argument("--adaptive-ordering", action="store_true")
     parser.add_argument("--depth-preferred-tt", action="store_true")
@@ -871,8 +889,10 @@ def main():
         parser.error("The v6 node comparison uses completed iterative checkpoints; omit --fixed-depth.")
     if options.fixed_depth is not None and not 1 <= options.fixed_depth <= 128:
         parser.error("Fixed depth must be between 1 and 128.")
+    if options.node_controller and options.node_limit is None:
+        parser.error("--node-controller requires --node-limit.")
     if options.node_limit is not None and (
-        options.node_limit <= 0 or baseline_commit not in (V3_BASELINE_COMMIT, PR3_BASELINE_COMMIT)
+        options.node_limit <= 0 or baseline_commit not in (V3_BASELINE_COMMIT, PR3_BASELINE_COMMIT, V6_BASELINE_COMMIT)
         or options.operation not in ("quality", "performance") or options.fixed_only or options.native_exact
     ):
         parser.error("A positive node limit requires a modern performance or quality comparison.")
@@ -901,6 +921,7 @@ def main():
     controls = SearchControls(
         options.evaluation_version, experiment, options.fixed_depth, options.node_limit, options.native_v6,
         options.baseline_evaluation_version, options.baseline_experiment,
+        options.node_controller or ("iterations" if options.node_limit is not None else None),
     )
     if not 0 < options.native_setup_seconds < float("inf"):
         parser.error("Native startup watchdog must be a positive finite duration.")

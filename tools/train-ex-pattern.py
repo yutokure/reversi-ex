@@ -373,8 +373,14 @@ def collect(args):
         if state["config"] != config:
             raise ValueError("Checkpoint has different teacher, seed, fixtures or game parameters.")
         validate_dataset(state, excluded, plan)
+    if args.retry_failed:
+        state["games"] = [game for game in state["games"] if game["status"] == "complete"]
     finished = {row["game_seed"] for row in state["games"]}
     identities = excluded | {row["id"] for row in state["rows"]}
+    if args.fit_checkpoint_only:
+        if not state["rows"]:
+            raise ValueError("A populated data checkpoint is required for a partial fit.")
+        return state
     wall_deadline = monotonic() + args.seconds
     for seed, (split, rule, family) in plan.items():
         if seed in finished:
@@ -562,6 +568,10 @@ def main() -> int:
     parser.add_argument("--teacher-depth", type=int, default=3, choices=(3, 4, 5))
     parser.add_argument("--native-core", type=Path, help="Use this validated v3-compatible native teacher DLL/SO.")
     parser.add_argument("--fit-seconds", type=float, default=90, help="Fitting wall limit per invocation.")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="Reattempt games with no labels from a previous timeout or generation failure.")
+    parser.add_argument("--fit-checkpoint-only", action="store_true",
+                        help="Fit a populated checkpoint without generating more games; all splits must be present.")
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -573,6 +583,9 @@ def main() -> int:
     state = collect(args)
     if state is None:
         return 2
+    if args.retry_failed or args.fit_checkpoint_only:
+        tag = sha256(canonical_bytes(state["rows"])).hexdigest()[:16]
+        fit_checkpoint = args.checkpoint.with_name(f"{args.checkpoint.name}.{tag}.fit.json")
     try:
         models, reports = fit(state, fit_checkpoint, args.fit_seconds)
     except TimeoutError:
@@ -597,6 +610,9 @@ def main() -> int:
             "maximum_search_active_empties": 100, "exact_active_empties": 5,
         },
     }
+    if args.fit_checkpoint_only:
+        model["scheduled_games"] = sum(1 for _ in schedule(args.seed, args.games, held_out_fixtures()[1]))
+        model["attempted_games"] = len(state["games"])
     payload = canonical_bytes(model)
     # Reuse the established durable-write path instead of exposing a partial asset.
     write_json(args.output, model)
