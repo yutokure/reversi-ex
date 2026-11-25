@@ -472,6 +472,45 @@ class StudyResearchTest(unittest.TestCase):
         self.assertEqual(recreated.node_id, child.node_id + 1)
         self.assertEqual(recreated.position, fork.position)
         self.assertTrue(loaded.is_retired(fork.node_id))
+
+        # With the parent hidden, its children can only be recovered through it.
+        with self.assertRaisesRegex(ValueError, "root of a deleted branch"):
+            loaded.restore_branch(child.node_id, descendants=True)
+        loaded.restore_branch(fork.node_id, descendants=False)
+        library.save(loaded)
+        partly_restored = library.load(doc.document_id)
+        self.assertEqual(partly_restored.retired_branch_roots, (child.node_id,))
+        self.assertEqual(partly_restored.selected_node.node_id, fork.node_id)
+        self.assertIn(recreated, partly_restored.visible_branches)
+        partly_restored.restore_branch(child.node_id, descendants=False)
+        self.assertEqual(partly_restored.selected_node.annotation, "参照元の注釈")
+        self.assertEqual(tuple(partly_restored.history_line_ids), (0, fork.node_id, child.node_id))
+
+        click("branches")
+        click("deleted-branches")
+        self.assertIn(f"research-trash-{fork.node_id}", draw())
+        self.assertTrue(panel.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE), viewport))
+        self.assertEqual(doc.retired_branch_roots, (fork.node_id,))
+        click("deleted-branches")
+        buttons = draw()
+        for _ in buttons:
+            panel.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_TAB, mod=0), viewport)
+            if skin.focus == "research-restore-tree":
+                break
+        self.assertEqual(skin.focus, "research-restore-tree")
+        self.assertTrue(panel.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN), viewport))
+        self.assertEqual(doc.selected_node.node_id, fork.node_id)
+        self.assertIn(f"research-branch-{fork.node_id}", draw())
+        self.assertEqual(doc.retired_branch_roots, ())
+        click("timeline")
+        self.assertIn(f"research-graph-{child.node_id}", draw())
+        self.assertEqual({series.backend for series in panel._series}, {None, "ex-native-v6-test"})
+        click("files")
+        click("save")
+        recovered = library.load(doc.document_id)
+        self.assertEqual(recovered.nodes, doc.nodes)
+        self.assertEqual(recovered.retired_branch_roots, ())
+        self.assertEqual(load_study_analysis(panel._cache_path, recovered), (cache, native))
         saved["branches"][0]["node_id"] = child.node_id
         path.write_text(json.dumps(saved), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "branch ID"):

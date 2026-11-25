@@ -14,7 +14,9 @@ import pygame
 
 from reversi_ex.domain import Coordinate, Mode, Position, Victory
 from reversi_ex.storage.board_records import BoardLibrary
-from reversi_ex.storage.match_records import load_match_summary, match_record_path, visible_match_archives
+from reversi_ex.storage.match_records import (
+    hidden_match_archives, load_match_summary, match_record_path, restore_match_archive, visible_match_archives,
+)
 from reversi_ex.storage.study_records import StudyLibrary, StudySummary
 
 from . import palette
@@ -27,7 +29,7 @@ if TYPE_CHECKING:
     from .game import GameUI
 
 
-type Category = Literal["all", "match", "study", "board"]
+type Category = Literal["all", "match", "study", "board", "trash"]
 _MODE_LABELS = {
     Mode.NORMAL: ("通常", "Standard"),
     Mode.CORNER_WALLS: ("四隅壁", "Corner walls"),
@@ -39,6 +41,7 @@ _MODE_LABELS = {
 _RULE_LABELS = {Victory.MOST: ("多数勝利", "Most discs"), Victory.LEAST: ("少数勝利", "Fewest discs")}
 _CATEGORY_LABELS: dict[Category, tuple[str, str]] = {
     "all": ("すべて", "All"), "match": ("棋譜", "Records"), "study": ("研究", "Studies"), "board": ("盤面", "Boards"),
+    "trash": ("削除済み棋譜", "Deleted records"),
 }
 _IMMEDIATE_RECORDS = 48
 _IMMEDIATE_BYTES = 128 * 1024
@@ -55,6 +58,7 @@ class LibraryEntry:
     saved_at_ns: int
     match_path: Path | None = None
     study: StudySummary | None = None
+    size_bytes: int | None = None
 
     @property
     def identity(self) -> tuple[Category, str]:
@@ -102,6 +106,7 @@ class HomeLibrary:
         self._list_rect = pygame.Rect(0, 0, 0, 0)
         self._entries: tuple[LibraryEntry, ...] = ()
         self._matching: tuple[LibraryEntry, ...] = ()
+        self._trash_bytes = 0
         self._unreadable = 0
         self._scan: Queue[Catalog | OSError | ValueError] | None = None
         self._scan_cancelled: Event | None = None
@@ -169,17 +174,22 @@ class HomeLibrary:
         self._apply_filters()
 
     def _read_catalog(self, cancelled: Event | None = None) -> Catalog:
-        boards, unreadable = self._boards.summaries()
-        entries = [LibraryEntry("board", record.record_id, record.name, Mode.SANDBOX,
-                                record.victory, record.size, record.saved_at_ns) for record in boards]
-        if cancelled is not None and cancelled.is_set():
-            return (), unreadable
-        entries.extend(LibraryEntry("study", summary.document_id, summary.name, summary.mode,
-                                    summary.victory, summary.size, summary.saved_at_ns, study=summary)
-                       for summary in self._studies.search())
         checkpoint = self._root / "match.json"
         current_id = None
-        paths = chain((checkpoint,) if checkpoint.is_file() else (), visible_match_archives(self._root))
+        if self._category == "trash":
+            entries = []
+            unreadable = 0
+            paths = hidden_match_archives(self._root)
+        else:
+            boards, unreadable = self._boards.summaries()
+            entries = [LibraryEntry("board", record.record_id, record.name, Mode.SANDBOX,
+                                    record.victory, record.size, record.saved_at_ns) for record in boards]
+            if cancelled is not None and cancelled.is_set():
+                return (), unreadable
+            entries.extend(LibraryEntry("study", summary.document_id, summary.name, summary.mode,
+                                        summary.victory, summary.size, summary.saved_at_ns, study=summary)
+                           for summary in self._studies.search())
+            paths = chain((checkpoint,) if checkpoint.is_file() else (), visible_match_archives(self._root))
         for path in paths:
             if cancelled is not None and cancelled.is_set():
                 return (), unreadable
@@ -196,20 +206,22 @@ class HomeLibrary:
                 continue
             key = "current" if path == checkpoint else path.stem
             entries.append(LibraryEntry("match", key, summary.match_id, summary.mode, summary.victory,
-                                        summary.size, summary.saved_at_ns, match_path=path))
+                                        summary.size, summary.saved_at_ns, match_path=path, size_bytes=summary.size_bytes))
         return tuple(entries), unreadable
 
     def _apply_filters(self) -> None:
         terms = tuple(normalize("NFKC", self._query.text).casefold().split())
         matching = (
             entry for entry in self._entries
-            if (self._category == "all" or entry.kind == self._category)
+            if (self._category in ("all", "trash") or entry.kind == self._category)
             and (self._mode is None or entry.mode is self._mode)
             and (self._rule is None or entry.victory is self._rule)
             and entry.matches(terms)
         )
         order = 1 if self._oldest_first else -1
         self._matching = tuple(sorted(matching, key=lambda entry: (order * entry.saved_at_ns, entry.identity)))
+        if self._category == "trash":
+            self._trash_bytes = sum(entry.size_bytes for entry in self._matching)
         self._page = 0
         if self._selected not in self._matching:
             self._selected = None
@@ -218,6 +230,19 @@ class HomeLibrary:
     def _filter(self, name: str, value) -> None:
         setattr(self, name, value)
         self._apply_filters()
+
+    def _choose_category(self, category: Category, skin: Skin) -> None:
+        change_catalog = (category == "trash") != (self._category == "trash")
+        self._category = category
+        self._notice = ""
+        if change_catalog:
+            self._set_catalog(((), 0))
+            try:
+                self._refresh()
+            except (OSError, ValueError) as error:
+                self._notice = skin.language(f"一覧を読み込めませんでした。 {error}", f"Could not read records. {error}")
+        else:
+            self._apply_filters()
 
     def _clear_query(self) -> None:
         self._query.text = ""
@@ -327,6 +352,17 @@ class HomeLibrary:
         except (OSError, ValueError) as error:
             self._notice = str(error)
 
+    def _restore(self, entry: LibraryEntry, skin: Skin) -> None:
+        try:
+            restore_match_archive(self._root, entry.name)
+        except (ValueError, OSError) as error:
+            self._notice = str(error)
+            return
+        self._entries = tuple(item for item in self._entries if item != entry)
+        self._apply_filters()
+        skin.focus = "home-library-trash"
+        self._notice = skin.language("棋譜を復元しました。", "Match restored.")
+
     def draw(self, surface: pygame.Surface, game: "GameUI") -> None:
         skin = game.skin
         t = skin.language
@@ -342,9 +378,9 @@ class HomeLibrary:
         skin.button(surface, "home-records-close", t("閉じる", "Close"), close, game.close_home_records,
                     shortcut="Esc")
         categories, content = split_layout(content, skin.control_height(), vertical=True)
-        for (key, labels), rect in zip(_CATEGORY_LABELS.items(), distribute(categories, 4)):
+        for (key, labels), rect in zip(_CATEGORY_LABELS.items(), distribute(categories, len(_CATEGORY_LABELS))):
             skin.tab(surface, f"home-library-{key}", t(*labels), rect,
-                     lambda key=key: self._filter("_category", key), selected=self._category == key)
+                     lambda key=key: self._choose_category(key, skin), selected=self._category == key)
         search, content = split_layout(content, skin.control_height(), vertical=True)
         field, tools = split_layout(search, search.width - 410)
         self._search_rect = field
@@ -375,11 +411,16 @@ class HomeLibrary:
             notice = t(f"読めない保存データが {self._unreadable} 件あります。",
                        f"{self._unreadable} saved items could not be read.")
         skin.status(surface, notice, status)
-        board_import = self._category == "board"
-        importer_label = t("盤面の入出力", "Board files") if board_import else t("棋譜・研究の入出力", "Study files")
-        skin.button(surface, "home-library-import", importer_label, importer,
-                    lambda: game.open_library_import(board=board_import), text_size=15,
-                    tooltip=t("対応形式の読み込みと書き出し", "Import and export supported file formats"))
+        if self._category == "trash":
+            count = len(self._matching)
+            skin.text(surface, t(f"{count} 件", f"{count} records") + f" · {self._trash_bytes:,} B",
+                      importer.midright, align="midright", size=15, width=importer.width)
+        else:
+            board_import = self._category == "board"
+            importer_label = t("盤面の入出力", "Board files") if board_import else t("棋譜・研究の入出力", "Study files")
+            skin.button(surface, "home-library-import", importer_label, importer,
+                        lambda: game.open_library_import(board=board_import), text_size=15,
+                        tooltip=t("対応形式の読み込みと書き出し", "Import and export supported file formats"))
         if self._delete_requested:
             self._draw_delete(surface, game)
 
@@ -425,10 +466,14 @@ class HomeLibrary:
         for index, entry in enumerate(self._matching[start:start + per_page]):
             row = pygame.Rect(rows.x, rows.y + index * (height + 6), rows.width, height)
             preview, action = split_layout(row, row.width - 106)
+            if self._category == "trash":
+                preview = row
             label = f"{t(*_CATEGORY_LABELS[entry.kind])}  ·  {entry.label(skin)}"
             key = entry.key if entry.kind == "match" else f"{entry.kind}-{entry.key}"
             skin.button(surface, f"home-library-preview-{key}", label, preview,
                         lambda entry=entry: self._select(game, entry), selected=self._selected == entry, text_size=16)
+            if self._category == "trash":
+                continue
             action_label = (t("編集", "Edit") if entry.kind == "board" else
                             t("研究", "Study") if entry.kind == "match" else t("開く", "Open"))
             tip = t("編集画面で盤面を開きます。試遊もできます。", "Open in the editor to edit or play")
@@ -460,11 +505,17 @@ class HomeLibrary:
         width, board_height = entry.size
         mode = t(*_MODE_LABELS[entry.mode]) if entry.mode in _MODE_LABELS else "—"
         label = f"{mode} · {width}×{board_height} · {t(*_RULE_LABELS[entry.victory])}\n{entry.date}"
+        if entry.size_bytes is not None:
+            label += f" · {entry.size_bytes:,} B"
         skin.paragraph(surface, label, info, size=15)
         if self._position is not None and min(preview.size) >= 8:
             surface.blit(board_preview(self._position, preview.size), preview.topleft)
 
         buttons = []
+        if self._category == "trash":
+            skin.button(surface, "home-library-restore", t("棋譜を復元", "Restore record"), actions,
+                        lambda: self._restore(entry, skin), primary=True)
+            return
         if entry.kind == "match":
             if entry.key == "current":
                 buttons.append(("resume", t("対局を再開", "Resume"), game.resume_library_match, True))

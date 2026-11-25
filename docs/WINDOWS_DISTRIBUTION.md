@@ -158,3 +158,22 @@ GitHubのWindows候補ジョブは実行ステップが記録されず失敗し�
 3. Very Hard・Masterの対局で応手と保存・再開を確認する。Masterの3・6・10秒を切り替え、壁付き少数勝利も試す。研究では対局と独立にエンジンを切り替え、全候補、全局解析の停止・再開、PV、評価グラフを操作する。
 4. Egaroucidで新規起動直後の応手と保存、準備中／探索中の停止、再試行を確認する。同じ条件で再要求し、初回と再要求の総応答を分けて記録する。ゲームを閉じて子プロセスの終了を確認する。
 5. OS表示倍率100%と150%以上、800×500と広い画面で、日英の最大文字、キーボード、マウス、IMEを確認する。64×64の編集・試遊復帰、研究分岐と棋譜の削除確認、EXP台帳を操作する。
+
+## EXRR10 での確認
+
+候補ジョブはGeneric単体と両版入りを作成する。各ZIPを日本語パスに展開し、対局の白の応手、保存、終了時の子プロセス回収を検査する。EgaroucidについてはGenericブリッジでCPU・OSの利用可能な命令を照会し、白の着手記録の `search.backend` と照合する。AVX2が利用可能なランナーではテスト専用コピーのAVX2ブリッジとEX DLLを壊し、両エンジンの同じGUI経路でGenericの応手を確認する。Generic単体のコピーではEX DLL破損時にPython版の実バックエンド・版・資産IDを検査する。アプリの自己点検には壁付き少数勝利での明示WDLを追加した。対局は勝ちを証明した1候補、研究は勝ち1・引き分け2の全3候補を確認する。
+
+Linux x86-64で `a574304` のネイティブソースをGenericと `-mavx2` の2通りでビルドし、各共有ライブラリを製品の `--verify-ex` からロードした。CPU種別を含むバックエンド表示を正規化するとJSONがバイト単位で一致した。追加の独立解照合は `tools/verify-exrr-endgame.py --boards 32 --seed 715493` で行い、両ビルドとも64局面の256要求、320候補PVが一致した。内訳に強制パス18局面、終局6局面、引き分け4局面、同率最善7局面を含む。Windows版の結果は候補ジョブ、実DPIとIMEは実機で確認する。
+
+実機ではZIPのSHA-256、`package-manifest.json` の `app_commit`、CPU、Windows版、解像度と表示倍率を記録する。次の手順は1台につき新しい一時保存先で実行できる。PowerShellセッションで `$env:LOCALAPPDATA = Join-Path $env:TEMP ([guid]::NewGuid().ToString())` を設定し、展開したフォルダーから起動する。
+
+1. 標準8×8で白をEgaroucidにし、黒を1手打つ。応手後に保存する。PowerShellで次を実行して白の実バックエンドを読む。対応機の両版入りは `egaroucid-avx2`、Generic単体・Generic強制は `egaroucid-generic` となる。EgaroucidのAVX2版はOSのAVX2対応に加えBMI・BMI2・POPCNTなどを必要とする。
+
+   ```powershell
+   $match = Get-Content -Raw -Encoding utf8 (Join-Path $env:LOCALAPPDATA 'ReversiEX/match.json') | ConvertFrom-Json
+   $match.events | Where-Object { $_.type -eq 'move' -and $_.color -eq 'white' } | Select-Object -Last 1 -ExpandProperty search
+   ```
+
+2. Windowsの「ディスプレイ」で100%、125%、150%、200%を順に選ぶ。各倍率で起動し直し、盤面の角と中央をクリックして表示位置と入力位置を照合する。800×500、最大化、元のサイズへの復帰を試す。異なる倍率のモニターがあれば、起動中にウィンドウを移動してもう一度照合する。
+3. 英語と日本語の最大文字で、設定、研究の候補選択・PV、注釈、IMEの変換確定、ダイアログを閉じた後のTab・Enterを試す。「分岐・注釈」の削除済み分岐を子孫ごと復元し、ライブラリの削除済み棋譜も復元する。研究を保存し直して注釈・解析を確認する。対局の再開時にEXPが1回分であることを確認する。
+4. 各試行で初回／再要求の所要時間、実バックエンド、ウィンドウサイズと不一致箇所を記録する。終了後に一時保存先用のPowerShellを閉じ、表示倍率を戻す。Windowsホスト上のCI、Wine、Windows実機での表示・IME確認はそれぞれ別の結果として扱う。

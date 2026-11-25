@@ -344,8 +344,12 @@ class StudyAnalysisTest(unittest.TestCase):
         self.analysis.start_full()
         retry = self.runtime.submitted[-1]
         self.assertEqual(retry.node_id, request.node_id)
+        typed = tuple(ExCandidate(item.move, item.score, item.pv, value_kind="exact_disc_difference",
+                                  scoring_id="actual_discs", depth=1, bound="exact", completeness="exact")
+                      for item in tentative.candidates)
         exact = replace(tentative, status="complete", value_kind="exact_disc_difference", bound="exact",
-                        completeness="exact")
+                        completeness="exact", candidate_range=CandidateRange.ALL_CANDIDATES,
+                        legal_count=len(typed), candidates=typed)
         self.runtime.replies[retry.job_id] = SearchReply(retry, exact.status, exact)
         self.analysis.update()
         self.assertEqual(self.analysis.progress, (1, 3))

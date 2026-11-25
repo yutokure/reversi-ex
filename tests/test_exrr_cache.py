@@ -5,7 +5,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from reversi_ex.ai.profiles import EX_GEOMETRY_WEIGHTS, resolve_profile
-from reversi_ex.ai.result import CandidateRange
+from reversi_ex.ai.result import Candidate, CandidateRange
 from reversi_ex.ai.runtime import RULES_ID, SearchRuntime
 from reversi_ex.ai.search import search_ex
 from reversi_ex.analysis.study_analysis import NodeEvaluation, StudyAnalysis
@@ -60,6 +60,13 @@ class ExBackendCacheTest(TestCase):
                 study.document.set_analysis_config(AnalysisConfig(self.profile, scoring_id=(
                     "wdl" if scoring == "actual_discs" else "actual_discs"
                 )))
+                self.assertIsNone(study.selected_evaluation())
+                # Old saves may contain a root proof alongside untyped siblings.
+                legacy = replace(entry.result, candidate_range=None, legal_count=None,
+                                 candidates=tuple(Candidate(c.move, c.score, c.pv) for c in entry.result.candidates))
+                study.document.set_analysis_config(AnalysisConfig(self.profile, scoring_id=scoring))
+                study.clear()
+                study.restore((replace(entry, result=legacy),))
                 self.assertIsNone(study.selected_evaluation())
                 broken = replace(entry.result.candidates[-1], bound="upper")
                 bad = replace(entry, result=replace(entry.result, candidates=(*entry.result.candidates[:-1], broken)))

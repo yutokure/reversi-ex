@@ -242,6 +242,8 @@ class ResearchPanel:
         self._improvements = ()
         self._pending_import: StudyDocument | None = None
         self._pending_retirement: tuple[int, frozenset[int]] | None = None
+        self._restoration: tuple[int, frozenset[int]] | None = None
+        self._reveal_branch: int | None = None
         self._entry: _TextEntry | None = None
         self._profile_open = False
         self._viewport: Viewport | None = None
@@ -267,7 +269,7 @@ class ResearchPanel:
 
     @property
     def modal_open(self) -> bool:
-        return self._profile_open or self._pending_retirement is not None
+        return self._profile_open or self._pending_retirement is not None or self._restoration is not None
 
     def update(self) -> None:
         if self._auto_for != self._selection:
@@ -292,6 +294,7 @@ class ResearchPanel:
         self._pv_due = None
         self._profile_open = False
         self._pending_retirement = None
+        self._restoration = None
         self.analysis.stop()
         if self._entry is not None:
             self._end_text(save=False)
@@ -336,6 +339,21 @@ class ResearchPanel:
         if self._end_text(save=True):
             node_id = self.document.selected_node.node_id
             self._pending_retirement = node_id, self.document.branch_subtree(node_id)
+
+    def _inspect_deleted_branch(self, node_id: int) -> None:
+        if self._end_text(save=True):
+            self._restoration = node_id, self.document.restorable_subtree(node_id)
+
+    def _restore_branch(self, descendants: bool) -> None:
+        node_id, expected = self._restoration
+        if self.document.restorable_subtree(node_id) != expected:
+            self._restoration = None
+            raise ValueError(self._skin.language("分岐を選び直してください。", "Select the branch again."))
+        self.document.restore_branch(node_id, descendants=descendants)
+        self._restoration = None
+        self._reveal_branch = node_id
+        self.update()
+        self.notice = self._skin.language("分岐を復元しました。保存で反映します。", "Branch restored. Save to keep.")
 
     def _confirm_branch_retirement(self) -> None:
         pending, self._pending_retirement = self._pending_retirement, None
@@ -589,6 +607,8 @@ class ResearchPanel:
             self._profile_open = False
         elif self._pending_retirement is not None:
             self._pending_retirement = None
+        elif self._restoration is not None:
+            self._restoration = None
         elif self._pending_import is not None:
             self._pending_import = None
         elif self._pv_due is not None:
@@ -742,6 +762,8 @@ class ResearchPanel:
             self._draw_profile_dialog(surface, skin)
         elif self._pending_retirement is not None:
             self._draw_branch_retirement_dialog(surface, skin)
+        elif self._restoration is not None:
+            self._draw_restoration(surface, skin)
 
     def _set_tab(self, tab: str) -> None:
         if not self._end_text(save=True):
@@ -781,6 +803,72 @@ class ResearchPanel:
             self._candidate_node = node.node_id
             self._legal_candidates = legal_candidates(node.position, result) if result is not None else ()
         return result, self._legal_candidates
+
+    def draw_compact_candidates(self, surface: pygame.Surface, skin: Skin, area: pygame.Rect) -> None:
+        """Keep candidate selection and PV stepping beside the compact board."""
+        self._view_area.update(0, 0, 0, 0)
+        self._skin = skin
+        t = skin.language
+        _, candidates = self._candidate_data()
+        pending = self.analysis.current_pending
+        if not candidates:
+            label = t("解析停止", "Stop analysis") if pending else t("この局面を解析", "Analyze position")
+            width = skin.font(16, False).size(label)[0] + 2 * CONTROL_PADDING + 12
+            control, status = split_layout(area, width, gap=8)
+            skin.button(surface, "research-compact-search", label, control, self._toggle_current, text_size=16)
+            reply = self.analysis.current_reply
+            if reply is not None:
+                skin.text(surface, _reply_label(skin, reply.status, reply.error), status.midleft,
+                          size=15, color=palette.TEXT_MUTED, width=status.width, align="midleft")
+            return
+
+        rank = next((i for i, item in enumerate(candidates) if item.move == self._active_candidate), 0)
+        selected = candidates[rank]
+        shown = list(enumerate(candidates[:3], 1))
+        if rank >= len(shown):
+            shown[-1] = rank + 1, selected
+        line = selected.pv or (selected.move,)
+        step = self.document.preview_progress[0] if selected.move == self._active_candidate else 0
+        count = len(line)
+        heading = t("候補手", "Candidates")
+        label, buttons = split_layout(area, skin.font(16, True).size(heading)[0] + 4, gap=6)
+        skin.text(surface, heading, label.midleft, size=16, bold=True, align="midleft", width=label.width)
+        choices = [
+            (f"compact-{item.move}", f"{rank}  {square_name(item.move)}",
+             lambda item=item: self._run(lambda: self._select_compact_candidate(item)))
+            for rank, item in shown
+        ]
+        choices.extend((
+            ("compact-back", "‹ PV", lambda: self._compact_pv_step(line, step, False), step > 0),
+            ("compact-next", "PV ›", lambda: self._run(lambda: self._compact_pv_step(line, step, True)), step < count),
+        ))
+        if pending:
+            choices.append(("compact-search", t("停止", "Stop"), self._toggle_current))
+        self._button_row(surface, skin, buttons, choices, selected=f"compact-{self._active_candidate}", text_size=16)
+
+        # When the PV reaches an endpoint, leave keyboard focus on the return direction.
+        if skin.focus == "research-compact-next" and count and step == count:
+            skin.focus = "research-compact-back"
+        elif skin.focus == "research-compact-back" and step == 0:
+            skin.focus = "research-compact-next"
+        elif skin.focus == "research-compact-search" and not pending:
+            skin.focus = f"research-compact-{candidates[0].move}"
+
+    def _compact_pv_step(self, line: tuple[Coordinate, ...], step: int, forward: bool) -> None:
+        self._pv_due = None
+        if not forward:
+            self.document.retreat_preview()
+        elif self._pv_line != line:
+            self._load_pv(line)
+            if step == 1:
+                self.document.advance_preview()
+        else:
+            self.document.advance_preview()
+
+    def _select_compact_candidate(self, candidate: Candidate) -> None:
+        self._pv_due = None
+        self._load_pv(candidate.pv or (candidate.move,))
+        self.notice = ""
 
     def candidate_markers(self) -> tuple[tuple[Coordinate, int], ...]:
         if not self._rank_overlay or self.document.preview_position is not None:
@@ -1276,9 +1364,16 @@ class ResearchPanel:
         self._draw_annotation(surface, skin, _take_row(area, 30))
         opening = _take_row(area, 54)
         self._draw_openings(surface, skin, opening, 0)
-        if self.document.can_retire_branch(self.document.selected_node.node_id):
+        can_retire = self.document.can_retire_branch(self.document.selected_node.node_id)
+        roots = self.document.retired_branch_roots
+        if roots or can_retire:
             actions = _take_row(area, skin.control_height(13, min_height=30))
-            skin.button(surface, "research-delete-branch", t("選択した分岐を削除", "Delete selected branch"), actions,
+            remove, browse = split_layout(actions, actions.width // 2) if roots and can_retire else (actions, actions)
+        if roots:
+            skin.button(surface, "research-deleted-branches", t("削除済み分岐", "Deleted branches"), browse,
+                        lambda: self._inspect_deleted_branch(roots[0]), text_size=13)
+        if can_retire:
+            skin.button(surface, "research-delete-branch", t("分岐を削除", "Delete branch"), remove,
                         lambda: self._run(self._prepare_branch_retirement), text_size=13, danger=True)
         mainline = self.document.mainline
         mainline_numbers = {node.node_id: number for node, number in zip(mainline, move_numbers(mainline))}
@@ -1301,6 +1396,10 @@ class ResearchPanel:
         header = _take_row(area, 25)
         size = max(1, min(5, area.height // 29))
         pages = (len(branches) + size - 1) // size
+        if self._reveal_branch is not None:
+            self._branch_page = next((i // size for i, (node, _) in enumerate(branches)
+                                      if node.node_id == self._reveal_branch), 0)
+            self._reveal_branch = None
         page = min(self._branch_page, pages - 1)
         self._branch_page = page
         previous, controls = split_layout(header, 34, gap=4)
@@ -1325,6 +1424,49 @@ class ResearchPanel:
             skin.button(surface, f"research-branch-{node.node_id}", label, row,
                         lambda identity=node.node_id: self.select_node(identity), text_size=13,
                         selected=node.node_id == self.document.selected_node.node_id)
+
+    def _draw_restoration(self, surface: pygame.Surface, skin: Skin) -> None:
+        selected, subtree = self._restoration
+        roots = self.document.retired_branch_roots
+        t = skin.language
+        bounds = pygame.Rect(0, 0, min(surface.get_width() - 32, 760), min(surface.get_height() - 32, 530))
+        bounds.center = surface.get_rect().center
+        dialog_panel(surface, skin, bounds, identifier="deleted-study-branches")
+        area = bounds.inflate(-40, -32)
+        heading = _take_row(area, skin.font(22, True).get_linesize() + 6)
+        skin.text(surface, t("削除済み分岐", "Deleted branches"), heading.topleft, size=22, bold=True)
+        height = skin.control_height(15)
+        navigation = _take_row(area, height)
+        body, actions = split_layout(area, area.height - height - 8, vertical=True)
+        rows = max(1, min(5, (body.height - 2 * skin.font(15, False).get_linesize() - 20) // (height + 4)))
+        page = roots.index(selected) // rows
+        start = page * rows
+        back, count, forward = distribute(navigation, 3)
+        skin.button(surface, "research-trash-prev", t("前へ", "Previous"), back,
+                    lambda: self._inspect_deleted_branch(roots[start - rows]), enabled=page > 0, text_size=15)
+        skin.text(surface, f"{page + 1}/{(len(roots) + rows - 1) // rows}", count.center, size=15, align="center")
+        skin.button(surface, "research-trash-next", t("次へ", "Next"), forward,
+                    lambda: self._inspect_deleted_branch(roots[start + rows]), enabled=start + rows < len(roots),
+                    text_size=15)
+        for node_id in roots[start:start + rows]:
+            node = self.document.node_by_id(node_id)
+            label = f"#{node_id} {square_name(node.move)}   ←   #{node.parent_id}"
+            if node.annotation:
+                label += f"  ·  {node.annotation.splitlines()[0]}"
+            skin.button(surface, f"research-trash-{node_id}", label, _take_row(body, height),
+                        lambda node_id=node_id: self._inspect_deleted_branch(node_id),
+                        selected=selected == node_id, text_size=15)
+        n = len(subtree) - 1
+        scope = t(f"分岐 #{selected} の子孫は {n} 局面です。子孫は親の復元後に個別に選べます。",
+                  f"Branch #{selected} has {n} deleted descendants. Restore the parent to choose children individually.")
+        skin.paragraph(surface, scope, body, size=15)
+        close, single, tree = distribute(actions, 3)
+        skin.button(surface, "research-trash-close", t("閉じる", "Close"), close,
+                    lambda: setattr(self, "_restoration", None), text_size=15)
+        skin.button(surface, "research-restore-one", t("この分岐を復元", "Restore this node"), single,
+                    lambda: self._run(lambda: self._restore_branch(False)), text_size=15)
+        skin.button(surface, "research-restore-tree", t("子孫も復元", "Restore subtree"), tree,
+                    lambda: self._run(lambda: self._restore_branch(True)), enabled=bool(n), text_size=15)
 
     def _draw_branch_retirement_dialog(self, surface: pygame.Surface, skin: Skin) -> None:
         pending = self._pending_retirement

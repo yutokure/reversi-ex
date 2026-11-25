@@ -17,9 +17,9 @@ from .runtime import SearchKind, SearchRequest, SearchRuntime
 
 
 def _request(
-    runtime: SearchRuntime, position: Position, profile: EngineProfile, kind: SearchKind,
+    runtime: SearchRuntime, position: Position, profile: EngineProfile, kind: SearchKind, *, scoring_id: str | None = None,
 ) -> EngineResult:
-    request = SearchRequest(kind, "distribution", 0, 0, position, profile, 0, position.side_to_move)
+    request = SearchRequest(kind, "distribution", 0, 0, position, profile, 0, position.side_to_move, scoring_id=scoring_id)
     if not runtime.submit(request):
         raise RuntimeError(f"Could not queue EX {kind.name}.")
     deadline = monotonic() + 8
@@ -69,6 +69,7 @@ def write_ex_verification(path: Path) -> None:
     checks = {}
     backends = {}
     native_midgame = None
+    native_wdl = None
     try:
         for kind in (SearchKind.GAME, SearchKind.ANALYSIS):
             result = _verify_request(runtime, position, profile, kind)
@@ -95,6 +96,21 @@ def write_ex_verification(path: Path) -> None:
                         or len(score.candidates) != expected_count):
                     raise RuntimeError(f"Unexpected native EX middle-game result: {score!r}")
                 native_midgame[kind.name.lower()] = {"depth": 3, "score": 109, "candidates": expected_count}
+            if core.has_endgame_controller:
+                native_wdl = {}
+                for kind in (SearchKind.GAME, SearchKind.ANALYSIS):
+                    proof = _request(runtime, position, profiles[DifficultyId.VERY_HARD], kind, scoring_id="wdl")
+                    scope = CandidateRange.BEST_MOVE if kind is SearchKind.GAME else CandidateRange.ALL_CANDIDATES
+                    scores = [candidate.score for candidate in proof.candidates]
+                    if (proof.backend != expected_backend or proof.asset_id != native_midgame["asset_id"]
+                            or proof.candidate_range != scope or proof.legal_count != 3 or proof.selective
+                            or proof.status != "complete" or proof.bound != "exact" or proof.completeness != "exact"
+                            or proof.scoring_id != "wdl" or proof.value_kind != "win_draw_loss" or proof.score != 1
+                            or scores != ([1] if kind is SearchKind.GAME else [1, 0, 0])
+                            or proof.candidates[0].move != (3, 4)
+                            or any(c.bound != "exact" or c.completeness != "exact" for c in proof.candidates)):
+                        raise RuntimeError(f"Unexpected native EX WDL proof: {proof!r}")
+                    native_wdl[kind.name.lower()] = {"backend": proof.backend, "scope": scope, "scores": scores}
     finally:
         runtime.close()
         if not runtime.wait_closed(4):
@@ -108,4 +124,5 @@ def write_ex_verification(path: Path) -> None:
         "experimental": {"engine_version": experimental.engine_version, "asset_id": asset_id, "backends": backends},
         "native_core": native,
         "native_midgame": native_midgame,
+        "native_wdl": native_wdl,
     })

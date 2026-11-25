@@ -204,6 +204,56 @@ class BoardDrawingTests(unittest.TestCase):
         shaded.assert_not_called()
         self.assertEqual(self.surface.get_at(camera.geometry.bounds(square).center), pygame.Color("#111923"))
 
+    def test_cached_overview_matches_full_render_through_animation_and_view_changes(self):
+        rows = [[Cell.BLACK if (x + y) % 4 else Cell.WHITE for x in range(64)] for y in range(64)]
+        rows[30][30:33] = [Cell.EMPTY, Cell.WHITE, Cell.BLACK]
+        rows[29][29] = Cell.WALL
+        rows[31][29] = Cell.EMPTY
+        initial = Position.from_rows(rows)
+        moved, move = apply_move(initial, (30, 30))
+        animation = MoveAnimation(MoveApplied("render", 1, Cell.BLACK, move), 0)
+        camera = BoardCamera(pygame.Rect(35, 40, 540, 360), initial.topology)
+
+        def full(surface, geometry, position, cells, legal, last, focus, hover, anim, now):
+            board_view.draw_grid(surface, geometry, cells)
+            squares = ((x, y) for y in range(cells.top, cells.bottom) for x in range(cells.left, cells.right))
+            board_view._draw_pieces(surface, geometry, position, squares, legal, last, focus, hover, anim, now)
+
+        for zoom in (0, 2):
+            camera.zoom(camera.geometry.rect.center, zoom)
+            camera.pan((11, -7))
+            for frame in (None, 0, 110, 200, 350):
+                position = initial if frame is None else moved
+                legal = frozenset({(30, 30), (29, 31)}) if frame is None else frozenset({(29, 31)})
+                geometry = camera.geometry
+                options = dict(last=None if frame is None else (30, 30), animation=None if frame is None else animation,
+                               now_ms=frame or 0, legal=legal, focus=(30, 30),
+                               pointer=geometry.bounds((29, 31) if frame == 200 else (30, 30)).center)
+                expected = self.surface.copy()
+                actual = self.surface.copy()
+                for image in (expected, actual):
+                    image.set_clip((40, 30, 470, 350))
+                with patch.object(board_view, "_draw_overview", full):
+                    draw_board(expected, self.skin, geometry, position, **options)
+                draw_board(actual, self.skin, geometry, position, **options)
+                with self.subTest(tile=geometry.tile, frame=frame):
+                    self.assertEqual(pygame.image.tobytes(actual, "RGB"), pygame.image.tobytes(expected, "RGB"))
+
+    def test_steady_dense_overview_reuses_pieces_and_updates_theme_and_markers(self):
+        position = position_of(64, 64, Cell.BLACK)
+        geometry = BoardGeometry.fit(position.topology, pygame.Rect(42, 41, 384, 384))
+        square = (22, 25)
+        draw_board(self.surface, self.skin, geometry, position, focus=square)
+        with patch.object(board_view, "draw_board_stone", wraps=board_view.draw_board_stone) as stones:
+            draw_board(self.surface, self.skin, geometry, position, focus=(32, 32))
+            stones.assert_not_called()
+        options = dict(last=square, pointer=(-1, -1))
+        with patch.object(palette, "LAST_MOVE", "#FF00AA"):
+            draw_board(self.surface, self.skin, geometry, position, **options)
+            self.assertEqual(self.surface.get_at(geometry.bounds(square).center), pygame.Color("#FF00AA"))
+        draw_board(self.surface, self.skin, geometry, position, **options)
+        self.assertEqual(self.surface.get_at(geometry.bounds(square).center), pygame.Color(palette.LAST_MOVE))
+
     def test_legal_last_pointer_and_keyboard_have_distinct_marks(self):
         initial = initial_position(Mode.NORMAL)
         last = legal_moves(initial)[0].coordinate

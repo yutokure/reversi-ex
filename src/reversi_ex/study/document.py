@@ -369,11 +369,26 @@ class StudyDocument:
         """IDs of the visible branch and its visible descendants."""
         if not self.can_retire_branch(node_id):
             raise ValueError(f"Study node {node_id!r} is not a visible branch.")
+        return self._subtree(node_id, retired=False)
+
+    def restorable_subtree(self, node_id: int) -> frozenset[int]:
+        """A hidden subtree can be restored once its parent is visible."""
+        node = self.node_by_id(node_id)
+        if node_id not in self._retired_nodes or node.parent_id in self._retired_nodes:
+            raise ValueError(f"Study node {node_id!r} is not the root of a deleted branch.")
+        return self._subtree(node_id, retired=True)
+
+    def _subtree(self, node_id: int, *, retired: bool) -> frozenset[int]:
         found = {node_id}
         for node in self._nodes[node_id + 1:]:
-            if node.parent_id in found and node.node_id not in self._retired_nodes:
+            if node.parent_id in found and (node.node_id in self._retired_nodes) == retired:
                 found.add(node.node_id)
         return frozenset(found)
+
+    def restore_branch(self, node_id: int, *, descendants: bool) -> StudyNode:
+        subtree = self.restorable_subtree(node_id)
+        self._retired_nodes.difference_update(subtree if descendants else (node_id,))
+        return self.select_node(node_id)
 
     def retire_branch(self, node_id: int) -> None:
         """Hide a branch subtree while preserving all IDs, positions and annotations."""

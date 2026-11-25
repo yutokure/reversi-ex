@@ -198,7 +198,7 @@ class StudyAnalysis:
                     return False
             # Modern EX records certify each candidate separately. Keep the actual
             # asset and PV metadata even when a proof survives a backend change.
-            if result.candidate_range is not None and result.completeness == "exact":
+            if result.completeness == "exact":
                 return (entry.asset_id == (result.asset_id or "builtin")
                         and _all_ex_proofs(result, node.position))
             if config.profile.engine_version == EX_NATIVE_VERSION and result.backend == "ex-python-fallback":
@@ -218,17 +218,9 @@ class StudyAnalysis:
         if config.profile.engine_id is EngineId.EX:
             if result.depth is None or result.depth <= 0 or not ex_all_candidates(node.position, result):
                 return False
-            if result.candidate_range is not None and config.scoring_id in ("wdl", "actual_discs"):
+            if config.scoring_id in ("wdl", "actual_discs") or result.completeness == "exact":
                 return _all_ex_proofs(result, node.position)
-            if config.scoring_id == "wdl":
-                return (
-                    result.score in (-1, 0, 1) and result.value_kind == "win_draw_loss"
-                    and result.bound == result.completeness == "exact"
-                )
-            return config.scoring_id != "actual_discs" or (
-                result.score is not None and result.value_kind == "exact_disc_difference"
-                and result.bound == result.completeness == "exact"
-            )
+            return True
         if not isinstance(result, NativeResult) or not result.completes_profile(config.profile):
             return False
         turn = resolve_turn(node.position)

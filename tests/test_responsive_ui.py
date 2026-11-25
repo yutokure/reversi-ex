@@ -2,13 +2,14 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
 import pygame
 
 from reversi_ex.ai.runtime import SearchRuntime
-from reversi_ex.application.configuration import MatchSettings
+from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
 from reversi_ex.application.game import GameSession
 from reversi_ex.domain import legal_moves
 from reversi_ex.presentation.editor_fields import position_text_input
@@ -80,6 +81,45 @@ class ResponsiveUITests(unittest.TestCase):
         self.key(self.game.key_for("legal_move"))
         self.key(pygame.K_RETURN)
         self.assertEqual(self.game.session.latest.sequence, 1)
+
+    def test_compact_study_analyzes_selects_and_steps_pv_with_board_visible(self):
+        self.resize((800, 500), ratio=2)
+        self.click(self.controls["study-tab"])
+        self.assertTrue(self.game.in_study)
+        self.game.skin.text_scale = 1.5
+        self.game.study.set_analysis_config(AnalysisConfig.choose("ex", "normal"))
+        self.draw()
+        self.click(self.controls["research-compact-search"])
+        deadline = monotonic() + 5
+        while self.game.research.analysis.current_pending and monotonic() < deadline:
+            self.game.research.update()
+            sleep(.01)
+        self.draw()
+        result, candidates = self.game.research._candidate_data()
+        self.assertIsNotNone(result)
+        self.assertGreaterEqual(len(candidates), 2)
+        candidate = candidates[1]
+        selected = f"research-compact-{candidate.move}"
+        original = self.game.study.selected_node.position
+        for language in ("ja", "en"):
+            self.game.skin.language_id = language
+            self.draw()
+            self.assertGreaterEqual(self.viewport.window_bounds(self.controls[selected]).height, 25)
+            self.click(self.controls[selected])
+            self.assertEqual(self.game.study.preview_progress[0], 1)
+            self.assertEqual(self.game.display.last, candidate.move)
+            self.assertFalse(self.game.info_open)
+            self.game.skin.focus = "research-compact-back"
+            self.key(pygame.K_RETURN)
+            self.assertEqual(self.game.display.position, original)
+            self.assertEqual(self.game.skin.focus, "research-compact-next")
+            self.key(pygame.K_RETURN)
+            self.assertEqual(self.game.display.last, candidate.move)
+            before = self.game.geometry
+            self.click(self.controls["show-info"])
+            self.click(self.controls["show-info"])
+            self.assertEqual(self.game.geometry, before)
+            self.assertEqual(self.game.display.last, candidate.move)
 
     def test_wide_layout_expands_board_and_uses_real_dpi_for_controls_and_ime(self):
         self.resize((1280, 800))

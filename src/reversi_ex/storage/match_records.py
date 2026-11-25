@@ -370,15 +370,17 @@ class MatchSummary:
     victory: Victory
     size: Coordinate
     saved_at_ns: int
+    size_bytes: int
 
 
 def load_match_summary(path: Path) -> MatchSummary:
     """Read library metadata without replaying a saved match."""
     data = _read_match_header(read_json(path))
     initial = _object(data.get("initial_position"))
+    stat = path.stat()
     return MatchSummary(
         _string(data.get("match_id")), Mode(data.get("mode")), Victory(initial.get("victory")),
-        legacy_board_size(_string(initial.get("board"))), path.stat().st_mtime_ns,
+        legacy_board_size(_string(initial.get("board"))), stat.st_mtime_ns, stat.st_size,
     )
 
 
@@ -393,6 +395,26 @@ def visible_match_archives(root: Path) -> tuple[Path, ...]:
     directory = root / "matches"
     hidden = {marker.stem for marker in directory.glob("*.hidden") if marker.is_file()}
     return tuple(path for path in directory.glob("*.json") if path.stem not in hidden)
+
+
+def hidden_match_archives(root: Path) -> tuple[Path, ...]:
+    return tuple(marker.with_suffix(".json") for marker in (root / "matches").glob("*.hidden") if marker.is_file())
+
+
+def restore_match_archive(root: Path, match_id: str) -> None:
+    """Restore catalog visibility without replaying the match or settling its reward."""
+    archive = match_record_path(root, match_id)
+    with _record_lock(archive):
+        if load_match_summary(archive).match_id != match_id:
+            raise ValueError("Archived match ID does not match the requested match.")
+        marker = archive.with_suffix(".hidden")
+        try:
+            removal = _read_envelope(read_json(marker), "match_library_removal")
+        except FileNotFoundError:
+            return
+        if removal.get("match_id") != match_id:
+            raise ValueError("Removal marker belongs to another match.")
+        marker.unlink()
 
 
 def hide_match_archive(root: Path, match_id: str) -> None:

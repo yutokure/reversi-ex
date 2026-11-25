@@ -19,7 +19,7 @@ permissions:
 jobs:
   candidate:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -43,6 +43,7 @@ jobs:
           git clone --filter=blob:none --no-checkout https://github.com/yutokure/yu-roguelike.git build/references/yu-roguelike
           git -C build/references/yu-roguelike checkout --detach 465c38e74a9cd9450c31bc2f9a09e75082e7ff6f
       - name: Build and verify the Windows ZIP
+        id: build
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -51,15 +52,43 @@ jobs:
           git rev-parse HEAD
           node --version
           & ./native/egaroucid_bridge/build.ps1 -UpstreamRoot $native
-          & ./tools/build-windows.ps1 -UpstreamRoot $native -GenerationRoot $generation `
-            -OutputDirectory 'dist/EXAI-日本語' -IncludeAvx2
-          $env:REVERSI_EX_WINDOWS_PACKAGE = (Resolve-Path 'dist/EXAI-日本語').Path
-          & ./.venv/Scripts/python.exe -B -m unittest discover -s tests -p 'test_runtime_windows.py'
-          if ($LASTEXITCODE -ne 0) { throw 'Windows package integrity test failed.' }
+          foreach ($variant in 'generic', 'dual') {
+            $out = "dist/EXAI-日本語-$variant"
+            & ./tools/build-windows.ps1 -UpstreamRoot $native -GenerationRoot $generation `
+              -OutputDirectory $out -IncludeAvx2:($variant -eq 'dual')
+            $env:REVERSI_EX_WINDOWS_PACKAGE = (Resolve-Path $out).Path
+            & ./.venv/Scripts/python.exe -B -m unittest discover -s tests -p test_runtime_windows.py -k WindowsPackageTests -v
+            if ($LASTEXITCODE -ne 0) { throw "Windows $variant package integrity test failed." }
+          }
+      - name: Exercise the extracted Windows application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:REVERSI_EX_SMOKE_GAME = '1'
+          $env:REVERSI_EX_SMOKE_GENERATION = '1'
+          $failed = @()
+          foreach ($variant in 'generic', 'dual') {
+            $env:REVERSI_EX_WINDOWS_PACKAGE = (Resolve-Path "dist/EXAI-日本語-$variant").Path
+            $extract = Join-Path $env:RUNNER_TEMP "実行確認-$variant"
+            Expand-Archive -LiteralPath (Join-Path $env:REVERSI_EX_WINDOWS_PACKAGE 'ReversiEX-windows-x64.zip') -DestinationPath $extract
+            $env:REVERSI_EX_SMOKE = Join-Path $extract 'ReversiEX/ReversiEX.exe'
+            & ./.venv/Scripts/python.exe -B -m unittest discover -s tests -p test_runtime_windows.py -k WindowsRuntimeTests -v
+            if ($LASTEXITCODE -ne 0) { $failed += $variant }
+          }
+          if ($failed.Count) { throw "Extracted Windows application failed desktop tests for: $($failed -join ', ')." }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with:
           name: ReversiEX-windows-x64
           path: |
-            dist/EXAI-日本語/ReversiEX-windows-x64.zip
-            dist/EXAI-日本語/SHA256SUMS.txt
+            dist/EXAI-日本語-dual/ReversiEX-windows-x64.zip
+            dist/EXAI-日本語-dual/SHA256SUMS.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          name: ReversiEX-windows-x64-generic
+          path: |
+            dist/EXAI-日本語-generic/ReversiEX-windows-x64.zip
+            dist/EXAI-日本語-generic/SHA256SUMS.txt
           if-no-files-found: error

@@ -1,5 +1,6 @@
 """Draw a shared-domain board and project screen input to its coordinates."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 from math import cos, pi
@@ -48,14 +49,18 @@ def board_preview(position: Position, size: tuple[int, int]) -> pygame.Surface:
     return image
 
 
-@lru_cache(maxsize=64)
 def board_overview(position: Position, size: tuple[int, int]) -> pygame.Surface:
     """Render the cells as pixels before scaling to a thumbnail or minimap."""
+    return _overview_pixels(position, size, tuple(OVERVIEW_COLORS[cell] for cell in Cell))
+
+
+@lru_cache(maxsize=64)
+def _overview_pixels(position: Position, size: tuple[int, int], colors: tuple[str, ...]) -> pygame.Surface:
     topology = position.topology
     pixels = pygame.Surface((topology.width, topology.height))
     for index, stone in enumerate(position.stones):
         cell = Cell.WALL if topology.wall_mask[index] else Cell(stone)
-        pixels.set_at(topology.coordinates(index), OVERVIEW_COLORS[cell])
+        pixels.set_at(topology.coordinates(index), colors[cell])
     return pygame.transform.scale(pixels, size)
 
 
@@ -196,9 +201,9 @@ def _draw_last_marker(surface: pygame.Surface, bounds: pygame.Rect) -> None:
 
 
 @lru_cache(maxsize=8)
-def _grid_image(width: int, height: int, tile: int, parity: int) -> pygame.Surface:
+def _grid_image(width: int, height: int, tile: int, parity: int, board: str, line: str) -> pygame.Surface:
     grid = pygame.Surface((width * tile, height * tile))
-    grid.fill(palette.BOARD)
+    grid.fill(board)
     for row in range(height):
         for column in range(width):
             if (row + column + parity) % 2:
@@ -206,10 +211,10 @@ def _grid_image(width: int, height: int, tile: int, parity: int) -> pygame.Surfa
     if tile > 1:
         for column in range(width):
             x = column * tile
-            pygame.draw.line(grid, palette.BOARD_LINE, (x, 0), (x, grid.height))
+            pygame.draw.line(grid, line, (x, 0), (x, grid.height))
         for row in range(height):
             y = row * tile
-            pygame.draw.line(grid, palette.BOARD_LINE, (0, y), (grid.width, y))
+            pygame.draw.line(grid, line, (0, y), (grid.width, y))
     return grid
 
 
@@ -218,15 +223,16 @@ def draw_grid(surface: pygame.Surface, geometry: BoardGeometry, cells: pygame.Re
         return
     tile = geometry.tile
     origin = geometry.bounds(cells.topleft).topleft
-    surface.blit(_grid_image(cells.width, cells.height, tile, (cells.x + cells.y) % 2), origin)
+    surface.blit(_grid_image(cells.width, cells.height, tile, (cells.x + cells.y) % 2,
+                             palette.BOARD, palette.BOARD_LINE), origin)
     if stars and tile >= MIN_INTERACTION_TILE and (geometry.topology.width, geometry.topology.height) == (8, 8):
         for column, row in ((2, 2), (6, 2), (2, 6), (6, 6)):
             pygame.draw.circle(surface, palette.BOARD_EDGE, geometry.bounds((column, row)).topleft, 3)
 
 
 @lru_cache(maxsize=256)
-def _axis_label(font: pygame.font.Font, label: str) -> pygame.Surface:
-    return font.render(label, True, palette.TEXT_MUTED)
+def _axis_label(font: pygame.font.Font, label: str, color: str) -> pygame.Surface:
+    return font.render(label, True, color)
 
 
 def _draw_coordinates(surface: pygame.Surface, skin: Skin, geometry: BoardGeometry, visible: pygame.Rect) -> None:
@@ -238,12 +244,12 @@ def _draw_coordinates(surface: pygame.Surface, skin: Skin, geometry: BoardGeomet
     for column in range(cells.left, cells.right):
         center = geometry.bounds((column, 0)).centerx
         if column % columns == 0 and visible.left <= center < visible.right:
-            label = _axis_label(font, column_name(column))
+            label = _axis_label(font, column_name(column), palette.TEXT_MUTED)
             surface.blit(label, label.get_rect(center=(center, visible.y - 15)))
     for row in range(cells.top, cells.bottom):
         center = geometry.bounds((0, row)).centery
         if row % rows == 0 and visible.top <= center < visible.bottom:
-            label = _axis_label(font, str(row + 1))
+            label = _axis_label(font, str(row + 1), palette.TEXT_MUTED)
             surface.blit(label, label.get_rect(center=(visible.x - 17, center)))
 
 
@@ -267,49 +273,94 @@ def draw_board(
         return
     surface.set_clip(clip)
     try:
-        draw_grid(surface, geometry, cells)
         hover = geometry.square_at(skin.pointer if pointer is None else pointer)
-        _draw_pieces(surface, geometry, position, cells, legal, last, focus, hover, animation, now_ms)
+        if geometry.tile < MIN_INTERACTION_TILE:
+            _draw_overview(surface, geometry, position, cells, legal, last, focus, hover, animation, now_ms)
+        else:
+            draw_grid(surface, geometry, cells)
+            squares = ((x, y) for y in range(cells.top, cells.bottom) for x in range(cells.left, cells.right))
+            _draw_pieces(surface, geometry, position, squares, legal, last, focus, hover, animation, now_ms)
         pygame.draw.rect(surface, palette.BOARD_EDGE, visible, width=1)
     finally:
         surface.set_clip(old_clip)
 
 
+@lru_cache(maxsize=3)
+def _overview_layer(
+    position: Position, tile: int, region: tuple[int, int, int, int], legal: frozenset[Coordinate],
+    last: Coordinate | None, moving: frozenset[Coordinate], colors: tuple[str, ...],
+) -> pygame.Surface:
+    """Rasterize just the visible cells. Moving pieces keep their grid underneath."""
+    cells = pygame.Rect(region)
+    image = pygame.Surface((tile * cells.width, tile * cells.height))
+    topology = position.topology
+    board = pygame.Rect(-cells.x * tile, -cells.y * tile, topology.width * tile, topology.height * tile)
+    geometry = BoardGeometry(topology, board, tile)
+    draw_grid(image, geometry, cells)
+    squares = ((x, y) for y in range(cells.top, cells.bottom) for x in range(cells.left, cells.right)
+               if (x, y) not in moving)
+    _draw_pieces(image, geometry, position, squares, legal, last, None, None, None, 0)
+    return image
+
+
+def _draw_overview(surface, geometry, position, cells, legal, last, focus, hover, animation, now_ms):
+    moving = frozenset()
+    if animation:
+        move = animation.event.move
+        moving = frozenset((*map(position.topology.coordinates, move.flipped_indices), move.coordinate))
+    colors = (palette.BOARD, palette.BOARD_LINE, palette.PANEL, palette.LEGAL_MOVE, palette.LAST_MOVE,
+              palette.BACKGROUND, OVERVIEW_COLORS[Cell.BLACK], OVERVIEW_COLORS[Cell.WHITE])
+    image = _overview_layer(position, geometry.tile, tuple(cells), legal, last, moving, colors)
+    surface.blit(image, geometry.bounds(cells.topleft))
+    # Draw changed squares in the same row-major order as the full renderer.
+    overlays = set(moving)
+    if focus is not None:
+        overlays.add(focus)
+    if hover in legal:
+        overlays.add(hover)
+    squares = (p for p in sorted(overlays, key=lambda p: (p[1], p[0])) if cells.collidepoint(p))
+    _draw_pieces(surface, geometry, position, squares, legal, last, focus, hover, animation, now_ms,
+                 cursor_only=overlays - moving)
+
+
 def _draw_pieces(
-    surface: pygame.Surface, geometry: BoardGeometry, position: Position, cells: pygame.Rect,
+    surface: pygame.Surface, geometry: BoardGeometry, position: Position, squares: Iterable[Coordinate],
     legal: frozenset[Coordinate], last: Coordinate | None, focus: Coordinate | None, hover: Coordinate | None,
-    animation: MoveAnimation | None, now_ms: int,
+    animation: MoveAnimation | None, now_ms: int, *, cursor_only: set[Coordinate] | None = None,
 ) -> None:
     tile = geometry.tile
     flipped = frozenset(animation.event.move.flipped_indices) if animation else frozenset()
     elapsed = now_ms - animation.opened_ms if animation else 0
     radius = max(1, round(tile * 0.38))
-    for y in range(cells.top, cells.bottom):
-        for x in range(cells.left, cells.right):
-            square = x, y
-            bounds = geometry.bounds(square)
-            center = bounds.center
-            cell = position.cell_at(square)
-            if cell is Cell.WALL:
-                draw_wall(surface, bounds, palette.PANEL)
-            elif cell is not Cell.EMPTY:
-                stone_radius, compression = radius, 1.0
-                if animation and position.topology.index_at(square) in flipped:
-                    flip_elapsed = elapsed - animation.placement_ms - animation.delay(square)
-                    progress = (max(0.0, min(1.0, flip_elapsed / animation.flip_ms))
-                                if animation.flip_ms else float(flip_elapsed >= 0))
-                    cell = opponent(cell) if progress < 0.5 else cell
-                    compression = max(0.08, abs(cos(pi * progress)))
-                if animation and square == animation.event.move.coordinate and elapsed < animation.placement_ms:
-                    progress = max(0.0, elapsed / animation.placement_ms)
-                    center = center[0], center[1] - round(min(8, tile // 6) * (1 - progress))
-                    stone_radius = max(1, round(radius * (1.12 - 0.12 * progress)))
-                draw_board_stone(surface, cell, tile, stone_radius, center, compression=compression)
-            elif square in legal:
-                pygame.draw.circle(surface, palette.LEGAL_MOVE,
-                                   center, max(1, min(5, tile // 6)))
-            if square == last:
-                _draw_last_marker(surface, bounds)
-            hovered = square == hover and square in legal
-            if square == focus or hovered:
-                draw_square_cursor(surface, bounds, focused=square == focus, hovered=hovered)
+    for square in squares:
+        if cursor_only and square in cursor_only:
+            draw_square_cursor(surface, geometry.bounds(square), focused=square == focus,
+                               hovered=square == hover and square in legal)
+            continue
+        bounds = geometry.bounds(square)
+        center = bounds.center
+        index = square[1] * geometry.topology.width + square[0]
+        cell = Cell.WALL if position.topology.wall_mask[index] else Cell(position.stones[index])
+        if cell is Cell.WALL:
+            draw_wall(surface, bounds, palette.PANEL)
+        elif cell is not Cell.EMPTY:
+            stone_radius, compression = radius, 1.0
+            if animation and index in flipped:
+                flip_elapsed = elapsed - animation.placement_ms - animation.delay(square)
+                progress = (max(0.0, min(1.0, flip_elapsed / animation.flip_ms))
+                            if animation.flip_ms else float(flip_elapsed >= 0))
+                cell = opponent(cell) if progress < 0.5 else cell
+                compression = max(0.08, abs(cos(pi * progress)))
+            if animation and square == animation.event.move.coordinate and elapsed < animation.placement_ms:
+                progress = max(0.0, elapsed / animation.placement_ms)
+                center = center[0], center[1] - round(min(8, tile // 6) * (1 - progress))
+                stone_radius = max(1, round(radius * (1.12 - 0.12 * progress)))
+            draw_board_stone(surface, cell, tile, stone_radius, center, compression=compression)
+        elif square in legal:
+            pygame.draw.circle(surface, palette.LEGAL_MOVE,
+                               center, max(1, min(5, tile // 6)))
+        if square == last:
+            _draw_last_marker(surface, bounds)
+        hovered = square == hover and square in legal
+        if square == focus or hovered:
+            draw_square_cursor(surface, bounds, focused=square == focus, hovered=hovered)

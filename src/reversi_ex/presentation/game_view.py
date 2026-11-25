@@ -112,7 +112,7 @@ def _draw_navigation(surface: pygame.Surface, game: "GameUI") -> None:
         ("home", t("ホーム", "Home"), game.show_home),
         ("match-tab", t("対局", "Match"), game.show_match),
         ("study-tab", t("研究", "Study"), game.show_study),
-        ("editor-tab", t("盤面作成", "Editor"), game.open_editor),
+        ("editor-tab", t("編集" if game.compact else "盤面作成", "Editor"), game.open_editor),
         ("load", t("読込", "Load"), game.load),
         ("save", t("保存", "Save"), game.save),
         ("preferences", t("設定", "Settings"), game.open_preferences),
@@ -187,6 +187,10 @@ def _draw_camera_controls(surface: pygame.Surface, game: "GameUI") -> None:
     )):
         s.button(surface, key, label, (133 + index * 116, workspace.camera_top, 108, 34), action,
                  enabled=enabled, text_size=14, tooltip=detail)
+    if game.in_study and game.compact and not game.info_open:
+        area = pygame.Rect(480, workspace.camera_top - 2, workspace.history.right - 480, 40)
+        game.research.draw_compact_candidates(surface, s, area)
+        return
     key = pygame.key.name(game.key_for("legal_move")).upper()
     hint = (t(f"ホイールで拡大 · {key} 合法手", f"Zoom · {key}: legal")
             if game.info_open else t(f"ホイールで拡大 · {key}で合法手", f"Wheel to zoom · {key}: legal moves"))
@@ -539,7 +543,11 @@ def _draw_history(surface: pygame.Surface, game: "GameUI") -> None:
     buttons = distribute((area.left + 309, area.top + 7, 380, 37), 4)
     for index, ((label, action, enabled), bounds) in enumerate(zip(controls, buttons)):
         s.button(surface, f"history-{index}", label, bounds, action, enabled=enabled, text_size=14)
-    hint = game.notice or t("矢印＋Enterで着手 · Escでポーズ", "Arrows + Enter: Play · Esc: Pause")
+    if game.in_study:
+        hint = game.research.notice or game.notice or t("PgUp / PgDn で棋譜移動 · Esc でPV解除",
+                                                        "PgUp / PgDn: move history · Esc: clear PV")
+    else:
+        hint = game.notice or t("矢印＋Enterで着手 · Escでポーズ", "Arrows + Enter: Play · Esc: Pause")
     hint_bounds = pygame.Rect(buttons[-1].right + 15, area.top + 2, area.width - 725, area.height - 4)
     s.paragraph(surface, hint, hint_bounds, size=13, color=palette.NOTICE if game.notice else palette.TEXT_DIM)
 

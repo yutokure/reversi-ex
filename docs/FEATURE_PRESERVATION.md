@@ -53,3 +53,14 @@
 | EXP、報酬、所有権 | 終局、再開、研究や試遊への移動。F16と `test_rx09_match_ownership` |
 | 日本語・英語、音量、演出、文字、キー設定 | 設定、最大文字の各画面、マウスとキーボード。 `test_home_ui`、`test_view_preferences` |
 | Windows配布版 | 候補ビルド、同梱資産の照合、実際の起動と操作。 `test_runtime_windows` |
+
+### EXRRで追加した照合
+
+| 操作・条件 | 検証 |
+| --- | --- |
+| v6要求からPythonへ代替、ネイティブ復旧、WDL／石差切替 | `test_exrr_cache` は実際のPython探索を保存・再読込し、全候補証明の継続利用と推定値の再計算を確認する。旧形式の根証明に候補証明がなければ再解析する。 |
+| 多数・少数終盤の対局と全候補、停止 | `test_ex_native_core`、`verify-exrr-endgame.py` が強制パス・引分を含む独立解とPVを照合する。 |
+| 密な盤面と研究操作 | `test_board_view` が表示キャッシュのRGBを照合し、`test_responsive_ui` が小型画面での候補・PV操作を確認する。 |
+| 削除した分岐・棋譜 | `test_study_research`、`test_match_records`、`test_home_ui` が親子・注釈・選択・保存データ・EXP台帳を照合する。 |
+
+環境別の実行数、配布試験の状態、棋力の受入は[EXRR検証記録](EXRR_RESULTS.md)に記す。

@@ -254,6 +254,18 @@ class HomeUITests(unittest.TestCase):
         self.game = cold
         self.click("home-records")
         self.assertNotIn(f"home-record-{archive.stem}", self.buttons())
+        self.click("home-library-trash")
+        self.click(f"home-library-preview-{archive.stem}")
+        entry = self.game.home_records._selected
+        self.assertEqual((entry.mode, entry.victory, entry.size), (Mode.SANDBOX, Victory.MOST, (4, 4)))
+        self.assertEqual((entry.saved_at_ns, entry.size_bytes), (archive.stat().st_mtime_ns, len(initial_bytes[0])))
+        self.assertEqual(self.game.home_records._trash_bytes, entry.size_bytes)
+        self.click("home-library-restore")
+        self.assertEqual(self.game.home_records._trash_bytes, 0)
+        self.assertNotIn(f"home-library-preview-{archive.stem}", self.buttons())
+        self.click("home-library-all")
+        self.assertIn(f"home-record-{archive.stem}", self.buttons())
+        self.assertEqual((archive.read_bytes(), (self.directory / "exp.json").read_bytes()), initial_bytes)
         self.click(f"home-record-study-{study.document_id}")
         self.click("research-return-source")
         self.assertEqual(cold.session.history, source.history)
