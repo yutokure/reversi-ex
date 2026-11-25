@@ -57,10 +57,12 @@ def board_overview(position: Position, size: tuple[int, int]) -> pygame.Surface:
 @lru_cache(maxsize=64)
 def _overview_pixels(position: Position, size: tuple[int, int], colors: tuple[str, ...]) -> pygame.Surface:
     topology = position.topology
-    pixels = pygame.Surface((topology.width, topology.height))
-    for index, stone in enumerate(position.stones):
-        cell = Cell.WALL if topology.wall_mask[index] else Cell(stone)
-        pixels.set_at(topology.coordinates(index), colors[cell])
+    indices = position.stones
+    if 1 in topology.wall_mask:
+        wall_index = int(Cell.WALL)
+        indices = bytes(wall_index if wall else stone for wall, stone in zip(topology.wall_mask, indices))
+    pixels = pygame.image.frombytes(indices, (topology.width, topology.height), "P")
+    pixels.set_palette(tuple(pygame.Color(color) for color in colors))
     return pygame.transform.scale(pixels, size)
 
 
@@ -285,33 +287,128 @@ def draw_board(
         surface.set_clip(old_clip)
 
 
+@dataclass(slots=True)
+class _OverviewLayer:
+    image: pygame.Surface
+    position: Position | None = None
+    legal: frozenset[Coordinate] = frozenset()
+    last: Coordinate | None = None
+    moving: frozenset[Coordinate] = frozenset()
+    tiny_cursors: tuple[Coordinate | None, Coordinate | None] = (None, None)
+
+
 @lru_cache(maxsize=3)
+def _retained_overview(
+    width: int, height: int, tile: int, region: tuple[int, int, int, int], colors: tuple[str, ...],
+) -> _OverviewLayer:
+    """One mutable board image per visible region, shared only by the UI thread."""
+    return _OverviewLayer(pygame.Surface((region[2] * tile, region[3] * tile)))
+
+
+@lru_cache(maxsize=12)
+def _overview_tiles(tile: int, colors: tuple[str, ...]) -> tuple[tuple[pygame.Surface, ...], ...]:
+    """Opaque grid cells share the same stone, wall and legal-dot artwork as the full renderer."""
+    rows = []
+    bounds = pygame.Rect(0, 0, tile, tile)
+    radius = max(1, round(tile * .38))
+    for parity in (0, 1):
+        empty = _grid_image(1, 1, tile, parity, palette.BOARD, palette.BOARD_LINE)
+        black, white, wall, dot = (empty.copy() for _ in range(4))
+        draw_board_stone(black, Cell.BLACK, tile, radius, bounds.center)
+        draw_board_stone(white, Cell.WHITE, tile, radius, bounds.center)
+        draw_wall(wall, bounds, palette.PANEL)
+        pygame.draw.circle(dot, palette.LEGAL_MOVE, bounds.center, max(1, min(5, tile // 6)))
+        rows.append((empty, black, white, wall, dot))
+    return tuple(rows)
+
+
+def _cell_blits(position, squares, cells, tile, tiles, legal, moving):
+    """Stream stamps to SDL so a cold 4096-cell view needs no list of blit commands."""
+    topology = position.topology
+    dot = len(Cell)
+    for square in squares:
+        x, y = square
+        index = y * topology.width + x
+        kind = Cell.WALL if topology.wall_mask[index] else position.stones[index]
+        if square in moving:
+            kind = Cell.EMPTY
+        elif not kind and square in legal:
+            kind = dot
+        yield tiles[(x + y) % 2][kind], ((x - cells.left) * tile, (y - cells.top) * tile)
+
+
+def _changed_cells(old: bytes, new: bytes, stride: int, region: pygame.Rect) -> set[Coordinate]:
+    changed = set()
+    if old is new:
+        return changed
+    for y in range(region.top, region.bottom):
+        start = y * stride + region.left
+        before, after = old[start:start + region.width], new[start:start + region.width]
+        if before != after:
+            changed.update((x, y) for x, (a, b) in enumerate(zip(before, after), region.left) if a != b)
+    return changed
+
+
 def _overview_layer(
     position: Position, tile: int, region: tuple[int, int, int, int], legal: frozenset[Coordinate],
     last: Coordinate | None, moving: frozenset[Coordinate], colors: tuple[str, ...],
+    tiny_cursors: tuple[Coordinate | None, Coordinate | None],
 ) -> pygame.Surface:
-    """Rasterize just the visible cells. Moving pieces keep their grid underneath."""
-    cells = pygame.Rect(region)
-    image = pygame.Surface((tile * cells.width, tile * cells.height))
     topology = position.topology
+    layer = _retained_overview(topology.width, topology.height, tile, region, colors)
+    previous = layer.position
+    if (previous is position and layer.legal == legal and layer.last == last and layer.moving == moving
+            and layer.tiny_cursors == tiny_cursors):
+        return layer.image
+    cells = pygame.Rect(region)
     board = pygame.Rect(-cells.x * tile, -cells.y * tile, topology.width * tile, topology.height * tile)
     geometry = BoardGeometry(topology, board, tile)
-    draw_grid(image, geometry, cells)
-    squares = ((x, y) for y in range(cells.top, cells.bottom) for x in range(cells.left, cells.right)
-               if (x, y) not in moving)
-    _draw_pieces(image, geometry, position, squares, legal, last, None, None, None, 0)
-    return image
+    dirty = None
+    # At 1px even a legal dot can spill into a neighbour. Preserve the original paint order there.
+    if previous is not None and tile >= 3:
+        dirty = _changed_cells(previous.stones, position.stones, topology.width, cells)
+        dirty.update(_changed_cells(previous.topology.wall_mask, topology.wall_mask, topology.width, cells))
+        dirty.update(layer.legal ^ legal)
+        dirty.update(layer.moving ^ moving)
+        if layer.last != last:
+            dirty.update(p for p in (layer.last, last) if p is not None)
+        dirty = {p for p in dirty if cells.collidepoint(p)}
+        if len(dirty) > cells.width * cells.height // 2:
+            dirty = None
+    squares = (dirty if dirty is not None else
+               ((x, y) for y in range(cells.top, cells.bottom) for x in range(cells.left, cells.right)))
+    layer.position = None
+    if tile < 3:
+        draw_grid(layer.image, geometry, cells)
+        _draw_pieces(layer.image, geometry, position, (s for s in squares if s not in moving),
+                     legal, last, *tiny_cursors, None, 0)
+    else:
+        tiles = _overview_tiles(tile, colors)
+        layer.image.fblits(_cell_blits(position, squares, cells, tile, tiles, legal, moving))
+        if last is not None and last not in moving and cells.collidepoint(last):
+            _draw_last_marker(layer.image, geometry.bounds(last))
+    layer.position, layer.legal, layer.last, layer.moving = position, legal, last, moving
+    layer.tiny_cursors = tiny_cursors
+    return layer.image
 
 
 def _draw_overview(surface, geometry, position, cells, legal, last, focus, hover, animation, now_ms):
+    if geometry.tile < 3 and animation:
+        draw_grid(surface, geometry, cells)
+        squares = ((x, y) for y in range(cells.top, cells.bottom) for x in range(cells.left, cells.right))
+        _draw_pieces(surface, geometry, position, squares, legal, last, focus, hover, animation, now_ms)
+        return
     moving = frozenset()
     if animation:
         move = animation.event.move
         moving = frozenset((*map(position.topology.coordinates, move.flipped_indices), move.coordinate))
     colors = (palette.BOARD, palette.BOARD_LINE, palette.PANEL, palette.LEGAL_MOVE, palette.LAST_MOVE,
               palette.BACKGROUND, OVERVIEW_COLORS[Cell.BLACK], OVERVIEW_COLORS[Cell.WHITE])
-    image = _overview_layer(position, geometry.tile, tuple(cells), legal, last, moving, colors)
+    tiny_cursors = (focus, hover if hover in legal else None) if geometry.tile < 3 else (None, None)
+    image = _overview_layer(position, geometry.tile, tuple(cells), legal, last, moving, colors, tiny_cursors)
     surface.blit(image, geometry.bounds(cells.topleft))
+    if geometry.tile < 3:
+        return
     # Draw changed squares in the same row-major order as the full renderer.
     overlays = set(moving)
     if focus is not None:

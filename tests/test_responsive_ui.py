@@ -1,6 +1,8 @@
 """Input and layout regressions when the window and drawable have different sizes."""
 
+from hashlib import sha256
 from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 import unittest
@@ -11,11 +13,14 @@ import pygame
 from reversi_ex.ai.runtime import SearchRuntime
 from reversi_ex.application.configuration import AnalysisConfig, MatchSettings
 from reversi_ex.application.game import GameSession
-from reversi_ex.domain import legal_moves
+from reversi_ex.domain import BoardTopology, Position, apply_move, legal_moves, resolve_turn
+from reversi_ex.presentation import board_view
 from reversi_ex.presentation.editor_fields import position_text_input
 from reversi_ex.presentation.game import GameUI, draw_game
 from reversi_ex.presentation.widgets import Viewport
+from reversi_ex.study import StudyDocument
 from tests.pygame_support import init_dummy_display
+from tests.test_board_view import full_minimap, full_overview
 
 
 class ResponsiveUITests(unittest.TestCase):
@@ -120,6 +125,51 @@ class ResponsiveUITests(unittest.TestCase):
             self.click(self.controls["show-info"])
             self.assertEqual(self.game.geometry, before)
             self.assertEqual(self.game.display.last, candidate.move)
+
+    def test_dense_study_pv_and_camera_changes_match_uncached_scene_pixels(self):
+        rng = Random(9021)
+        walls = bytes(rng.random() < .03 for _ in range(4096))
+        position = Position(BoardTopology(64, 64, walls),
+                            bytes(0 if wall else rng.choice((0, 1, 1, 2, 2)) for wall in walls))
+        study = StudyDocument(position, analysis_config=AnalysisConfig.choose("ex", "normal"))
+        self.game._open_study(study)
+        self.game.skin.text_scale = 1.5
+        self.game._info_open = False
+        moves = sorted((m.coordinate for m in legal_moves(position)), key=lambda p: abs(p[0] - 32) + abs(p[1] - 32))
+        after, _ = apply_move(position, moves[0])
+        line = moves[0], legal_moves(resolve_turn(after).position)[0].coordinate
+
+        def check_render():
+            draw_game(self.canvas, self.game, self.game.geometry.rect.center, 25)
+            expected = pygame.Surface(self.canvas.size)
+            with patch.object(board_view, "_draw_overview", full_overview), patch.object(
+                board_view, "_overview_pixels", full_minimap,
+            ):
+                draw_game(expected, self.game, self.game.geometry.rect.center, 25)
+            self.assertEqual(sha256(pygame.image.tobytes(self.canvas, "RGB")).digest(),
+                             sha256(pygame.image.tobytes(expected, "RGB")).digest())
+
+        for size, language in (((800, 500), "ja"), ((1280, 800), "en"), ((3840, 2160), "ja")):
+            with self.subTest(size=size, language=language):
+                self.game.skin.language_id = language
+                self.resize(size)
+                self.game.camera.fit()
+                check_render()
+                while self.game.geometry.tile < 18:
+                    self.game.camera.zoom(self.game.geometry.visible_rect.center, 1)
+                check_render()
+                self.game.camera.pan((19, -7))
+                check_render()
+                self.game.camera.pan((1, 0))
+                with patch.object(self.game.research, "candidate_markers",
+                                  return_value=tuple((coord, rank) for rank, coord in enumerate(moves[:3], 1))):
+                    check_render()
+                self.game.research._load_pv(line)
+                check_render()
+                self.game.research._step_pv(line, True)
+                check_render()
+                self.game.research.clear_preview()
+                check_render()
 
     def test_wide_layout_expands_board_and_uses_real_dpi_for_controls_and_ime(self):
         self.resize((1280, 800))
