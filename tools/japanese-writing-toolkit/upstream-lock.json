@@ -1,0 +1,566 @@
+{
+  "schema_version": 1,
+  "sources": {
+    "natural-japanese": {
+      "repository": "https://github.com/coji/natural-japanese",
+      "tag": "v2.0.0",
+      "commit": "1fb57128a2f0d160e61320154226fdc86343ee2a",
+      "licenses": [
+        "MIT"
+      ],
+      "files": {
+        "LICENSE": {
+          "source": "LICENSE",
+          "status": "unchanged",
+          "sha256": "fb3dd814f7b2807de2a812446c61643cf235e731bbf8cf908c0a5962d8917121",
+          "upstream_sha256": "fb3dd814f7b2807de2a812446c61643cf235e731bbf8cf908c0a5962d8917121"
+        },
+        "SKILL.md": {
+          "source": "skills/natural-japanese/SKILL.md",
+          "status": "adapted",
+          "sha256": "23e93bc99770877768ca243fbaf25edb5eeb03acc159520848dc3e63be6906f5",
+          "upstream_sha256": "b8bfe51c441e6cff0dbbd3cc562d49e642aa884488585ac1d6f0ff0826d037c6"
+        },
+        "assets/style-profile-template.md": {
+          "source": "skills/natural-japanese/assets/style-profile-template.md",
+          "status": "unchanged",
+          "sha256": "8f27705f5a39729b4ed20f553294f4ae5b4b370e0b1eb0bdf46535137c87692e",
+          "upstream_sha256": "8f27705f5a39729b4ed20f553294f4ae5b4b370e0b1eb0bdf46535137c87692e"
+        },
+        "references/diagnose.md": {
+          "source": "skills/natural-japanese/references/diagnose.md",
+          "status": "adapted",
+          "sha256": "e2867290a01e70ddf9b66fdd153124d6120f44c3f4adf2b3c2ece56a7ce531e9",
+          "upstream_sha256": "2b6aa6fe17699eb9c62b45ae2c2adfc97d2f65c5e2e6415422f479c6dacad54c"
+        },
+        "references/doctypes/guide.md": {
+          "source": "skills/natural-japanese/references/doctypes/guide.md",
+          "status": "unchanged",
+          "sha256": "6910c2b9cef8614ae5664156cf0fdf9b00e23c380477247d91477b6917e17ca5",
+          "upstream_sha256": "6910c2b9cef8614ae5664156cf0fdf9b00e23c380477247d91477b6917e17ca5"
+        },
+        "references/doctypes/memo.md": {
+          "source": "skills/natural-japanese/references/doctypes/memo.md",
+          "status": "unchanged",
+          "sha256": "2a318a8e5792032901822b5e3c6853dbfec1e54707f8110620bf5c993b9bc1ae",
+          "upstream_sha256": "2a318a8e5792032901822b5e3c6853dbfec1e54707f8110620bf5c993b9bc1ae"
+        },
+        "references/doctypes/minutes.md": {
+          "source": "skills/natural-japanese/references/doctypes/minutes.md",
+          "status": "unchanged",
+          "sha256": "c57ab1b8cebff9b9370e6709058a58f755cda818e9dd45d6e70be0587450fb64",
+          "upstream_sha256": "c57ab1b8cebff9b9370e6709058a58f755cda818e9dd45d6e70be0587450fb64"
+        },
+        "references/doctypes/report.md": {
+          "source": "skills/natural-japanese/references/doctypes/report.md",
+          "status": "unchanged",
+          "sha256": "1d5aba2507581c5c945578783411f47a1afb5d11de82136751fbb7d48d6d763d",
+          "upstream_sha256": "1d5aba2507581c5c945578783411f47a1afb5d11de82136751fbb7d48d6d763d"
+        },
+        "references/doctypes/slide.md": {
+          "source": "skills/natural-japanese/references/doctypes/slide.md",
+          "status": "unchanged",
+          "sha256": "628b4e46620a1b7606070fcf4840795f43ecbe029f81a6f76e61b6e00cea199c",
+          "upstream_sha256": "628b4e46620a1b7606070fcf4840795f43ecbe029f81a6f76e61b6e00cea199c"
+        },
+        "references/manual-checklist.md": {
+          "source": "skills/natural-japanese/references/manual-checklist.md",
+          "status": "adapted",
+          "sha256": "c5e5db421c48599bade5820cd4e53e4beaa9818f4ff3763c4cb1d4ed02b9acf0",
+          "upstream_sha256": "5b47290aee250991184363225fd55eb2d8d42729aca30d17558b8404a150eab4"
+        },
+        "references/revision-guide.md": {
+          "source": "skills/natural-japanese/SKILL.md",
+          "status": "adapted",
+          "sha256": "5a8d7a9529fc8a62bbd1b61e25443ca6ffc2b0bca9934280ea27ce3fb753e523",
+          "upstream_sha256": "b8bfe51c441e6cff0dbbd3cc562d49e642aa884488585ac1d6f0ff0826d037c6"
+        },
+        "references/writing-principles.md": {
+          "source": "skills/natural-japanese/SKILL.md",
+          "status": "adapted",
+          "sha256": "8a4a640cd4930e1887cb98218ad322e8166adca71ee5f07608f009e2a851dc99",
+          "upstream_sha256": "b8bfe51c441e6cff0dbbd3cc562d49e642aa884488585ac1d6f0ff0826d037c6"
+        },
+        "scripts/calques.py": {
+          "source": "skills/natural-japanese/scripts/calques.py",
+          "status": "adapted",
+          "sha256": "b552404ba6e1a21b9d5ad78c4020e9da881c961af90dba1f2f35d959d887ae0a",
+          "upstream_sha256": "e3118180f49f9ddc77ad3013256fd067e2f3bc1635909f357fcc69471b6f8875"
+        },
+        "scripts/lint.py": {
+          "source": "skills/natural-japanese/scripts/lint.py",
+          "status": "adapted",
+          "sha256": "7516b210c46b7993931ee4a1429933457786bcb553ebe7300c259368eaedbc6b",
+          "upstream_sha256": "f68f769faf1efdf6072debfc101ca5f83d123227e74cfe5abc221072b4561ae3"
+        },
+        "scripts/newfacts.py": {
+          "source": "skills/natural-japanese/scripts/newfacts.py",
+          "status": "adapted",
+          "sha256": "bff442f17736b288083c0066722d72af4ef1a70f7e41e7cf445e037d884bf89b",
+          "upstream_sha256": "2859c3c1c890f62130b038729b3955baf7ab934afbcee4852963fcae45c2996d"
+        },
+        "scripts/outline.py": {
+          "source": "skills/natural-japanese/scripts/outline.py",
+          "status": "adapted",
+          "sha256": "b9136cbf535c80b6514ca3bc96fdbf1d7caa824ac0e25158fafc61c22ad0e860",
+          "upstream_sha256": "5cd5610182a65b8d3d0028f0ebd8ff86e90b5ce1fc47ac0d57d59e698bcbf874"
+        },
+        "scripts/paragraphs.py": {
+          "source": "skills/natural-japanese/scripts/paragraphs.py",
+          "status": "adapted",
+          "sha256": "4051cf969065bf9f0317437f37b047759da524e62669126a079ca44d3ad22ef9",
+          "upstream_sha256": "745d0f80fb7de3263202f98a47782dfdc77f34acd3a09d30abd57bb6b4b0f9a1"
+        },
+        "scripts/terms.py": {
+          "source": "skills/natural-japanese/scripts/terms.py",
+          "status": "adapted",
+          "sha256": "15c5a89bd49634017625be2085bef550ce77d98cd1186024f6a3307c47d631b8",
+          "upstream_sha256": "75d935ee37c597946838f62d888563074ae60012fa24bdcf9cb580052f90b19c"
+        },
+        "scripts/textcore.py": {
+          "source": "skills/natural-japanese/scripts/textcore.py",
+          "status": "adapted",
+          "sha256": "caf15399fc08c876b19e748cd29a7603602827ebb9d89c13a66b8a32573b671c",
+          "upstream_sha256": "eee242215e94dfbd2340ccb682b3253546152848c973846d6ea86555469be721"
+        },
+        "scripts/tool_guard.py": {
+          "source": null,
+          "status": "added",
+          "sha256": "dc01f96b8a8c3e37fa3df1d2727ad487ff35e2efa62614c0cd9039fb576f4044"
+        }
+      }
+    },
+    "nihongo": {
+      "repository": "https://github.com/AnIT012/nihongo",
+      "tag": "v3.1.1",
+      "commit": "eccf51724ef2feef9fb8a96cd7a64d298c7715d7",
+      "licenses": [
+        "MIT"
+      ],
+      "files": {
+        "ALWAYS.md": {
+          "source": "nihongo/ALWAYS.md",
+          "status": "adapted",
+          "sha256": "c61dea39fa4ffdf11229581f957eb695e817f54521d373213000a6f8d844065d",
+          "upstream_sha256": "71e65072df64f857f4e31c4ecff34aa966ba938cd44ed219bd2bea55ce99506e"
+        },
+        "LICENSE": {
+          "source": "LICENSE",
+          "status": "unchanged",
+          "sha256": "c0f14ffe335cc6f5d4370dd82d716aed7402fc39074bb164a739f29dd9b690f2",
+          "upstream_sha256": "c0f14ffe335cc6f5d4370dd82d716aed7402fc39074bb164a739f29dd9b690f2"
+        },
+        "SKILL.md": {
+          "source": "nihongo/SKILL.md",
+          "status": "adapted",
+          "sha256": "58e91f8bb5a94102725efa273f11175849f33f8b25a0df54435a0e157f63095c",
+          "upstream_sha256": "1117a827a7615906d8c2bbcc5a77cea3353213ae0aa89991434ef0f87c32df7a"
+        },
+        "references/ai-patterns.md": {
+          "source": "nihongo/references/ai-patterns.md",
+          "status": "unchanged",
+          "sha256": "3feb063ba04b9093b1ce286c8e7243ba01009c471839074b351f050817d453a0",
+          "upstream_sha256": "3feb063ba04b9093b1ce286c8e7243ba01009c471839074b351f050817d453a0"
+        },
+        "references/business-email.md": {
+          "source": "nihongo/references/business-email.md",
+          "status": "unchanged",
+          "sha256": "135c6954b50ece8f478c18e50beafc1d3ef484da42d69a27fcde6e76ebf709e2",
+          "upstream_sha256": "135c6954b50ece8f478c18e50beafc1d3ef484da42d69a27fcde6e76ebf709e2"
+        },
+        "references/conversation.md": {
+          "source": "nihongo/references/conversation.md",
+          "status": "unchanged",
+          "sha256": "1636c20bd703bd0588644c8bc8c666dde49bfc3bdb967f9db05a453617fd01da",
+          "upstream_sha256": "1636c20bd703bd0588644c8bc8c666dde49bfc3bdb967f9db05a453617fd01da"
+        },
+        "references/craft.md": {
+          "source": "nihongo/references/craft.md",
+          "status": "unchanged",
+          "sha256": "4b657b870cb01bb7e83e7b849f208adf3012b08c9b92924bc09b0a769a58e1e5",
+          "upstream_sha256": "4b657b870cb01bb7e83e7b849f208adf3012b08c9b92924bc09b0a769a58e1e5"
+        },
+        "references/entry-sheet.md": {
+          "source": "nihongo/references/entry-sheet.md",
+          "status": "unchanged",
+          "sha256": "7dbdf55bb92d0db9ddabd9889cb97dbe68b0d553d8c29719fc8e9e95fa1de871",
+          "upstream_sha256": "7dbdf55bb92d0db9ddabd9889cb97dbe68b0d553d8c29719fc8e9e95fa1de871"
+        },
+        "references/essays-and-promotion.md": {
+          "source": "nihongo/references/essays-and-promotion.md",
+          "status": "unchanged",
+          "sha256": "c45863f10c4c3de8370a94edf9c1424f346f08291ab56259b58392f2f745f9f9",
+          "upstream_sha256": "c45863f10c4c3de8370a94edf9c1424f346f08291ab56259b58392f2f745f9f9"
+        },
+        "references/keigo.md": {
+          "source": "nihongo/references/keigo.md",
+          "status": "unchanged",
+          "sha256": "dce99964728f9cda0cdb53087894b3601e7b001102b503e7060033609695f8a1",
+          "upstream_sha256": "dce99964728f9cda0cdb53087894b3601e7b001102b503e7060033609695f8a1"
+        },
+        "references/make-profile.md": {
+          "source": "nihongo/references/make-profile.md",
+          "status": "adapted",
+          "sha256": "130162deab5999168ccabec8c301cb5f1034b71469290e90639ddd51184f5f29",
+          "upstream_sha256": "c4210710f00422086ffaaae89691f90f43aa0b4014f6ed5ca87dc20609d096b2"
+        },
+        "references/marketing-copy.md": {
+          "source": "nihongo/references/marketing-copy.md",
+          "status": "unchanged",
+          "sha256": "6bc27aaada9ff9e94615fb38ab6059c33a3cbbcf1c2be916631236193017c4ec",
+          "upstream_sha256": "6bc27aaada9ff9e94615fb38ab6059c33a3cbbcf1c2be916631236193017c4ec"
+        },
+        "references/media.md": {
+          "source": "nihongo/references/media.md",
+          "status": "unchanged",
+          "sha256": "94bbbab217f30aeeadd90e57f8a62b1e2e8fdebb7459d05de0b46a05cc0cf53d",
+          "upstream_sha256": "94bbbab217f30aeeadd90e57f8a62b1e2e8fdebb7459d05de0b46a05cc0cf53d"
+        },
+        "references/messaging.md": {
+          "source": "nihongo/references/messaging.md",
+          "status": "unchanged",
+          "sha256": "bb42a2c352bef47e3bbb0b5f48e562156f6b35dfd0ea00bd998407b49756be31",
+          "upstream_sha256": "bb42a2c352bef47e3bbb0b5f48e562156f6b35dfd0ea00bd998407b49756be31"
+        },
+        "references/notices.md": {
+          "source": "nihongo/references/notices.md",
+          "status": "unchanged",
+          "sha256": "558a530dcbed2cfc9f6ed4dc582cfb9ddaeea78f8ae08a8378407be9cc4ce8aa",
+          "upstream_sha256": "558a530dcbed2cfc9f6ed4dc582cfb9ddaeea78f8ae08a8378407be9cc4ce8aa"
+        },
+        "references/orthography.md": {
+          "source": "nihongo/references/orthography.md",
+          "status": "adapted",
+          "sha256": "4f43494d55ea5949013a86b311c1d98e6408250bf24360b0c31adbba24417b1e",
+          "upstream_sha256": "c4d85f437721f519fa02892741a02775a51a152a457bb1f53034fe914c49e8e1"
+        },
+        "references/personal-profile.md": {
+          "source": "nihongo/references/personal-profile.md",
+          "status": "adapted",
+          "sha256": "4417a44b3baf4f06a4b71673517132d8ea14b41e80f45210c7ed0e42d82e48ea",
+          "upstream_sha256": "c7dce5bb3cfaf33a1c13c499b0958576aec77cdf188f46aa38c8b8d38c976c05"
+        },
+        "references/register.md": {
+          "source": "nihongo/references/register.md",
+          "status": "unchanged",
+          "sha256": "3dad1a5f005a4efdf82dfa16f3936ea843b027556aa6bdd95d2088795ad4e6c2",
+          "upstream_sha256": "3dad1a5f005a4efdf82dfa16f3936ea843b027556aa6bdd95d2088795ad4e6c2"
+        },
+        "references/review.md": {
+          "source": "nihongo/references/review.md",
+          "status": "unchanged",
+          "sha256": "5523aa206f541feb3dbd3599bdf1f7e9aa264f990e8e363914aa1d4177ad7dc8",
+          "upstream_sha256": "5523aa206f541feb3dbd3599bdf1f7e9aa264f990e8e363914aa1d4177ad7dc8"
+        },
+        "references/slides-and-documents.md": {
+          "source": "nihongo/references/slides-and-documents.md",
+          "status": "unchanged",
+          "sha256": "49a6535fe0d90f2e734983556223509a0e20c07d2302bb44687cfd119c5ff8a1",
+          "upstream_sha256": "49a6535fe0d90f2e734983556223509a0e20c07d2302bb44687cfd119c5ff8a1"
+        },
+        "references/speech.md": {
+          "source": "nihongo/references/speech.md",
+          "status": "unchanged",
+          "sha256": "221e51f1e4fb70a7ba8e3f6037b565ad2842b3d50d518f1ae2389c1d779a1be8",
+          "upstream_sha256": "221e51f1e4fb70a7ba8e3f6037b565ad2842b3d50d518f1ae2389c1d779a1be8"
+        },
+        "references/technical-writing.md": {
+          "source": "nihongo/references/technical-writing.md",
+          "status": "unchanged",
+          "sha256": "8399b4e5fbd249ed9d2bedd7590bac75cc77ec46e88c67618d8dd7ff9226ae8c",
+          "upstream_sha256": "8399b4e5fbd249ed9d2bedd7590bac75cc77ec46e88c67618d8dd7ff9226ae8c"
+        },
+        "references/titles.md": {
+          "source": "nihongo/references/titles.md",
+          "status": "unchanged",
+          "sha256": "17472943fc9e09e9b57a0a3d633c8a858a9c8bf27f1615d42a08c5aa5869d221",
+          "upstream_sha256": "17472943fc9e09e9b57a0a3d633c8a858a9c8bf27f1615d42a08c5aa5869d221"
+        },
+        "references/translation.md": {
+          "source": "nihongo/references/translation.md",
+          "status": "unchanged",
+          "sha256": "6995cee7dfb500eb19177e91eb5e8a5798c1b7b59b1d84c8bba7d026b029687b",
+          "upstream_sha256": "6995cee7dfb500eb19177e91eb5e8a5798c1b7b59b1d84c8bba7d026b029687b"
+        },
+        "references/ui-copy.md": {
+          "source": "nihongo/references/ui-copy.md",
+          "status": "unchanged",
+          "sha256": "caa317fbff2cfc20775749b545c1a16c3adeca8f826fa5d6a121e83cba947efa",
+          "upstream_sha256": "caa317fbff2cfc20775749b545c1a16c3adeca8f826fa5d6a121e83cba947efa"
+        },
+        "scripts/check_meaning.py": {
+          "source": "nihongo/scripts/check_meaning.py",
+          "status": "adapted",
+          "sha256": "458b7da14431d90104e29ca2dee21027b23219088972d359dee3f1b3967d061a",
+          "upstream_sha256": "aa50a70b1a3beee1332dd5a6baac6c1d514256564587c8173567ed125d4abfe0"
+        },
+        "scripts/tool_guard.py": {
+          "source": null,
+          "status": "added",
+          "sha256": "dc01f96b8a8c3e37fa3df1d2727ad487ff35e2efa62614c0cd9039fb576f4044"
+        }
+      }
+    },
+    "yomiyasu": {
+      "repository": "https://github.com/nanaism/yomiyasu",
+      "tag": "v3.4.1",
+      "commit": "3979c750b5e1fe9892bd47bb354f0fb51d534ff2",
+      "licenses": [
+        "MIT",
+        "Unicode-3.0"
+      ],
+      "files": {
+        "LICENSE": {
+          "source": "skills/yomiyasu/LICENSE",
+          "status": "unchanged",
+          "sha256": "79d802f15bc8caf67f1a83c1bdbe214ccb41a0a0275f9046b329b89c65ee1fca",
+          "upstream_sha256": "79d802f15bc8caf67f1a83c1bdbe214ccb41a0a0275f9046b329b89c65ee1fca"
+        },
+        "SKILL.md": {
+          "source": "skills/yomiyasu/SKILL.md",
+          "status": "adapted",
+          "sha256": "d2cb4407ccbd2d63ce71608b7f648d74cbc6d3ca19e764bf206908ce5d940ff7",
+          "upstream_sha256": "e12341e6a5ca956be2589cfcd5fa5675913add02ddd168c5d5cd04f0b22fb709"
+        },
+        "UNICODE-LICENSE.txt": {
+          "source": "skills/yomiyasu/UNICODE-LICENSE.txt",
+          "status": "unchanged",
+          "sha256": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96",
+          "upstream_sha256": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"
+        },
+        "references/audience.md": {
+          "source": "skills/yomiyasu/references/audience.md",
+          "status": "adapted",
+          "sha256": "8286e9821154a2f77cf8d3b78532df3d27f7206254665a1b52942f01d4a97e9e",
+          "upstream_sha256": "451a18af660be00065b89cf2c977711cc8c30b02a05643172fda758a083b7038"
+        },
+        "references/calques.md": {
+          "source": "skills/yomiyasu/references/calques.md",
+          "status": "adapted",
+          "sha256": "70911f51e62fe885d204463b4005876191bc79a4bdf1a35f2ce701e8bff63734",
+          "upstream_sha256": "6a2f7b4980d6fe58c0f191f91046f75ae5cfb97a6b4626e7efd07276a213635b"
+        },
+        "references/doc-types/article.md": {
+          "source": "skills/yomiyasu/references/doc-types/article.md",
+          "status": "unchanged",
+          "sha256": "e5009c496b4b4ac8974c16f2f15b0f8ce93620863dfe721803b01138db845716",
+          "upstream_sha256": "e5009c496b4b4ac8974c16f2f15b0f8ce93620863dfe721803b01138db845716"
+        },
+        "references/doc-types/essay.md": {
+          "source": "skills/yomiyasu/references/doc-types/essay.md",
+          "status": "unchanged",
+          "sha256": "fd8b888d3599747040c416df696ab39b9d9b962ce19a9229544b691ef43742af",
+          "upstream_sha256": "fd8b888d3599747040c416df696ab39b9d9b962ce19a9229544b691ef43742af"
+        },
+        "references/doc-types/formal.md": {
+          "source": "skills/yomiyasu/references/doc-types/formal.md",
+          "status": "unchanged",
+          "sha256": "6b4121d4e57d52fb60fb428770a4504c53e1fb06c3fa20e57a1fcd56ce933141",
+          "upstream_sha256": "6b4121d4e57d52fb60fb428770a4504c53e1fb06c3fa20e57a1fcd56ce933141"
+        },
+        "references/doc-types/incident.md": {
+          "source": "skills/yomiyasu/references/doc-types/incident.md",
+          "status": "unchanged",
+          "sha256": "d25282690b220e5d4fa2595228d282d65f7b03d8d4b325c30bf251b58a474b77",
+          "upstream_sha256": "d25282690b220e5d4fa2595228d282d65f7b03d8d4b325c30bf251b58a474b77"
+        },
+        "references/doc-types/mail.md": {
+          "source": "skills/yomiyasu/references/doc-types/mail.md",
+          "status": "unchanged",
+          "sha256": "aafdef898a05c8526fed64c7b9e076dd618015704256e1a7ee4d1d0c9e5b4ca5",
+          "upstream_sha256": "aafdef898a05c8526fed64c7b9e076dd618015704256e1a7ee4d1d0c9e5b4ca5"
+        },
+        "references/doc-types/manual.md": {
+          "source": "skills/yomiyasu/references/doc-types/manual.md",
+          "status": "unchanged",
+          "sha256": "29806ff027229f1c82dbd9472a485b70ab0c537cfe15138f436f977783b63b08",
+          "upstream_sha256": "29806ff027229f1c82dbd9472a485b70ab0c537cfe15138f436f977783b63b08"
+        },
+        "references/doc-types/minutes.md": {
+          "source": "skills/yomiyasu/references/doc-types/minutes.md",
+          "status": "unchanged",
+          "sha256": "7869c10e72e0e4ce6ecb94833e84452beba7f8b676230908fe623deddc49b140",
+          "upstream_sha256": "7869c10e72e0e4ce6ecb94833e84452beba7f8b676230908fe623deddc49b140"
+        },
+        "references/doc-types/paper.md": {
+          "source": "skills/yomiyasu/references/doc-types/paper.md",
+          "status": "unchanged",
+          "sha256": "0ae274c3e8da87bcad74aaee069d799f902f2944c2972e714070e225b18ccde9",
+          "upstream_sha256": "0ae274c3e8da87bcad74aaee069d799f902f2944c2972e714070e225b18ccde9"
+        },
+        "references/doc-types/pr.md": {
+          "source": "skills/yomiyasu/references/doc-types/pr.md",
+          "status": "unchanged",
+          "sha256": "d7bb8a4ac7f5344abf66bb7dfe893480c67ea8d635078c5a8d2582264a21506b",
+          "upstream_sha256": "d7bb8a4ac7f5344abf66bb7dfe893480c67ea8d635078c5a8d2582264a21506b"
+        },
+        "references/doc-types/promo.md": {
+          "source": "skills/yomiyasu/references/doc-types/promo.md",
+          "status": "unchanged",
+          "sha256": "06f8f3a39547985fc74a70c3717596070401b9d3db5fc93e3b10f76f9b6656e4",
+          "upstream_sha256": "06f8f3a39547985fc74a70c3717596070401b9d3db5fc93e3b10f76f9b6656e4"
+        },
+        "references/doc-types/proposal.md": {
+          "source": "skills/yomiyasu/references/doc-types/proposal.md",
+          "status": "unchanged",
+          "sha256": "2a8d8a557b33f2df51aedeed02ba5bb8ed623fcde55f6a42ff4b477920853731",
+          "upstream_sha256": "2a8d8a557b33f2df51aedeed02ba5bb8ed623fcde55f6a42ff4b477920853731"
+        },
+        "references/doc-types/script.md": {
+          "source": "skills/yomiyasu/references/doc-types/script.md",
+          "status": "unchanged",
+          "sha256": "41bc1c8ebb9f5fea7c18b70b18a3e8ee86073e38f85d62d4ad00ae0719acb49a",
+          "upstream_sha256": "41bc1c8ebb9f5fea7c18b70b18a3e8ee86073e38f85d62d4ad00ae0719acb49a"
+        },
+        "references/doc-types/slides.md": {
+          "source": "skills/yomiyasu/references/doc-types/slides.md",
+          "status": "unchanged",
+          "sha256": "fb175cf4cc8205e25991758be816350bd28f95b5b26e7be74134e25b02e66a20",
+          "upstream_sha256": "fb175cf4cc8205e25991758be816350bd28f95b5b26e7be74134e25b02e66a20"
+        },
+        "references/domains/business.md": {
+          "source": "skills/yomiyasu/references/domains/business.md",
+          "status": "unchanged",
+          "sha256": "b68dbdf15d0145462794ba638c795cc9f13be9fe4d59e7dedafa945da6689aa3",
+          "upstream_sha256": "b68dbdf15d0145462794ba638c795cc9f13be9fe4d59e7dedafa945da6689aa3"
+        },
+        "references/domains/essay.md": {
+          "source": "skills/yomiyasu/references/domains/essay.md",
+          "status": "unchanged",
+          "sha256": "5dccd1810c1b99b87e4bd27538240c32406be64280a4c6ee8be1ef9521eb3694",
+          "upstream_sha256": "5dccd1810c1b99b87e4bd27538240c32406be64280a4c6ee8be1ef9521eb3694"
+        },
+        "references/domains/tech.md": {
+          "source": "skills/yomiyasu/references/domains/tech.md",
+          "status": "unchanged",
+          "sha256": "a45800b3fea46b45456ad00b8607f5ef347ede53d6a51f65826e1423f47d634a",
+          "upstream_sha256": "a45800b3fea46b45456ad00b8607f5ef347ede53d6a51f65826e1423f47d634a"
+        },
+        "references/fact-recovery-details.md": {
+          "source": "skills/yomiyasu/references/fact-recovery-details.md",
+          "status": "adapted",
+          "sha256": "926e240e112b1955e5fbc6232005e8b9f4b9d39c14f4899e1973ba91c599c371",
+          "upstream_sha256": "9359c801872643adef0b6ea56239f97314d9b70e6426dded6d880c9a7dd61749"
+        },
+        "references/fact-recovery.md": {
+          "source": "skills/yomiyasu/references/fact-recovery.md",
+          "status": "adapted",
+          "sha256": "c9a0f4f165d1027375880a8d6315bc587d4d6582781a83ad9288b8970c247d32",
+          "upstream_sha256": "36056bcfef43b48b9c17b063c53f34e8d8b7e061895f5dea26847d5c9a2a2e63"
+        },
+        "references/gemini-syntax.md": {
+          "source": "skills/yomiyasu/references/gemini-syntax.md",
+          "status": "unchanged",
+          "sha256": "78b593952303fe2f02f44921fe553925acdcd830cdb41ad1c9cae488ff8d25a3",
+          "upstream_sha256": "78b593952303fe2f02f44921fe553925acdcd830cdb41ad1c9cae488ff8d25a3"
+        },
+        "references/lists/fact-gaps.txt": {
+          "source": "skills/yomiyasu/references/lists/fact-gaps.txt",
+          "status": "unchanged",
+          "sha256": "c78da500dcddc76978fecd1a7a9f3318d9feabf0db78387a41662a4545e6964f",
+          "upstream_sha256": "c78da500dcddc76978fecd1a7a9f3318d9feabf0db78387a41662a4545e6964f"
+        },
+        "references/lists/feelings.txt": {
+          "source": "skills/yomiyasu/references/lists/feelings.txt",
+          "status": "unchanged",
+          "sha256": "37b6779b3ef8cf91260379b21d6b721bda362542a5702affd99d550879539e82",
+          "upstream_sha256": "37b6779b3ef8cf91260379b21d6b721bda362542a5702affd99d550879539e82"
+        },
+        "references/lists/hedges.txt": {
+          "source": "skills/yomiyasu/references/lists/hedges.txt",
+          "status": "unchanged",
+          "sha256": "ed666036f63f4705d2c129d3fd30e971018d50732bbef2c18081412a61ccd771",
+          "upstream_sha256": "ed666036f63f4705d2c129d3fd30e971018d50732bbef2c18081412a61ccd771"
+        },
+        "references/lists/intensifiers.txt": {
+          "source": "skills/yomiyasu/references/lists/intensifiers.txt",
+          "status": "unchanged",
+          "sha256": "b10e9fb077e76cd5a93ec6e27df943a03a3a08b4cf8dd5bd72910d0266e23fdb",
+          "upstream_sha256": "b10e9fb077e76cd5a93ec6e27df943a03a3a08b4cf8dd5bd72910d0266e23fdb"
+        },
+        "references/lists/katakana-terms.txt": {
+          "source": "skills/yomiyasu/references/lists/katakana-terms.txt",
+          "status": "unchanged",
+          "sha256": "47c686e6a7a94590a97fa9e052b3dee9171dfc8a5f25da727111428cda978e2d",
+          "upstream_sha256": "47c686e6a7a94590a97fa9e052b3dee9171dfc8a5f25da727111428cda978e2d"
+        },
+        "references/lists/nominalization.txt": {
+          "source": "skills/yomiyasu/references/lists/nominalization.txt",
+          "status": "unchanged",
+          "sha256": "cfe31060efc6d165c30b1619ab574ec405312a80bfb00387efc6557911614be0",
+          "upstream_sha256": "cfe31060efc6d165c30b1619ab574ec405312a80bfb00387efc6557911614be0"
+        },
+        "references/lists/renyo-nouns.txt": {
+          "source": "skills/yomiyasu/references/lists/renyo-nouns.txt",
+          "status": "unchanged",
+          "sha256": "0642b6ba40e4707af4715463d7433c0215087a8e068b00e7894b73e89365997a",
+          "upstream_sha256": "0642b6ba40e4707af4715463d7433c0215087a8e068b00e7894b73e89365997a"
+        },
+        "references/lists/thin-evaluation.txt": {
+          "source": "skills/yomiyasu/references/lists/thin-evaluation.txt",
+          "status": "unchanged",
+          "sha256": "b2cf6a8e1fc424d1bcac15e2aa2045a98ec77a002e2830692922a8f97ee406e4",
+          "upstream_sha256": "b2cf6a8e1fc424d1bcac15e2aa2045a98ec77a002e2830692922a8f97ee406e4"
+        },
+        "references/persona.md": {
+          "source": "skills/yomiyasu/references/persona.md",
+          "status": "unchanged",
+          "sha256": "2e8f83550d1ee55066a8c83c594d1a2f34e87b910fb1fc1c67c30839e8bbb21f",
+          "upstream_sha256": "2e8f83550d1ee55066a8c83c594d1a2f34e87b910fb1fc1c67c30839e8bbb21f"
+        },
+        "references/rephrase-test.md": {
+          "source": "skills/yomiyasu/references/rephrase-test.md",
+          "status": "unchanged",
+          "sha256": "1086593de2fbcbcc577ca68c155d441f9fbe3bb72a229340cb639b4538207304",
+          "upstream_sha256": "1086593de2fbcbcc577ca68c155d441f9fbe3bb72a229340cb639b4538207304"
+        },
+        "references/review-points.md": {
+          "source": "skills/yomiyasu/references/review-points.md",
+          "status": "adapted",
+          "sha256": "d1a89bea374ba44aa23d765d9ade9aed33c3e18eaecf395cb8864d6aab5e33f3",
+          "upstream_sha256": "fb187881f99ad3e0a945b1e011597299b8af7ca6af7da78071c459cc13ea87ea"
+        },
+        "references/slop-catalog.md": {
+          "source": "skills/yomiyasu/references/slop-catalog.md",
+          "status": "unchanged",
+          "sha256": "25b38064d9d192d63bf1b5552df291608cf12534d675c4f7ee0a6ccf9d11fb00",
+          "upstream_sha256": "25b38064d9d192d63bf1b5552df291608cf12534d675c4f7ee0a6ccf9d11fb00"
+        },
+        "scripts/check_text.py": {
+          "source": null,
+          "status": "added",
+          "sha256": "0dea8b9813804a4e72ef91e398568b655f3e6f53915b288a9a8e8e724f30b2fd"
+        },
+        "scripts/markdown_visibility.py": {
+          "source": "skills/yomiyasu/scripts/markdown_visibility.py",
+          "status": "unchanged",
+          "sha256": "94d64b9e09386842b750944f6eb553ca0a0034cbc96be992a576d00ff985e27f",
+          "upstream_sha256": "94d64b9e09386842b750944f6eb553ca0a0034cbc96be992a576d00ff985e27f"
+        },
+        "scripts/tool_guard.py": {
+          "source": null,
+          "status": "added",
+          "sha256": "dc01f96b8a8c3e37fa3df1d2727ad487ff35e2efa62614c0cd9039fb576f4044"
+        },
+        "scripts/yomiyasu_check.py": {
+          "source": "skills/yomiyasu/scripts/yomiyasu_check.py",
+          "status": "adapted",
+          "sha256": "4356c3f2863f0492a09c241a78b0c0ab2e76c06ac335665f4863cbb4443f41d4",
+          "upstream_sha256": "49b5a3492a6d1ac98085e8e34a5a0df6b813b9109159fe145004e7baee135844"
+        },
+        "scripts/yomiyasu_diff.py": {
+          "source": "skills/yomiyasu/scripts/yomiyasu_diff.py",
+          "status": "adapted",
+          "sha256": "31c68af1f37cb20aa910a27906c90910a01ec94402edf0da9013a0976805e558",
+          "upstream_sha256": "275625a234f8b00b7dfcddb5084dd1a629a0d0213df02c348420987fd3c54ab1"
+        },
+        "scripts/yomiyasu_lint.py": {
+          "source": "skills/yomiyasu/scripts/yomiyasu_lint.py",
+          "status": "adapted",
+          "sha256": "407dd08aa79f27da2f3ee19639169beafe3df1c677a73ddd184bc3f3c929f764",
+          "upstream_sha256": "d536a6d2256c559e60ab4ca237eb9f6ac34f277e5b5c284bd5640b9c39171b53"
+        }
+      }
+    }
+  }
+}

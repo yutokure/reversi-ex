@@ -22,8 +22,9 @@ from reversi_ex.editor import BoardDraft
 from reversi_ex.presentation.camera import BoardGeometry
 from reversi_ex.presentation.editor_fields import position_text_input
 from reversi_ex.presentation.game import GameUI, draw_game, run_game
+from reversi_ex.presentation.help_view import HELP_TOPICS, draw_help
 from reversi_ex.presentation.library_view import HomeLibrary
-from reversi_ex.presentation.widgets import CANVAS_SIZE, Viewport
+from reversi_ex.presentation.widgets import CANVAS_SIZE, Skin, Viewport, _wrap
 from reversi_ex.presentation.workspace_layout import toolbar_controls, workspace_layout
 from reversi_ex.storage.board_records import BoardLibrary
 from reversi_ex.storage.legacy_board import parse_legacy_board
@@ -67,12 +68,31 @@ class HomeUITests(unittest.TestCase):
     def key(self, key):
         self.game.handle(pygame.event.Event(pygame.KEYDOWN, key=key, mod=0), self.viewport)
 
+    def test_about_shows_current_version_and_has_modal_focus(self):
+        from reversi_ex import __version__
+
+        self.click("home-about")
+        with patch.object(self.game.skin, "text", wraps=self.game.skin.text) as draw_text:
+            self.assertEqual(set(self.buttons()), {"home-about-close"})
+        self.assertIn(f"バージョン {__version__}", [call.args[1] for call in draw_text.call_args_list])
+        self.key(pygame.K_ESCAPE)
+        self.assertIn("home-play", self.buttons())
+
     def test_first_launch_routes_to_play_study_editor_and_help(self):
         self.assertTrue(self.game.in_home)
         self.assertNotIn("home-continue", self.buttons())
         self.click("home-help")
-        self.assertEqual(set(self.buttons()), {"home-help-close"})
+        self.assertEqual(set(self.buttons()), {"home-help-close", *[f"help-topic-{key}" for key in HELP_TOPICS]})
+        self.assertEqual(self.game.home_help_topic, "start")
+        self.click("help-topic-modes")
+        self.assertEqual(self.game.home_help_topic, "modes")
+        self.buttons()
+        self.key(pygame.K_TAB)
+        self.key(pygame.K_TAB)
+        self.key(pygame.K_RETURN)
+        self.assertEqual(self.game.home_help_topic, "start")
         self.key(pygame.K_ESCAPE)
+        self.assertIsNone(self.game.home_help_topic)
         self.click("home-play")
         self.assertEqual((self.game.setup.width, self.game.setup.height), (8, 8))
         self.assertEqual(self.game.settings.choices.white.profile.difficulty_id.value, "normal")
@@ -88,8 +108,34 @@ class HomeUITests(unittest.TestCase):
         self.click("home-study")
         self.assertTrue(self.game.in_study)
         self.assertIsNone(self.game.study.source_match_id)
+        self.click("research-help")
+        self.assertTrue(self.game.research.modal_open)
+        self.assertEqual(self.game.research._help_topic, "research")
+        self.key(pygame.K_ESCAPE)
+        self.assertTrue(self.game.in_study)
+        self.assertFalse(self.game.research.modal_open)
         self.click("match-tab")
         self.assertTrue(self.game.in_home)
+
+    def test_help_text_fits_in_both_languages_at_maximum_text_size(self):
+        surface = pygame.Surface((1100, 800))
+        for language in ("ja", "en"):
+            skin = Skin(language=language, text_scale=1.5)
+            for key, (_, paragraphs) in HELP_TOPICS.items():
+                with self.subTest(language=language, topic=key):
+                    skin.begin((-1, -1))
+                    with (patch.object(skin, "paragraph", wraps=skin.paragraph) as draw_paragraph,
+                          patch.object(skin, "text", wraps=skin.text) as draw_text):
+                        draw_help(surface, skin, key, lambda _: None, lambda: None)
+                    captions = {call.args[1] for call in draw_text.call_args_list if call.kwargs.get("align") == "midtop"}
+                    self.assertTrue({skin.language(*label) for label, _ in HELP_TOPICS.values()} <= captions, captions)
+                    self.assertEqual(draw_paragraph.call_count, len(paragraphs))
+                    for call in draw_paragraph.call_args_list:
+                        _, message, rect = call.args
+                        font = skin.font(call.kwargs["size"], False)
+                        lines = _wrap(font, message, rect.width, rect.height // (font.get_linesize() + 1))
+                        self.assertTrue(lines, message)
+                        self.assertFalse(lines[-1].endswith("…"), message)
 
     def test_app_startup_checks_native_files_without_probing_or_launching_a_child(self):
         self.addCleanup(self.setUpClass)
@@ -110,6 +156,8 @@ class HomeUITests(unittest.TestCase):
         self.click("new")
         self.click("profile-2")
         self.click("difficulty-very_hard")
+        self.assertNotIn("ex-experiment", self.buttons())
+        self.click("picker-details")
         self.click("ex-experiment")
         self.click("choose-profile")
         self.click("confirm-setup")
@@ -125,6 +173,8 @@ class HomeUITests(unittest.TestCase):
         self.click("research-difficulty")
         self.click("research-picker-engine-ex")
         self.click("research-picker-difficulty-master")
+        self.assertNotIn("research-picker-ex-experiment", self.buttons())
+        self.click("research-picker-ex-details")
         self.click("research-picker-ex-experiment")
         self.click("research-profile-close")
         research = self.game.study.analysis_profile

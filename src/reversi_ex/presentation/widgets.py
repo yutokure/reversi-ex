@@ -311,6 +311,10 @@ class Skin:
             self.text(surface, line, (rect.x, rect.y + index * line_height), size=size, color=color, width=rect.width)
         surface.set_clip(previous_clip)
 
+    def paragraph_height(self, label: str, width: int, *, size: int = 17) -> int:
+        font = self.font(size, False)
+        return len(_wrap(font, label, width, len(label) + 1)) * (font.get_linesize() + 1)
+
     def button(
         self, surface: pygame.Surface, key: str, label: str, bounds: Bounds,
         action: Action, *, enabled: bool = True, primary: bool = False, selected: bool = False,

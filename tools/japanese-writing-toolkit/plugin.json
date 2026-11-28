@@ -1,0 +1,43 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "japanese-writing-toolkit",
+  "version": "1.0.0",
+  "description": "Skills for drafting, editing, reviewing, and localizing Japanese writing.",
+  "author": {
+    "name": "Yuto Lab"
+  },
+  "homepage": "https://github.com/yutokure/japanese-writing-toolkit",
+  "repository": "https://github.com/yutokure/japanese-writing-toolkit",
+  "license": "MIT AND Unicode-3.0",
+  "keywords": ["japanese", "writing", "editing", "localization"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Japanese Writing Toolkit",
+        "shortDescription": "Write and edit Japanese",
+        "longDescription": "Draft, edit, and review Japanese for the reader and purpose. Refine wording while preserving facts, numbers, terminology, and voice. Use focused guidance for emails, articles, technical documentation, and localization.",
+        "developerName": "Yuto Lab",
+        "category": "Productivity",
+        "websiteURL": "https://github.com/yutokure/japanese-writing-toolkit",
+        "supportURL": "https://github.com/yutokure/japanese-writing-toolkit/issues",
+        "defaultPrompt": [
+          "意味と書き手の個性を残して、この文章を自然な日本語に整えてください。",
+          "このREADMEを初心者向けにレビューし、手順や用語で迷いそうな箇所を教えてください。",
+          "このJSONの表示文言だけを推敲し、キーとプレースホルダーはそのまま残してください。"
+        ],
+        "brandColor": "#215F54",
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png"
+      },
+      "publication": {
+        "release_notes": "Initial release. Includes three adapted Japanese writing skills and a unified writing, editing, localization, and review workflow.",
+        "translations": {
+          "ja-JP": {
+            "subtitle": "日本語の執筆・推敲・品質レビュー",
+            "description": "読み手と目的に合わせて、日本語の文章を書き、推敲し、改善点を確認できます。事実や数字、用語、書き手の持ち味を保ちながら、メール、記事、技術文書、ローカライズ文言の表現を整えます。"
+          }
+        }
+      }
+    }
+  }
+}

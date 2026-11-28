@@ -9,7 +9,7 @@ from unittest.mock import PropertyMock, patch
 
 import pygame
 
-from reversi_ex.ai.profiles import DifficultyId, EngineId
+from reversi_ex.ai.profiles import EX_NATIVE_VERSION, DifficultyId, EngineId
 from reversi_ex.ai.result import EngineResult, ExCandidate
 from reversi_ex.ai.runtime import SearchReply, SearchRuntime
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings
@@ -519,6 +519,44 @@ class GameUITests(unittest.TestCase):
         self.assertEqual((self.game.setup.width, self.game.setup.height, self.game.setup.victory),
                          (8, 8, Victory.MOST))
 
+    def test_setup_dimension_entry_preserves_valid_dimensions_until_commit(self):
+        self.click("new")
+        self.click("dimension-width")
+        self.game.handle(pygame.event.Event(pygame.TEXTEDITING, text="７", start=0, length=1), self.viewport)
+        self.key(pygame.K_RETURN)
+        self.assertEqual(self.game.setup.width, 8)
+        self.game.handle(pygame.event.Event(pygame.TEXTINPUT, text="７"), self.viewport)
+        self.key(pygame.K_RETURN)
+        self.assertEqual(self.game.setup_position.topology.width, 7)
+
+        for _ in range(3):
+            self.draw()
+            self.key(pygame.K_TAB)
+        self.assertEqual(self.game.skin.focus, "dimension-height")
+        self.game.handle(pygame.event.Event(pygame.TEXTINPUT, text="９"), self.viewport)
+        self.assertEqual(self.game.setup_position.topology.height, 8)
+        self.click("width-inc")
+        topology = self.game.setup_position.topology
+        self.assertEqual((topology.width, topology.height), (8, 9))
+
+        self.click("dimension-width")
+        for invalid in ("3", "33", "1234", "1\n2", "9px", ""):
+            with self.subTest(invalid=invalid):
+                self.key(pygame.K_BACKSPACE)
+                self.game.handle(pygame.event.Event(pygame.TEXTINPUT, text=invalid), self.viewport)
+                self.click("confirm-setup")
+                self.assertEqual(self.game.setup.width, 8)
+                self.assertTrue(self.game.settings.dimension_edit.invalid)
+                self.key(pygame.K_a, pygame.KMOD_CTRL)
+        self.key(pygame.K_ESCAPE)
+        self.assertIsNone(self.game.settings.dimension_edit)
+        self.click("mode-river64")
+        self.draw()
+        keys = {button.key for button in self.game.skin.buttons}
+        self.assertTrue(keys.isdisjoint(("dimension-width", "dimension-height", "width-inc", "height-dec")))
+        self.assertEqual((self.game.setup.width, self.game.setup.height, self.game.setup.victory),
+                         (64, 32, Victory.MOST))
+
     def test_editor_trial_past_branch_and_original_draft_are_independent(self):
         self.click("new")
         self.click("mode-sandbox")
@@ -678,6 +716,37 @@ class GameUITests(unittest.TestCase):
         self.click("choose-profile")
         self.click("confirm-setup")
         self.assertIs(self.game.session.mode, Mode.CORNER_WALLS)
+
+    def test_profile_warning_uses_its_own_space_at_maximum_text_size(self):
+        self.game.skin.text_scale = 1.5
+        self.click("new")
+        self.click("profile-2")
+        self.click("difficulty-master")
+        self.assertEqual(self.game.picker[0].engine_version, EX_NATIVE_VERSION)
+        self.draw()
+        self.assertNotIn("ex-native", {button.key for button in self.game.skin.buttons})
+        self.click("picker-details")
+
+        def check_warning(expected, controls):
+            with patch.object(self.game.skin, "paragraph", wraps=self.game.skin.paragraph) as render:
+                self.draw()
+            warning, = [call.args[2] for call in render.call_args_list if call.args[1] == expected]
+            buttons = {button.key: button.rect for button in self.game.skin.buttons}
+            for key in controls:
+                self.assertFalse(warning.colliderect(buttons[key]), key)
+                self.assertTrue(self.canvas.get_rect().contains(buttons[key]), key)
+
+        for language in ("ja", "en"):
+            self.game.skin.language_id = language
+            with patch.object(self.runtime, "ex_fallback_only", return_value=True):
+                warning = self.game.profile_warning(self.game.picker[0])
+                self.assertIn("Python", warning)
+                check_warning(warning, ("picker-details", "ex-native", "ex-standard", "ex-experiment", "choose-profile"))
+
+        self.click("engine-egaroucid")
+        for status in ("bridge_missing", "eval_initialization_failed", "launch_failed"):
+            with self.subTest(status=status), patch.object(self.runtime, "native_profile_status", return_value=status):
+                check_warning(self.game._engine_status_text(status), ("picker-use-ex", "choose-profile"))
 
     def test_match_analysis_uses_human_view_and_keeps_candidate_rank(self):
         self.click("new")

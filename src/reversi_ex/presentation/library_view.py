@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 type Category = Literal["all", "match", "study", "board", "trash"]
 _MODE_LABELS = {
-    Mode.NORMAL: ("通常", "Standard"),
+    Mode.NORMAL: ("通常", "Normal"),
     Mode.CORNER_WALLS: ("四隅壁", "Corner walls"),
     Mode.LEAST: ("少数勝利", "Fewest discs"),
     Mode.RIVER64: ("リバー", "River"),
@@ -361,7 +361,7 @@ class HomeLibrary:
         self._entries = tuple(item for item in self._entries if item != entry)
         self._apply_filters()
         skin.focus = "home-library-trash"
-        self._notice = skin.language("棋譜を復元しました。", "Match restored.")
+        self._notice = skin.language("棋譜を対局の一覧に戻しました。", "Match record restored to the library.")
 
     def draw(self, surface: pygame.Surface, game: "GameUI") -> None:
         skin = game.skin
@@ -514,7 +514,8 @@ class HomeLibrary:
         buttons = []
         if self._category == "trash":
             skin.button(surface, "home-library-restore", t("棋譜を復元", "Restore record"), actions,
-                        lambda: self._restore(entry, skin), primary=True)
+                        lambda: self._restore(entry, skin), primary=True,
+                        tooltip=t("棋譜を対局の一覧に戻します。", "Return this record to the match list."))
             return
         if entry.kind == "match":
             if entry.key == "current":
@@ -544,7 +545,7 @@ class HomeLibrary:
         inside = bounds.inflate(-46, -40)
         text, actions = split_layout(inside, inside.height - skin.control_height() - 12, vertical=True)
         entry = self._selected
-        title = (t("棋譜を一覧から削除？", "Remove this match?") if entry.kind == "match"
+        title = (t("棋譜を一覧から削除しますか？", "Remove this match?") if entry.kind == "match"
                  else t("保存データを削除しますか？", "Delete this saved item?"))
         skin.text(surface, title, text.topleft, size=24, bold=True, width=text.width)
         text.y += skin.font(24, True).get_height() + 12
@@ -553,9 +554,15 @@ class HomeLibrary:
         if entry.kind == "match":
             width, height = entry.size
             summary += f"  ·  {width}×{height}  ·  {entry.key[:12]}"
-            summary += "\n" + t("研究・試遊への復帰に必要な棋譜とEXPの履歴は保持されます。",
-                                "Studies, play tests and EXP history keep access to the match record.")
-        skin.paragraph(surface, summary, text, size=18)
+            detail = t("棋譜は「削除済み棋譜」から復元できます。研究・試遊への復帰に必要な棋譜とEXPの履歴は残ります。",
+                       "Restore the record from Deleted records. Studies, play tests, and EXP history "
+                       "keep access to the match record.")
+        else:
+            detail = t("保存ファイルそのものを削除します。", "This deletes the saved file.")
+        detail_height = skin.paragraph_height(detail, text.width, size=15)
+        name, detail_bounds = split_layout(text, text.height - detail_height - 8, gap=8, vertical=True)
+        skin.paragraph(surface, summary, name, size=18)
+        skin.paragraph(surface, detail, detail_bounds, size=15)
         cancel, delete = distribute(actions, 2)
         skin.button(surface, "home-library-delete-cancel", t("キャンセル", "Cancel"), cancel,
                     lambda: setattr(self, "_delete_requested", False), shortcut="Esc")

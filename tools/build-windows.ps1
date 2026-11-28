@@ -71,6 +71,10 @@ function Copy-NativeSource([string] $Name, [string] $Expected) {
 }
 
 $commit = Resolve-Commit $repo $SourceCommit
+& git --no-replace-objects -C $repo diff --quiet $commit -- tools/build-windows.ps1
+if ($LASTEXITCODE -ne 0) {
+    throw 'Run the build recipe from the source commit to be packaged.'
+}
 $work = Join-Path $repo "build/win-$([guid]::NewGuid().ToString('N').Substring(0,12))"
 $publish = Join-Path $work 'publish'
 $app = Join-Path $work 'app'
@@ -81,8 +85,54 @@ $bridgeSource = Join-Path $sourceBundle 'bridge'
 [IO.Directory]::CreateDirectory($bridgeSource) | Out-Null
 [IO.Directory]::CreateDirectory($publish) | Out-Null
 $appZip = Join-Path $sourceBundle 'reversi-ex.zip'
-Export-Source $repo $commit $appZip @()
+Export-Source $repo $commit $appZip @('.', ':(exclude)tools/japanese-writing-toolkit')
 [IO.Compression.ZipFile]::ExtractToDirectory($appZip, $app)
+
+# The Windows file resource and manifest use the version of the archived app.
+$readVersion = @'
+import runpy
+import sys
+import tomllib
+from pathlib import Path
+
+root = Path(sys.argv[1])
+with (root / "pyproject.toml").open("rb") as config:
+    project_version = tomllib.load(config)["project"]["version"]
+app_version = runpy.run_path(str(root / "src/reversi_ex/__init__.py")).get("__version__")
+if app_version != project_version:
+    sys.exit("App version does not match pyproject.toml")
+print(app_version)
+'@
+$appVersion = & $python -I -c $readVersion $app
+if ($LASTEXITCODE -ne 0 -or $appVersion -notmatch '^\d{1,5}\.\d{1,5}\.\d{1,5}$') {
+    throw 'The source snapshot must specify a matching numeric app and project version.'
+}
+if ($appVersion.Split('.') | Where-Object { [int] $_ -gt 65535 }) {
+    throw 'Windows product version components must fit in 16 bits.'
+}
+$windowsVersion = ($appVersion -replace '\.', ', ') + ', 0'
+$versionResource = Join-Path $work 'version-info.txt'
+@"
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=($windowsVersion), prodvers=($windowsVersion), mask=0x3f, flags=0,
+    OS=0x40004, fileType=0x1, subtype=0, date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([StringTable('040904B0', [
+      StringStruct('CompanyName', 'yutokure'),
+      StringStruct('FileDescription', 'Reversi EX'),
+      StringStruct('FileVersion', '$appVersion'),
+      StringStruct('InternalName', 'ReversiEX'),
+      StringStruct('OriginalFilename', 'ReversiEX.exe'),
+      StringStruct('ProductName', 'Reversi EX'),
+      StringStruct('ProductVersion', '$appVersion')
+    ])]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+"@ | Set-Content -LiteralPath $versionResource -Encoding utf8
+
 $pygameSource = Join-Path $sourceBundle 'pygame_ce-2.5.8.tar.gz'
 Copy-File (Join-Path $repo 'build/dependencies/pygame_ce-2.5.8.tar.gz') $pygameSource
 Assert-Sha256 $pygameSource '3c8e69088ead310037972c391306ea58e74d7296b35d1890067749235fd554ba'
@@ -114,6 +164,9 @@ $nativeManifest = Read-Json $nativeBuildManifest
 $nativeCommit = $nativeLock.upstream.commit
 if ((Resolve-Commit $UpstreamRoot 'HEAD') -ne $nativeCommit -or $nativeManifest.upstream_commit -ne $nativeCommit) {
     throw "Expected upstream and native build at Egaroucid $nativeCommit."
+}
+if ($nativeManifest.upstream_source_prefix -ne 'egaroucid-upstream/src') {
+    throw 'The Egaroucid bridge must be built with the portable source prefix.'
 }
 $upstreamZip = Join-Path $sourceBundle 'egaroucid-upstream.zip'
 Export-Source $UpstreamRoot $nativeCommit $upstreamZip @('LICENSE', 'README.md', 'src/engine', 'src/console')
@@ -153,6 +206,7 @@ $target = "$nativePath/build"
 $nativeStage = Join-Path $work 'native'
 $buildArgs = @(
     '--name', 'ReversiEX', '--onedir', '--windowed', '--noupx'
+    '--version-file', $versionResource
     '--paths', (Join-Path $app 'src')
     '--specpath', $work
     '--workpath', (Join-Path $work 'pyinstaller')
@@ -277,6 +331,21 @@ try {
     $env:PYINSTALLER_CONFIG_DIR = $previousCache
 }
 
+$executable = Join-Path $runtime 'ReversiEX.exe'
+$readCertificate = @'
+import pefile
+import sys
+
+with pefile.PE(sys.argv[1], fast_load=True) as image:
+    security = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]
+    certificate = image.OPTIONAL_HEADER.DATA_DIRECTORY[security]
+    print(certificate.VirtualAddress, certificate.Size)
+'@
+$certificate = & $python -I -c $readCertificate $executable
+if ($LASTEXITCODE -ne 0 -or $certificate -ne '0 0') {
+    throw 'The Windows README documents unsigned executables. Could not verify that the build is unsigned.'
+}
+
 function Invoke-ExVerification([string] $variant) {
     $sourceReport = Join-Path $work "source-ex-$variant.json"
     $frozenReport = Join-Path $work "frozen-ex-$variant.json"
@@ -328,8 +397,8 @@ if (Test-Path -LiteralPath (Join-Path $app 'src/reversi_ex/ai/verification.py'))
     }
 }
 
-& (Join-Path $PSScriptRoot 'package-windows.ps1') -Runtime $runtime -SourceBundle $sourceBundle `
-    -SourceCommit $commit -App $app -Upstream $upstream -NativeCommit $nativeCommit `
+& (Join-Path $app 'tools/package-windows.ps1') -Runtime $runtime -SourceBundle $sourceBundle `
+    -SourceCommit $commit -AppVersion $appVersion -App $app -Upstream $upstream -NativeCommit $nativeCommit `
     -GenerationCommit $generationCommit -Environment $environment -Dependencies $dependencies `
     -NativeBinaries $nativeBinaries -NativeAssets $nativeLock.assets -FontAssets $fontLock.files `
     -ExVerification $exVerification -ExCoreBuild $exCoreBuild -ExAvx2Verification $exAvx2Verification

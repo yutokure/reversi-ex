@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 import zipfile
 from contextlib import contextmanager
@@ -485,7 +486,7 @@ class WindowsRuntimeTests(unittest.TestCase):
             self.wait_for_saved_native_study(process, directory, window, lambda result: result["source"] == "book",
                                              "No saved native opening analysis")
             # Open the analysis profile, skip book and run the timed MASTER search.
-            self.click_through(window, (920, 337), (640, 424), (881, 663))
+            self.click_through(window, (920, 337), (640, 324), (924, 704))
 
             def searching():
                 return self.native_study_children(ui_pid, variant, searching=True)
@@ -508,21 +509,75 @@ class WindowsRuntimeTests(unittest.TestCase):
 @unittest.skipUnless(PACKAGE_ROOT, "opt-in Windows distribution integrity")
 class WindowsPackageTests(unittest.TestCase):
     def test_zip_and_folder_match_their_manifest(self):
+        import pefile  # Pinned by requirements-windows.lock.
+
         output = Path(PACKAGE_ROOT)
         folder = output / "ReversiEX"
         data = json.loads((folder / "package-manifest.json").read_text(encoding="utf-8"))
         expected = data["files"]
+        self.assertEqual(data["schema"], 2)
+        self.assertRegex(data["app_commit"], r"^[0-9a-f]{40}$")
+        if source_commit := os.environ.get("REVERSI_EX_WINDOWS_COMMIT"):
+            self.assertEqual(data["app_commit"], source_commit)
+        version = data["app_version"]
+        self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
+        product_version = tuple(map(int, version.split("."))) + (0,)
+        with pefile.PE(str(folder / "ReversiEX.exe")) as executable:
+            self.assertEqual(executable.FILE_HEADER.Machine, pefile.MACHINE_TYPE["IMAGE_FILE_MACHINE_AMD64"])
+            strings = {}
+            for group in executable.FileInfo:
+                for resource in group:
+                    if resource.Key == b"StringFileInfo":
+                        for table in resource.StringTable:
+                            strings.update(table.entries)
+            self.assertEqual(strings[b"ProductName"], b"Reversi EX")
+            self.assertEqual(strings[b"OriginalFilename"], b"ReversiEX.exe")
+            for name in (b"ProductVersion", b"FileVersion"):
+                self.assertEqual(strings[name].decode("ascii"), version)
+            fixed = executable.VS_FIXEDFILEINFO[0]
+            for ms, ls in ((fixed.ProductVersionMS, fixed.ProductVersionLS),
+                           (fixed.FileVersionMS, fixed.FileVersionLS)):
+                self.assertEqual((ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF), product_version)
+            certificate = executable.OPTIONAL_HEADER.DATA_DIRECTORY[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]]
+            self.assertEqual((certificate.VirtualAddress, certificate.Size), (0, 0))
+        self.assertEqual(data["authenticode"], "unsigned")
+
         native = "_internal/native/egaroucid_bridge"
         lock = json.loads((folder / native / "asset-lock.json").read_text(encoding="utf-8"))
         self.assertEqual(data["egaroucid_commit"], lock["upstream"]["commit"])
         self.assertEqual({f"{native}/build/{name}": digest for name, digest in lock["assets"].items()},
                          {name: digest for name, digest in expected.items() if name.startswith(f"{native}/build/resources/")})
         self.assertIn(f"{native}/build/egaroucid-bridge-generic.exe", expected)
+        bridge_prefix = f"{native}/build/"
+        bridges = {name.removeprefix(bridge_prefix) for name in expected
+                   if name.startswith(f"{bridge_prefix}egaroucid-bridge-") and name.endswith(".exe")}
+        self.assertCountEqual(data["egaroucid_binaries"], bridges)
+        auto = "egaroucid-bridge-avx2.exe" in bridges
+        self.assertEqual(data["distribution"], "auto" if auto else "generic")
+        suffix = "" if auto else "-generic"
+        archive_name = f"ReversiEX-v{version}-windows-x64{suffix}.zip"
+        self.assertEqual(data["release_archive"], archive_name)
         self.assertIn("sources/bridge/build/upstream-src/engine/common.hpp", expected)
         self.assertIn("sources/egaroucid-upstream.zip", expected)
+        self.assertIn("sources/pygame_ce-2.5.8.tar.gz", expected)
+        self.assertIn("sources/packaging/build-windows.ps1", expected)
+        self.assertIn("sources/packaging/package-windows.ps1", expected)
+        for license_file in ("ReversiEX-MIT.txt", "Egaroucid-GPL-3.txt", "yu-roguelike-MIT.txt",
+                             "BIZUDPGothic-OFL.txt", "CPython.txt", "pygame-ce-LGPL.txt",
+                             "MiniRacer.txt", "MiniRacer-AUTHORS.md", "PyInstaller.txt", "Runtime-third-party.txt"):
+            self.assertIn(f"licenses/{license_file}", expected)
+        with zipfile.ZipFile(folder / "sources/egaroucid-upstream.zip") as upstream:
+            self.assertEqual(upstream.comment.decode("ascii"), data["egaroucid_commit"])
+            self.assertEqual(upstream.read("LICENSE"), (folder / "licenses/Egaroucid-GPL-3.txt").read_bytes())
         with zipfile.ZipFile(folder / "sources/reversi-ex.zip") as app:
             self.assertEqual(app.comment.decode("ascii"), data["app_commit"])
             source_files = set(app.namelist())
+            self.assertEqual(tomllib.loads(app.read("pyproject.toml").decode("utf-8"))["project"]["version"], version)
+            self.assertEqual(app.read("docs/WINDOWS_README.md"), (folder / "README.md").read_bytes())
+            self.assertEqual(data["source_archive_exclusions"], ["tools/japanese-writing-toolkit"])
+            self.assertFalse(any(name.startswith("tools/japanese-writing-toolkit/") for name in source_files))
+            for name in ("build-windows.ps1", "package-windows.ps1"):
+                self.assertEqual(app.read(f"tools/{name}"), (folder / "sources/packaging" / name).read_bytes())
             if "native/ex_core/ex_core.cpp" in source_files:
                 core = data["ex_core"]
                 self.assertEqual(core["source"], "native/ex_core/ex_core.cpp")
@@ -603,6 +658,7 @@ class WindowsPackageTests(unittest.TestCase):
                     })
                     self.assertRegex(experiment["asset_id"], r"^sha256:[0-9a-f]{64}$")
         native_build = json.loads((folder / "sources/bridge/build-manifest.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(native_build["upstream_source_prefix"], "egaroucid-upstream/src")
         for name, digest in native_build["binaries"].items():
             packaged = f"{native}/build/{name}"
             if packaged in expected:
@@ -610,7 +666,7 @@ class WindowsPackageTests(unittest.TestCase):
 
         sums = [line.split("  ", 1) for line in (output / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()]
         self.assertCountEqual([name for _, name in sums], [
-            "ReversiEX-windows-x64.zip", "ReversiEX/ReversiEX.exe", "ReversiEX/package-manifest.json",
+            archive_name, "ReversiEX/ReversiEX.exe", "ReversiEX/package-manifest.json",
         ])
         for digest, name in sums:
             with (output / name).open("rb") as handle:
@@ -619,7 +675,7 @@ class WindowsPackageTests(unittest.TestCase):
                 expected["package-manifest.json"] = digest
         self.assertEqual({path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file()},
                          set(expected))
-        with zipfile.ZipFile(output / "ReversiEX-windows-x64.zip") as archive:
+        with zipfile.ZipFile(output / archive_name) as archive:
             self.assertCountEqual([info.filename for info in archive.infolist() if not info.is_dir()],
                                   [f"ReversiEX/{name}" for name in expected])
             for name, digest in expected.items():

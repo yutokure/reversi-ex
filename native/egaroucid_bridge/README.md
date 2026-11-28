@@ -7,7 +7,7 @@
 リポジトリルートの PowerShell で実行する。MinGW-w64 GCC 14.2.0 と Git を使用した。
 
 ```powershell
-$upstream = 'C:/Users/youmi/AppData/Local/Temp/reversi-ex-reference-5886fd0/egaroucid'
+$upstream = Join-Path (Get-Location).Path 'build/references/egaroucid'
 & ./native/egaroucid_bridge/build.ps1 -UpstreamRoot $upstream
 $env:PYTHONPATH = 'src'
 $env:REVERSI_EX_NATIVE_BRIDGE_TEST = '1'

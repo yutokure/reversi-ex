@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $Runtime,
     [Parameter(Mandatory)] [string] $SourceBundle,
     [Parameter(Mandatory)] [string] $SourceCommit,
+    [Parameter(Mandatory)] [string] $AppVersion,
     [Parameter(Mandatory)] [string] $App,
     [Parameter(Mandatory)] [string] $Upstream,
     [Parameter(Mandatory)] [string] $NativeCommit,
@@ -28,8 +29,9 @@ foreach ($name in @('build-windows.ps1', 'package-windows.ps1')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $recipe
 }
 
-$docs = Join-Path (Split-Path -Parent $PSScriptRoot) 'docs'
-Copy-Item -LiteralPath (Join-Path $docs 'WINDOWS_DISTRIBUTION.md') -Destination (Join-Path $Runtime 'README.md')
+$docs = Join-Path $App 'docs'
+Copy-Item -LiteralPath (Join-Path $docs 'WINDOWS_README.md') -Destination (Join-Path $Runtime 'README.md')
+Copy-Item -LiteralPath (Join-Path $docs 'WINDOWS_DISTRIBUTION.md') -Destination $recipe
 $licenses = @{
     'ReversiEX-MIT.txt' = Join-Path $App 'LICENSE'
     'Egaroucid-GPL-3.txt' = Join-Path $Upstream 'LICENSE'
@@ -99,10 +101,22 @@ $unusedFont = Join-Path $Runtime '_internal/pygame/freesansbold.ttf'
 if (Test-Path -LiteralPath $unusedFont) { Remove-Item -LiteralPath $unusedFont }
 
 Move-Item -LiteralPath $SourceBundle -Destination (Join-Path $Runtime 'sources')
+$variant = 'generic'
+$zipName = "ReversiEX-v$AppVersion-windows-x64-generic.zip"
+if ($NativeBinaries.Contains('egaroucid-bridge-avx2.exe')) {
+    $variant = 'auto'
+    $zipName = "ReversiEX-v$AppVersion-windows-x64.zip"
+}
 $manifest = [ordered]@{
-    schema = 1
+    schema = 2
+    app_version = $AppVersion
     app_commit = $SourceCommit
+    distribution = $variant
+    release_archive = $zipName
+    authenticode = 'unsigned'
+    source_archive_exclusions = @('tools/japanese-writing-toolkit')
     egaroucid_commit = $NativeCommit
+    egaroucid_binaries = @($NativeBinaries.Keys)
     yu_roguelike_commit = $GenerationCommit
     windows_machine = 'AMD64'
     python = $Environment.python
@@ -116,10 +130,9 @@ foreach ($file in Get-ChildItem -LiteralPath $Runtime -Recurse -File -Force | So
     $relative = [IO.Path]::GetRelativePath($Runtime, $file.FullName).Replace('\', '/')
     $manifest.files[$relative] = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
 }
-$manifest | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 -LiteralPath (Join-Path $Runtime 'package-manifest.json')
+$manifest | ConvertTo-Json -Depth 16 | Set-Content -Encoding utf8 -LiteralPath (Join-Path $Runtime 'package-manifest.json')
 
 $output = Split-Path -Parent $Runtime
-$zipName = 'ReversiEX-windows-x64.zip'
 [IO.Compression.ZipFile]::CreateFromDirectory($Runtime, (Join-Path $output $zipName),
     [IO.Compression.CompressionLevel]::Optimal, $true)
 @($zipName, 'ReversiEX/ReversiEX.exe', 'ReversiEX/package-manifest.json') | ForEach-Object {

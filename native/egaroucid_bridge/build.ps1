@@ -5,6 +5,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $upstream = (Resolve-Path -LiteralPath $UpstreamRoot).Path
+$upstreamSource = $upstream.Replace('\', '/') + '/src'
+$upstreamSourcePrefix = 'egaroucid-upstream/src'
+$sourcePathFlag = "-ffile-prefix-map=$upstreamSource=$upstreamSourcePrefix"
 $lock = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'asset-lock.json') |
     ConvertFrom-Json
 $commit = & git --no-optional-locks -C $upstream rev-parse HEAD
@@ -51,6 +54,7 @@ try {
         compiler = $compiler
         compiler_target = $target
         source_date_epoch = $sourceDateEpoch
+        upstream_source_prefix = $upstreamSourcePrefix
         variants = $variants
         upstream_commit = $commit
         bridge_source_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath 'bridge.cpp').Hash.ToLowerInvariant()
@@ -85,9 +89,9 @@ try {
     $buildId.bridge_engine_common_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $commonPath).Hash.ToLowerInvariant()
     foreach ($variant in $variants.Keys) {
         $flags = $variants[$variant].flags
-        & g++ @flags '-I' 'build/upstream-src' '-I' "$upstream/src" 'bridge.cpp' '-o' "build/egaroucid-bridge-$variant.exe"
+        & g++ @flags $sourcePathFlag '-I' 'build/upstream-src' '-I' $upstreamSource 'bridge.cpp' '-o' "build/egaroucid-bridge-$variant.exe"
         if ($LASTEXITCODE -ne 0) { throw "$variant bridge build failed" }
-        & g++ @flags '-I' "$upstream/src" 'console_reference.cpp' '-o' "build/egaroucid-console-$variant.exe"
+        & g++ @flags $sourcePathFlag '-I' $upstreamSource 'console_reference.cpp' '-o' "build/egaroucid-console-$variant.exe"
         if ($LASTEXITCODE -ne 0) { throw "$variant Console build failed" }
         foreach ($name in @("egaroucid-bridge-$variant.exe", "egaroucid-console-$variant.exe")) {
             $buildId.binaries[$name] = (Get-FileHash -Algorithm SHA256 -LiteralPath "build/$name").Hash.ToLowerInvariant()

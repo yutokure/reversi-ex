@@ -39,7 +39,7 @@ def outcome_label(skin: Skin, score: int) -> str:
         return skin.language("勝ち確定", "Win proven")
     if score < 0:
         return skin.language("負け確定", "Loss proven")
-    return skin.language("引分け確定", "Draw proven")
+    return skin.language("引き分け確定", "Draw proven")
 
 
 def evaluation_label(skin: Skin, result: EngineResult, score: int | None) -> str:
@@ -48,7 +48,7 @@ def evaluation_label(skin: Skin, result: EngineResult, score: int | None) -> str
     if result.value_kind == "win_draw_loss":
         return outcome_label(skin, score)
     units = {
-        "ex_points": ("EX pt", "EX pt"),
+        "ex_points": ("EX点", "EX pt"),
         "egaroucid_disc_difference": ("石差・Egaroucid方式", "discs · Egaroucid"),
         "terminal_disc_difference": ("確定石差・実石数", "discs · actual, final"),
         "confirmed_disc_difference": ("確定石差・実石数", "discs · actual, exact"),

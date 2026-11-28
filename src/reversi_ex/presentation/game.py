@@ -14,7 +14,8 @@ import pygame
 
 from reversi_ex.ai.native import check_native_installation
 from reversi_ex.ai.profiles import (
-    DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile, set_ex_experiment, set_native_ex,
+    EX_NATIVE_VERSION, DifficultyId, EngineId, EngineProfile, master_ms_options, resolve_profile, set_ex_experiment,
+    set_native_ex,
 )
 from reversi_ex.ai.runtime import SearchReply, SearchRequest, SearchRuntime, capability_reason
 from reversi_ex.application.configuration import AiSeatConfig, AnalysisConfig, MatchSettings, ModeSetup
@@ -41,6 +42,7 @@ from .audio import FeedbackController
 from .board_view import square_name
 from .camera import BoardCamera, BoardGeometry
 from .editor import EditorScreen, copy_board_text, export_board_text, legacy_board_format_note
+from .editor_fields import EditorField, position_text_input
 from .game_view import draw_game as draw_workspace
 from .home_view import draw_home
 from .library_view import HomeLibrary
@@ -66,6 +68,13 @@ class LegacyBoardExport:
 
 
 @dataclass(slots=True)
+class DimensionEdit:
+    axis: Literal["width", "height"]
+    field: EditorField
+    invalid: bool = False
+
+
+@dataclass(slots=True)
 class SettingsDialog:
     choices: MatchSettings
     live: bool
@@ -73,6 +82,7 @@ class SettingsDialog:
     issues: dict[Color, str] | None = None
     trial: TrialStart | None = None
     study_origin: StudyOrigin | None = None
+    dimension_edit: DimensionEdit | None = None
 
 
 @dataclass(slots=True)
@@ -93,6 +103,7 @@ def data_directory() -> Path:
 
 
 _ARROWS = {pygame.K_LEFT: (-1, 0), pygame.K_RIGHT: (1, 0), pygame.K_UP: (0, -1), pygame.K_DOWN: (0, 1)}
+_DIMENSION_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
 _RESULT_STATUSES = {"ok", "complete", "partial", "timeout"}
 _STUDIES_PER_PAGE = 4
 _DEFAULT_KEYS = {"legal_move": "l", "history_first": "home", "history_latest": "end"}
@@ -138,7 +149,8 @@ class GameUI:
         self.session = session if session is not None else GameSession.start(settings=self._next_match_settings(MatchSettings()))
         self.in_home = start_home
         self.has_match = session is not None or not start_home
-        self.home_help = False
+        self.home_about = False
+        self.home_help_topic: str | None = None
         self.home_records: HomeLibrary | None = None
         self.setup_mode = Mode.NORMAL
         self.mode_setups = {mode: ModeSetup.defaults(mode) for mode in Mode}
@@ -163,6 +175,7 @@ class GameUI:
         self._trial_drafts: dict[str, BoardDraft] = {}
         self.settings: SettingsDialog | None = None
         self.picker: tuple[EngineProfile, Color | None] | None = None
+        self.picker_details_open = False
         self._picker_profiles: dict[tuple[EngineId, DifficultyId], EngineProfile] = {}
         self.legacy_export: LegacyBoardExport | None = None
         self.skin = Skin(language=self.preferences.language, text_scale=self.preferences.text_scale)
@@ -670,6 +683,7 @@ class GameUI:
 
     def _replace_match(self, game: GameSession, *, preserve_previous: bool) -> None:
         self._cancel_generation()
+        self._finish_dimension_edit(commit=False)
         self.picker = None
         self.match_study_dialog = None
         self.settings = None
@@ -682,6 +696,7 @@ class GameUI:
             else:
                 self.session.end()
         self.session = game
+        self.skin.begin(self.skin.pointer)
         self.match_tools_open = False
         self._suspended_matches.pop(game.match_id, None)
         game.activate()
@@ -721,6 +736,7 @@ class GameUI:
         self._open_settings(live=True)
 
     def _open_settings(self, *, live: bool) -> None:
+        self._finish_dimension_edit(commit=False)
         active = not (self.in_study or self.in_home) and self.session.phase is MatchPhase.ACTIVE
         if active:
             self.session.suspend()
@@ -736,6 +752,7 @@ class GameUI:
         if self.picker is not None:
             self.picker = None
         elif self.settings is not None:
+            self._finish_dimension_edit(commit=False)
             if self.settings.trial is not None:
                 self.editor.draft.return_to_draft()
             elif not self.settings.live and self.settings.study_origin is None:
@@ -782,6 +799,46 @@ class GameUI:
     def change_dimensions(self, width: int, height: int) -> None:
         self._change_board_setup(width=width, height=height)
 
+    def step_dimension(self, axis: Literal["width", "height"], delta: int) -> None:
+        definition = MODE_DEFINITIONS[self.setup_mode]
+        index = 0 if axis == "width" else 1
+        value = getattr(self.setup, axis) + delta
+        if definition.min_size[index] <= value <= definition.max_size[index]:
+            self._change_board_setup(**{axis: value})
+
+    def edit_dimension(self, axis: Literal["width", "height"]) -> None:
+        dialog = self.settings
+        key = f"dimension-{axis}"
+        self.skin.focus = key
+        if dialog.dimension_edit is None:
+            field = EditorField("", 16, str(getattr(self.setup, axis)), multiline=True)
+            dialog.dimension_edit = DimensionEdit(axis, field)
+            pygame.key.start_text_input()
+        self._position_dimension_input(self._viewport)
+
+    def _position_dimension_input(self, viewport: Viewport) -> None:
+        if self.settings is not None and (edit := self.settings.dimension_edit) is not None:
+            key = f"dimension-{edit.axis}"
+            if bounds := next((button.rect for button in self.skin.buttons if button.key == key), None):
+                position_text_input(bounds, viewport)
+
+    def _finish_dimension_edit(self, *, commit: bool) -> bool:
+        dialog = self.settings
+        if dialog is None or (edit := dialog.dimension_edit) is None:
+            return True
+        if commit:
+            value = edit.field.text.translate(_DIMENSION_DIGITS)
+            definition = MODE_DEFINITIONS[self.setup_mode]
+            index = 0 if edit.axis == "width" else 1
+            if (len(value) > 2 or not value.isascii() or not value.isdecimal()
+                    or not definition.min_size[index] <= int(value) <= definition.max_size[index]):
+                edit.invalid = True
+                return False
+            self._change_board_setup(**{edit.axis: int(value)})
+        dialog.dimension_edit = None
+        pygame.key.stop_text_input()
+        return True
+
     def select_victory(self, victory: Victory) -> None:
         self._change_board_setup(victory=victory)
 
@@ -825,7 +882,11 @@ class GameUI:
 
     def _open_profile(self, profile: EngineProfile, target: Color | None) -> None:
         self._picker_profiles.clear()
+        self.picker_details_open = False
         self.picker = profile, target
+
+    def toggle_picker_details(self) -> None:
+        self.picker_details_open = not self.picker_details_open
 
     def _pick_profile(self, engine: EngineId, difficulty: DifficultyId) -> None:
         profile, target = self.picker
@@ -876,6 +937,11 @@ class GameUI:
     def profile_warning(self, profile: EngineProfile) -> str:
         if reason := self.profile_incompatibility(profile):
             return reason
+        if profile.engine_version == EX_NATIVE_VERSION and self.runtime.ex_fallback_only():
+            return self.skin.language(
+                "EXのネイティブ版を利用できないため、Python版で探索します。",
+                "The EX native backend is unavailable. EX will search with its Python backend.",
+            )
         if (position := self._profile_position()) is None:
             return ""
         status = self.runtime.native_profile_status(position, profile)
@@ -898,6 +964,8 @@ class GameUI:
             self._clear_setup_issue()
 
     def confirm_setup(self) -> None:
+        if not self._finish_dimension_edit(commit=True):
+            return
         dialog = self.settings
         if dialog.live:
             for color in (Cell.BLACK, Cell.WHITE):
@@ -1759,6 +1827,9 @@ class GameUI:
         if self.in_editor and self.settings is None and not self.preferences_open:
             self.editor.handle_event(event, viewport)
             return
+        if self.settings is not None and self.settings.dimension_edit is not None:
+            if self._handle_dimension_event(event, viewport):
+                return
         modal = (self.settings is not None or self.picker is not None or self.match_study_dialog is not None
                  or self.dungeon_details_open
                  or self.preferences_open or self.legacy_export is not None)
@@ -1788,6 +1859,48 @@ class GameUI:
             self._pan_point = None
         elif board_visible:
             self._handle_camera_input(event, viewport)
+
+    def _handle_dimension_event(self, event: pygame.event.Event, viewport: Viewport) -> bool:
+        edit = self.settings.dimension_edit
+        field = edit.field
+        if event.type == pygame.TEXTEDITING:
+            field.composition = event.text
+        elif event.type == pygame.TEXTINPUT:
+            field.composition = ""
+            field.insert(event.text)
+            edit.invalid = False
+        elif event.type == pygame.KEYDOWN:
+            if field.composition:
+                return True
+            if event.key == pygame.K_ESCAPE:
+                self._finish_dimension_edit(commit=False)
+            elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_TAB):
+                if self._finish_dimension_edit(commit=True) and event.key == pygame.K_TAB:
+                    self._handle_key(event.key, getattr(event, "mod", 0))
+            else:
+                previous = field.text
+                try:
+                    field.key(event)
+                except pygame.error:
+                    return True
+                if field.text != previous:
+                    edit.invalid = False
+        elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            point = viewport.logical(event.pos)
+            target = next((button.key for button in self.skin.buttons if button.rect.collidepoint(point)), None)
+            if target in (f"dimension-{edit.axis}", "close-setup"):
+                return False
+            if not field.composition and self._finish_dimension_edit(commit=True):
+                return False
+            self.skin.cancel_press()
+        elif event.type in (pygame.WINDOWRESIZED, pygame.WINDOWSIZECHANGED):
+            self._position_dimension_input(viewport)
+        elif event.type == pygame.WINDOWFOCUSLOST:
+            field.composition = ""
+            return False
+        else:
+            return False
+        return True
 
     def _handle_camera_input(self, event: pygame.event.Event, viewport: Viewport) -> None:
         if event.type == pygame.MOUSEWHEEL:
@@ -1827,6 +1940,8 @@ class GameUI:
             self.skin.cycle_focus(bool(mods & pygame.KMOD_SHIFT), board=board_visible)
             if self.skin.focus == "board":
                 self.camera.reveal(self.board_focus)
+            elif self.skin.focus in ("dimension-width", "dimension-height"):
+                self.skin.activate_focused()
         elif key == pygame.K_ESCAPE:
             if self.dungeon_details_open:
                 self.close_dungeon_details()
@@ -1838,8 +1953,10 @@ class GameUI:
                 self.close_legacy_export()
             elif self.settings is not None or self.picker is not None:
                 self.close_dialog()
+            elif self.in_home and self.home_about:
+                self.home_about = False
             elif self.in_home:
-                self.home_help = False
+                self.home_help_topic = None
                 self.close_home_records()
             elif self.in_study:
                 self.show_match()
