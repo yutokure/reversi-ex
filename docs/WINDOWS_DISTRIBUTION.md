@@ -1,10 +1,8 @@
-# リバーシEX Windows x64 配布
+# リバーシEX Windows x64 配布手順
 
-ZIP全体を展開し、`ReversiEX/ReversiEX.exe` を開いてください。Windows 10／11 x64向けのフォルダー型配布です。`_internal` はexeと同じフォルダーに置きます。利用者によるPython、Node.js、C++開発環境のインストールとネット接続は不要です。保存先は `%LOCALAPPDATA%\ReversiEX` です。
+Version 1.0.0の開発・配布担当者向けの手順です。遊び方と起動方法は [Windows配布版のREADME](WINDOWS_README.md) を参照してください。
 
-実機確認用のRX09候補は `dist/RX09-10f4f09/ReversiEX-windows-x64.zip` です。アプリコミットは `10f4f0943e4fc1f4c865910fe2c4636760b0de37`、ZIPのSHA-256は `8001445cd2d6303d9074ab77f953f4174c6d73df98fc8ba85d81470b9bd3d894` です。ZIPと同梱物の照合には、同じフォルダーの `SHA256SUMS.txt` と `ReversiEX/package-manifest.json` を使用できます。
-
-GenericのEgaroucidブリッジは常に入ります。AVX2を含む配布では、対応するCPUとOSでアプリがAVX2版を選択します。Genericで確認する場合は起動するPowerShellプロセスの `REVERSI_EX_FORCE_GENERIC` を `1` に設定できます。
+通常版 `ReversiEX-v1.0.0-windows-x64.zip` は、CPUとOSの対応状況に合わせてEXとEgaroucidのGenericまたはAVX2を選択します。互換性を確認する際は、Generic単体版 `ReversiEX-v1.0.0-windows-x64-generic.zip` を使うか、通常版を起動するPowerShellで `REVERSI_EX_FORCE_GENERIC=1` を設定します。
 
 ## 依存ライブラリと資産
 
@@ -21,21 +19,24 @@ Egaroucid資産の相対パスとSHA-256は `_internal/native/egaroucid_bridge/a
 
 [Yu RoguelikeのMIT本文](https://github.com/yutokure/yu-roguelike/blob/465c38e74a9cd9450c31bc2f9a09e75082e7ff6f/LICENCE) [BIZ UDPGothicのOFL本文](https://github.com/googlefonts/morisawa-biz-ud-gothic/blob/18934af56b9c003ca58c54bffbf226848cb11032/OFL.txt) [CPython 3.13.7](https://www.python.org/downloads/release/python-3137/) [pygame-ce 2.5.8](https://github.com/pygame-community/pygame-ce/releases/tag/2.5.8) [PyMiniRacer 0.14.1](https://github.com/bpcreech/PyMiniRacer/tree/v0.14.1) [PyInstaller 6.22.3](https://github.com/pyinstaller/pyinstaller/tree/v6.22.3)
 
+Windows用CPythonに含まれるMicrosoft Distributable Codeを利用または再配布する場合は、同梱の `licenses/CPython.txt` にある「Additional Conditions for this Windows binary build」への同意が必要です。条件の適用範囲は同節に記載されたMicrosoftのコードです。ZIPを再配布する際も利用者への案内とライセンス本文を添付します。
+
 ## 対応ソース
 
-同じZIPに `sources/reversi-ex.zip`（アプリをビルドしたGitコミット）、`sources/egaroucid-upstream.zip`（固定版のエンジンとConsoleソース、README、GPL本文）、`sources/bridge/`（ビルドしたブリッジソースと適用後のヘッダー、ビルドレシピ、ビルドマニフェスト）、`sources/packaging/`（実行した配布レシピ）、`sources/pygame_ce-2.5.8.tar.gz`（LGPL対応ソース）を収録します。Egaroucidの変更点は制御スレッドで共有する `global_searching` のアトミック化と別プロセス用ブリッジです。評価とbook等の固定入力は配布の `_internal/native/egaroucid_bridge/build/resources` にあります。
+同じZIPに `sources/reversi-ex.zip`（アプリをビルドしたGitコミット。開発時に使う日本語執筆Toolkitのディレクトリを除く）、`sources/egaroucid-upstream.zip`（固定版のエンジンとConsoleソース、README、GPL本文）、`sources/bridge/`（ビルドしたブリッジソースと適用後のヘッダー、ビルドレシピ、ビルドマニフェスト）、`sources/packaging/`（実行した配布レシピ）、`sources/pygame_ce-2.5.8.tar.gz`（LGPL対応ソース）を収録します。Egaroucidの変更点は制御スレッドで共有する `global_searching` のアトミック化と別プロセス用ブリッジです。評価と定石帳などの固定入力は配布の `_internal/native/egaroucid_bridge/build/resources` にあります。
 
 配布物だけからブリッジを再コンパイルするには、`sources/egaroucid-upstream.zip` を `sources/upstream` に展開し、`sources/bridge` で下記を実行します。GCCの版、フラグ、対応するソースとバイナリのハッシュは `build-manifest.json` に記録されています。AVX2への再ビルドは `variants.avx2.flags` とAVX2用の出力名を使います。
 
 ```powershell
 $build = Get-Content -Raw ./build-manifest.json | ConvertFrom-Json
 $flags = $build.variants.generic.flags ?? $build.flags
+$source = (Resolve-Path ../upstream/src).Path.Replace('\', '/')
+$map = "-ffile-prefix-map=$source=$($build.upstream_source_prefix)"
 $env:SOURCE_DATE_EPOCH = $build.source_date_epoch
-g++ @flags -I build/upstream-src -I ../upstream/src bridge.cpp -o build/egaroucid-bridge-generic.exe
+g++ @flags $map -I build/upstream-src -I $source bridge.cpp -o build/egaroucid-bridge-generic.exe
 ```
 
-コンパイル先を変えると、アサーション用に埋め込まれる `console/lib/json.hpp` のパスが変わり、EXEのSHA-256も変わります。
-同じGCCと元の参照パスでバイト単位の一致を確認する場合は、上記のg++引数に `"-fmacro-prefix-map=../upstream/src=$originalUpstream/src"` を加えます。`$originalUpstream` には当初のビルドで使った固定版checkoutの絶対パスを指定します。
+`-ffile-prefix-map` は、`console/lib/json.hpp` のアサーションに含まれるパスを `egaroucid-upstream/src` で始まる表記に揃えます。旧候補の再現手順は、その候補に同梱したレシピを参照してください。
 
 ## 作成手順
 
@@ -54,20 +55,22 @@ git clone https://github.com/yutokure/yu-roguelike.git $generation
 git -C $generation checkout --detach 465c38e74a9cd9450c31bc2f9a09e75082e7ff6f
 ```
 
-最終組み込み対象のコミットをcheckoutした後、同じPowerShellでブリッジと配布物を作ります。配布スクリプトは `-SourceCommit` の内容を展開します。再作成する場合は `-OutputDirectory` に新しいフォルダーの名前を指定してください。
+配布するコミットをクリーンな作業ツリーにチェックアウトし、ブリッジと2種類の配布物を作ります。正式配布では、マージ後の `main` のコミットを指定します。作り直す場合は `-OutputDirectory` に未作成のパスを指定します。
 
 ```powershell
 $commit = git rev-parse HEAD
 & ./native/egaroucid_bridge/build.ps1 -UpstreamRoot $native
 & ./tools/build-windows.ps1 -UpstreamRoot $native -GenerationRoot $generation -SourceCommit $commit `
-    -OutputDirectory 'dist/Windows-日本語' -IncludeAvx2
+    -OutputDirectory 'dist/Windows-日本語-auto' -IncludeAvx2
+& ./tools/build-windows.ps1 -UpstreamRoot $native -GenerationRoot $generation -SourceCommit $commit `
+    -OutputDirectory 'dist/Windows-日本語-generic'
 ```
 
-Generic単体の配布は `-IncludeAvx2` を省きます。作成先には `ReversiEX/`、`ReversiEX-windows-x64.zip`、`SHA256SUMS.txt` が出ます。ZIPとフォルダーに含まれる各ファイルのハッシュは `ReversiEX/package-manifest.json` にあります。出力とビルド作業域はGit対象外です。
+各出力先には `ReversiEX/`、その構成のZIPとローカル検証用の `SHA256SUMS.txt` ができます。`ReversiEX/package-manifest.json` には製品バージョン、アプリと上流のコミット、同梱したバイナリ、ZIP内の各ファイルのSHA-256を記録します。出力とビルド作業域はGitの追跡対象外です。
 
 EXAI以降のソースでは、ビルド時に展開したソースと凍結したexeでEXの探索ワーカーを起動します。壁付き7×9の少数勝利局面を使い、対局の最善手と解析の全候補が黒視点の実石差−4を確定することを検査します。EXの版、全6プロファイルの指紋と探索結果が一致した場合に限り、配布マニフェストの `ex_verification` に結果を記録してZIPを作成します。
 
-GitHub Actionsの `Windows candidate` は、対象ファイルを変更するPRのコミットから同じ手順で候補を作成し、ZIPとハッシュを実行結果に添付します。画面操作と別Windows実機の確認は下記の手順で行います。
+GitHub Actionsの `Windows candidate` は、対象ファイルを変更するPRのコミット、または手動実行で指定したコミットから候補を作ります。両構成のZIPと展開版がテストを通過すると、成果物 `ReversiEX-windows-x64-release-files` に2種類のZIPと公開用の `SHA256SUMS.txt` が揃います。手元で公開用ハッシュを作る場合も、2種類のZIPだけをファイル名付きで記録します。正式版は両ZIPの `app_commit` をタグが指す `main` のコミットと照合します。
 
 ## Windowsでの確認
 
@@ -75,14 +78,22 @@ GitHub Actionsの `Windows candidate` は、対象ファイルを変更するPR�
 
 ```powershell
 $env:PYTHONPATH = 'src'
-$env:REVERSI_EX_WINDOWS_PACKAGE = (Resolve-Path 'dist/Windows-日本語').Path
-$env:REVERSI_EX_SMOKE = Join-Path $env:REVERSI_EX_WINDOWS_PACKAGE 'ReversiEX/ReversiEX.exe'
+$env:REVERSI_EX_WINDOWS_COMMIT = git rev-parse HEAD
+$env:REVERSI_EX_WINDOWS_PACKAGE = (Resolve-Path 'dist/Windows-日本語-auto').Path
+$zip = Get-ChildItem -LiteralPath $env:REVERSI_EX_WINDOWS_PACKAGE -File -Filter '*.zip'
+$extract = Join-Path $env:TEMP ('配布検証-' + [guid]::NewGuid())
+Expand-Archive -LiteralPath $zip.FullName -DestinationPath $extract
+$env:REVERSI_EX_SMOKE = Join-Path $extract 'ReversiEX/ReversiEX.exe'
 $env:REVERSI_EX_SMOKE_GAME = '1'
 $env:REVERSI_EX_SMOKE_GENERATION = '1'
 & ./.venv/Scripts/python.exe -B -m unittest discover -s tests -p 'test_runtime_windows.py' -v
 ```
 
 ソースのsmokeは `REVERSI_EX_SMOKE=source` で別に実行できます。Generic強制のsmokeでは `REVERSI_EX_FORCE_GENERIC=1` を設定し、終了後に削除します。
+
+## RX09の配布候補
+
+実機確認用の候補は `dist/RX09-10f4f09/ReversiEX-windows-x64.zip` です。アプリコミットは `10f4f0943e4fc1f4c865910fe2c4636760b0de37`、ZIPのSHA-256は `8001445cd2d6303d9074ab77f953f4174c6d73df98fc8ba85d81470b9bd3d894` です。
 
 ## EXAIの配布候補
 

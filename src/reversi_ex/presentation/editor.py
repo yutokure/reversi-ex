@@ -151,7 +151,7 @@ class EditorScreen:
         self.draft.import_position(position)
         self.board.fit()
         self._focus = None
-        self.notice = self.skin.language("旧盤面を読み込みました。", "Imported an EX board.")
+        self.notice = self.skin.language("旧EX形式の盤面を読み込みました。", "Imported a legacy EX board.")
 
     def _copy_board(self) -> None:
         copy_board_text(self.draft.position)
@@ -562,9 +562,14 @@ class EditorScreen:
         if self.draft.dirty:
             skin.status(surface, t("未保存の変更", "Unsaved changes"),
                         (area.x, 72, title_width, 28))
+        tips = {
+            "save": t("名前を付けて盤面をライブラリに保存します。", "Name this board and save it in the library."),
+            "try": t("作った盤面で対局を試します。試遊を始める前の原稿にはあとで戻れます。",
+                     "Test a match on this board. You can return to your draft afterward."),
+        }
         for (key, label, action, enabled, primary, shortcut), width in zip(controls, widths):
             skin.button(surface, key, label, (x, 29, width, height), action, enabled=enabled,
-                        primary=primary, shortcut=shortcut)
+                        primary=primary, shortcut=shortcut, tooltip=tips.get(key))
             x += width + 8
 
     def _draw_board_panel(self, surface: pygame.Surface, pane: pygame.Rect,
@@ -652,6 +657,8 @@ class EditorScreen:
         most = state.position.victory is Victory.MOST
         y = area.y
         height = skin.control_height(min_height=42)
+        turn_tip = t("「担当色から」を選ぶと、試遊では自分が担当する色から始まります。",
+                     "Choose Player color to give that color the first turn in the test match.")
         for key, label, value, action in (
             ("resize", t("盤面サイズ", "Dimensions"), f"{topology.width} × {topology.height}", self._resize_dialog),
             ("player", t("試遊での担当色", "Player color in trial"), colors[state.player_color],
@@ -663,7 +670,8 @@ class EditorScreen:
         ):
             skin.text(surface, label, (area.x, y), size=18, bold=True)
             y += skin.font(18, True).get_height() + 8
-            skin.button(surface, key, value, (area.x, y, area.width, height), action)
+            skin.button(surface, key, value, (area.x, y, area.width, height), action,
+                        tooltip=turn_tip if key == "turn" else None)
             y += height + 16
 
     def _draw_records(self, surface: pygame.Surface, area: pygame.Rect) -> None:

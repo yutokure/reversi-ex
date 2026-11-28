@@ -11,7 +11,7 @@ import pygame
 
 from reversi_ex.ai.profiles import (
     EX_EXPERIMENTAL_VERSION, EX_NATIVE_VERSION, DifficultyId, EngineId, EngineProfile, master_ms_options,
-    resolve_profile, set_ex_experiment, set_native_ex,
+    resolve_profile, set_ex_experiment, set_native_ex, supports_ex_experiment,
 )
 from reversi_ex.ai.result import Candidate, EngineResult
 from reversi_ex.ai.runtime import SearchRuntime, capability_reason
@@ -33,7 +33,8 @@ from reversi_ex.study.standard import (
 from . import palette
 from .board_view import BoardGeometry, draw_board, square_name
 from .editor_fields import EditorField, position_text_input
-from .profile_controls import draw_ex_experiment, draw_profile_choices, profile_description
+from .help_view import draw_help
+from .profile_controls import draw_ex_experiment, draw_profile_choices, ex_edition_label, profile_description
 from .research_graph import draw_graph, move_numbers
 from .research_library import ResearchLibraryView
 from .table_view import DIFFICULTY_LABELS, ENGINE_LABELS, color_label, evaluation_label, outcome_label
@@ -54,7 +55,7 @@ _TERMS = {
     "exact": ("確定", "Exact"), "unreported": ("境界の報告なし", "Bound unreported"),
     "upper": ("上限", "Upper bound"), "lower": ("下限", "Lower bound"),
     "actual_discs": ("実石数方式", "Actual-disc scoring"),
-    "wdl": ("勝敗", "Win/draw/loss"),
+    "wdl": ("勝敗評価", "Win/draw/loss"),
     "egaroucid_discs": ("Egaroucid方式", "Egaroucid scoring"),
     "ex_pt_v1_most": ("EX v1 多数勝利", "EX v1 most-discs"),
     "ex_pt_v1_least": ("EX v1 少数勝利", "EX v1 fewest-discs"),
@@ -72,8 +73,8 @@ _TERMS = {
     "tt": ("置換表", "Transposition table"),
     "partial": ("完了済みの途中結果", "Completed checkpoint"),
     "fallback": ("暫定手", "Fallback"), "none": ("評価なし", "No evaluation"),
-    "discs": ("石", "discs"),
-    "terminal_line_disc_difference": ("読み切った手順の実石差", "Actual discs in resolved line"),
+    "discs": ("石", "discs"), "pt": ("EX点", "pt"),
+    "terminal_line_disc_difference": ("手順上の実石差", "Actual discs in resolved line"),
     "depth_limit": ("深さ上限", "Depth limit reached"), "node_limit": ("ノード上限", "Node limit reached"),
     "invalid_checkpoint": ("探索結果の検証エラー", "Checkpoint validation failed"),
     "worker_exit": ("ワーカー異常終了", "Worker exited"),
@@ -253,6 +254,8 @@ class ResearchPanel:
         self._reveal_branch: int | None = None
         self._entry: _TextEntry | None = None
         self._profile_open = False
+        self._profile_details_open = False
+        self._help_topic: str | None = None
         self._viewport: Viewport | None = None
         self._skin: Skin | None = None
         self._library = StudyLibrary(self._save_dir)
@@ -276,7 +279,8 @@ class ResearchPanel:
 
     @property
     def modal_open(self) -> bool:
-        return self._profile_open or self._pending_retirement is not None or self._restoration is not None
+        return (self._help_topic is not None or self._profile_open
+                or self._pending_retirement is not None or self._restoration is not None)
 
     def update(self) -> None:
         if self._auto_for != self._selection:
@@ -300,6 +304,7 @@ class ResearchPanel:
         self._auto_for = self._selection
         self._pv_due = None
         self._profile_open = False
+        self._help_topic = None
         self._pending_retirement = None
         self._restoration = None
         self.analysis.stop()
@@ -610,7 +615,9 @@ class ResearchPanel:
                         lambda: self._end_text(save=False))
 
     def _escape(self) -> bool:
-        if self._profile_open:
+        if self._help_topic is not None:
+            self._help_topic = None
+        elif self._profile_open:
             self._profile_open = False
         elif self._pending_retirement is not None:
             self._pending_retirement = None
@@ -765,7 +772,9 @@ class ResearchPanel:
             self.draw_modal(surface, skin)
 
     def draw_modal(self, surface: pygame.Surface, skin: Skin) -> None:
-        if self._profile_open:
+        if self._help_topic is not None:
+            draw_help(surface, skin, self._help_topic, self._set_help_topic, lambda: self._set_help_topic(None))
+        elif self._profile_open:
             self._draw_profile_dialog(surface, skin)
         elif self._pending_retirement is not None:
             self._draw_branch_retirement_dialog(surface, skin)
@@ -783,11 +792,14 @@ class ResearchPanel:
     def show_file_tools(self) -> None:
         self._set_tab("files")
 
+    def _set_help_topic(self, topic: str | None) -> None:
+        self._help_topic = topic
+
     def _buttons(self, surface, skin, area, offset, choices, *, selected=None, primary=None):
         self._button_row(surface, skin, pygame.Rect(area.x, area.y + offset, area.width, 28),
                          choices, selected=selected, primary=primary)
 
-    def _button_row(self, surface, skin, area, choices, *, selected=None, primary=None, text_size=13):
+    def _button_row(self, surface, skin, area, choices, *, selected=None, primary=None, text_size=13, tooltips=None):
         selected_keys = selected if isinstance(selected, set) else {selected}
         widths = tuple(skin.font(text_size, key == primary).size(label)[0] + 2 * CONTROL_PADDING
                        for key, label, *_ in choices)
@@ -795,6 +807,7 @@ class ResearchPanel:
             skin.button(
                 surface, f"research-{key}", label, rect, action, enabled=not enabled or enabled[0],
                 selected=key in selected_keys, primary=key == primary, text_size=text_size,
+                tooltip=tooltips.get(key) if tooltips is not None else None,
             )
 
     def _candidate_data(self) -> tuple[EngineResult | None, tuple[Candidate, ...]]:
@@ -816,13 +829,20 @@ class ResearchPanel:
         self._view_area.update(0, 0, 0, 0)
         self._skin = skin
         t = skin.language
+        help_label = t("ヘルプ", "Help")
+        help_width = skin.font(13, False).size(help_label)[0] + 2 * CONTROL_PADDING
+        area, help_control = split_layout(area, area.width - help_width - 8, gap=8)
+        skin.button(surface, "research-compact-help", help_label, help_control,
+                    lambda: self._set_help_topic("research"), text_size=13,
+                    tooltip=t("評価値や読み筋の見方", "How to read evaluations and variations"))
         _, candidates = self._candidate_data()
         pending = self.analysis.current_pending
         if not candidates:
             label = t("解析停止", "Stop analysis") if pending else t("この局面を解析", "Analyze position")
             width = skin.font(16, False).size(label)[0] + 2 * CONTROL_PADDING + 12
             control, status = split_layout(area, width, gap=8)
-            skin.button(surface, "research-compact-search", label, control, self._toggle_current, text_size=16)
+            skin.button(surface, "research-compact-search", label, control, self._toggle_current, text_size=16,
+                        tooltip=self._search_tip(skin, pending))
             reply = self.analysis.current_reply
             if reply is not None:
                 skin.text(surface, _reply_label(skin, reply.status, reply.error, reply.result), status.midleft,
@@ -908,6 +928,7 @@ class ResearchPanel:
 
     def _activate_profile(self) -> None:
         self._profile_open = True
+        self._profile_details_open = False
 
     def _draw_profile_dialog(self, surface: pygame.Surface, skin: Skin) -> None:
         t = skin.language
@@ -916,59 +937,84 @@ class ResearchPanel:
         alternate = resolve_profile(EngineId.EGAROUCID, profile.difficulty_id)
         scoring = self.document.analysis_config.scoring_id
         reason = capability_reason(node.position, alternate, scoring if scoring == "actual_discs" else None)
-        bounds = pygame.Rect(310, 101, 660, 598)
+        bounds = pygame.Rect(0, 0, 746, 682)
+        bounds.center = surface.get_rect().center
         dialog_panel(surface, skin, bounds, identifier="research-profile")
         area = bounds.inflate(-44, -36)
+        footer_height = skin.control_height(16, min_height=37)
+        area, footer = split_layout(area, area.height - footer_height - 10, gap=10, vertical=True)
         title = _take_row(area, skin.font(23, True).get_linesize(), gap=12)
         skin.text(surface, t("解析エンジンの設定", "Analysis settings"), title.topleft, size=23, bold=True,
                   width=title.width)
-        choices = _take_row(area, 140, gap=10)
+        choices = _take_row(area, 3 * skin.control_height(min_height=37) + 16, gap=10)
         draw_profile_choices(
             surface, skin, choices, profile, self._choose_engine, self._choose_difficulty,
             engine_enabled=lambda engine: engine is EngineId.EX or reason is None,
             key_prefix="research-picker-",
         )
         description = profile_description(skin, profile)
-        body = _take_row(area, 58, gap=4)
+        body = _take_row(area, skin.paragraph_height(description, area.width, size=15), gap=4)
         skin.paragraph(surface, description, body, size=15)
         if reason is not None:
-            note = _take_row(area, skin.font(14, False).get_linesize(), gap=4)
-            skin.text(surface, _reply_label(skin, "unsupported", reason), note.topleft, size=14,
-                      width=note.width, color=palette.NOTICE)
+            message = _reply_label(skin, "unsupported", reason)
+            note = _take_row(area, skin.paragraph_height(message, area.width, size=14), gap=4)
+            skin.paragraph(surface, message, note, size=14, color=palette.NOTICE)
         if profile.difficulty_id is DifficultyId.MASTER:
-            row = _take_row(area, 36)
+            row = _take_row(area, skin.control_height(13, min_height=34))
             self._button_row(surface, skin, row, tuple(
                 (f"budget-{budget}", t(f"{budget / 1000:g}秒", f"{budget / 1000:g}s"),
                  lambda value=budget: self._choose_budget(value))
                 for budget in master_ms_options(profile.engine_id)
             ), selected=f"budget-{profile.budget_ms}")
         if alternate.book_enabled and profile.engine_id is EngineId.EGAROUCID:
-            row = _take_row(area, 36)
+            row = _take_row(area, skin.control_height(13, min_height=34))
             self._button_row(surface, skin, row, (
                 ("book", t("定石帳を使う", "Use opening book"), self._toggle_book),
             ), selected="book" if profile.book_enabled else None)
-        if profile.engine_id is EngineId.EX and profile.difficulty_id in (DifficultyId.VERY_HARD, DifficultyId.MASTER):
-            draw_ex_experiment(
-                surface, skin, _take_row(area, 38), profile,
-                lambda enabled: self._set_profile(set_ex_experiment(profile, enabled)), key_prefix="research-picker-",
-                choose_native=lambda: self._set_profile(set_native_ex(profile)),
-            )
+        if supports_ex_experiment(profile):
+            row = _take_row(area, skin.control_height(14, min_height=36))
+            versions, edition = split_layout(row, 218, gap=10)
+            skin.button(surface, "research-picker-ex-details", t("EXの版を選ぶ", "EX versions"),
+                        versions, self._toggle_profile_details, text_size=14, selected=self._profile_details_open)
+            skin.text(surface, ex_edition_label(skin, profile), edition.midleft, size=14,
+                      align="midleft", width=edition.width)
+            if self._profile_details_open:
+                draw_ex_experiment(
+                    surface, skin, _take_row(area, skin.control_height(15, min_height=38)), profile,
+                    lambda enabled: self._set_profile(set_ex_experiment(profile, enabled)), key_prefix="research-picker-",
+                    choose_native=lambda: self._set_profile(set_native_ex(profile)),
+                )
         result, _ = self._candidate_data()
         asset = (result.asset_id if result is not None else None)
         if asset is None and result is not None and profile.engine_id is EngineId.EX:
             asset = "builtin"
         version = profile.engine_version
-        if result is not None and result.backend:
-            version += f" · {result.backend}"
+        identity = [t(f"エンジン {version}", f"Engine {version}")]
         if result is not None and result.source != "rules":
-            version += " · " + (result.search_revision or t("探索版不明", "Unknown search revision"))
+            revision = result.search_revision or t("不明", "unknown")
+            search = t(f"探索版 {revision}", f"Search revision {revision}")
+            if result.backend:
+                backend = result.backend
+                search += t(f" · バックエンド {backend}", f" · Backend {backend}")
             if result.search_policy:
-                version += f" · {result.search_policy}"
-        identity = t(f"エンジン {version}", f"Engine {version}")
-        skin.paragraph(surface, f"{identity}\n{_asset_label(skin, asset)}", _take_row(area, 65), size=13)
+                search += f" · {result.search_policy}"
+            identity.append(search)
+        identity.append(_asset_label(skin, asset))
+        skin.paragraph(surface, "\n".join(identity), area, size=13)
         skin.button(surface, "research-profile-close", t("完了", "Done"),
-                    (bounds.right - 155, bounds.bottom - 53, 133, 35),
+                    (footer.right - 133, footer.y, 133, footer.height),
                     lambda: setattr(self, "_profile_open", False), primary=True)
+
+    def _toggle_profile_details(self) -> None:
+        self._profile_details_open = not self._profile_details_open
+
+    @staticmethod
+    def _search_tip(skin: Skin, pending: bool) -> str:
+        if pending:
+            return skin.language("解析を停止します。検証済みの途中結果が残る場合があります。",
+                                 "Stop analysis. Verified results from earlier search steps may stay visible.")
+        return skin.language("選んでいる局面で、候補手とその評価を調べます。",
+                             "Find and evaluate candidate moves at the selected position.")
 
     def _draw_analysis(self, surface, skin, area):
         t = skin.language
@@ -996,12 +1042,17 @@ class ResearchPanel:
              self._toggle_current),
             ("full", t("全局停止", "Stop all") if self.analysis.full_pending else t("全局解析", "Full"),
              self._toggle_full),
-        ), primary="current")
+        ), primary="current", tooltips={
+            "current": self._search_tip(skin, self.analysis.current_pending),
+            "full": self._search_tip(skin, True) if self.analysis.full_pending else
+            t("本譜に沿って局面を順に解析します。", "Analyze positions along the main line."),
+        })
         self._button_row(surface, skin, _take_row(body, 28, gap=2), (
             ("visibility", t("評価", "Values"), self._toggle_evaluation),
             ("candidates", t("全候補", "All moves"), self._toggle_candidates, config.visible),
             ("overlay", t("盤上順位", "Board ranks"),
              lambda: setattr(self, "_rank_overlay", not self._rank_overlay), config.visible),
+            ("help", t("ヘルプ", "Help"), lambda: self._set_help_topic("research")),
         ), selected={key for key, enabled in (
             ("visibility", config.visible), ("candidates", self._full_candidates), ("overlay", self._rank_overlay),
         ) if enabled})
@@ -1058,7 +1109,10 @@ class ResearchPanel:
         )
         if has_source:
             actions += (("return-source", t("元の対局", "Source"), lambda: self._return_to_source(source_id)),)
-        self._button_row(surface, skin, shortcuts, actions, primary="branch", text_size=12)
+        self._button_row(surface, skin, shortcuts, actions, primary="branch", text_size=12, tooltips={
+            "branch": t("候補手や読み筋を盤面で試してから、その手順を分岐として保存します。",
+                        "Preview a move or variation on the board, then save that line as a branch."),
+        })
 
     def _draw_result_summary(self, surface, skin, area, result):
         t = skin.language
@@ -1161,7 +1215,9 @@ class ResearchPanel:
                     label = f"{len(candidates)}/{pending_count} · " + label
                 skin.text(surface, label, badge.midright, align="midright", size=12, width=badge.width,
                           color=palette.NOTICE)
-            self._button_row(surface, skin, control_area, controls, text_size=12)
+            self._button_row(surface, skin, control_area, controls, text_size=12, tooltips={
+                "pv": t("読み筋（PV）を盤面で再生・停止します。", "Play or pause the principal variation (PV)."),
+            })
 
         detail = f"{square_name(selected.move)} · {_term(skin, selected_value.source)} · {_term(skin, selected_value.scoring_id)}"
         if selected.pv:

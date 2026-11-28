@@ -62,6 +62,22 @@ class ResponsiveUITests(unittest.TestCase):
         self.game.handle(pygame.event.Event(pygame.KEYDOWN, key=key, mod=0), self.viewport)
         self.draw()
 
+    def test_square_size_preset_labels_fit_at_maximum_text_scale(self):
+        self.game.skin.text_scale = 1.5
+        self.resize((800, 500), ratio=2)
+        self.click(self.controls["new"])
+        for language in ("ja", "en"):
+            with self.subTest(language=language):
+                self.game.skin.language_id = language
+                with patch.object(self.game.skin, "text", wraps=self.game.skin.text) as render:
+                    self.draw()
+                for size in (8, 12, 16):
+                    control = self.controls[f"size-preset-{size}"]
+                    labels = {call.args[1] for call in render.call_args_list if control.collidepoint(call.args[2])}
+                    self.assertIn(str(size), labels)
+                    self.click(control)
+                    self.assertEqual((self.game.setup.width, self.game.setup.height), (size, size))
+
     def test_compact_details_preserve_board_camera_and_keyboard_move(self):
         self.game.skin.language_id = "en"
         self.game.skin.text_scale = 1.5
@@ -92,6 +108,12 @@ class ResponsiveUITests(unittest.TestCase):
         self.click(self.controls["study-tab"])
         self.assertTrue(self.game.in_study)
         self.game.skin.text_scale = 1.5
+        self.draw()
+        self.click(self.controls["research-compact-help"])
+        self.assertIn("help-topic-research", self.controls)
+        self.assertNotIn("research-compact-search", self.controls)
+        self.key(pygame.K_ESCAPE)
+        self.assertIn("research-compact-search", self.controls)
         self.game.study.set_analysis_config(AnalysisConfig.choose("ex", "normal"))
         self.draw()
         self.click(self.controls["research-compact-search"])

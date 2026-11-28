@@ -1,6 +1,6 @@
 Windows runtime third-party notices
 ===================================
-See WINDOWS_DISTRIBUTION.md for component versions and the source packages.
+See sources/packaging/WINDOWS_DISTRIBUTION.md for component versions and the source packages.
 
 abseil
 https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp/+/dcfa08fa08bb8ee1f28a2e94d80e0ac1a7015013/LICENSE?format=TEXT

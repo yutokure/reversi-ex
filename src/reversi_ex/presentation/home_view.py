@@ -4,10 +4,12 @@ from typing import TYPE_CHECKING
 
 import pygame
 
+from reversi_ex import __version__
 from reversi_ex.domain import Mode, initial_position
 
 from . import palette
 from .board_view import board_preview
+from .help_view import draw_help
 from .widgets import dialog_panel, distribute, panel, split_layout
 
 if TYPE_CHECKING:
@@ -45,7 +47,7 @@ def draw_home(surface: pygame.Surface, game: "GameUI", pointer: tuple[int, int])
     picture, quick = split_layout(preview.inflate(-32, -32), preview.height - 98, gap=16, vertical=True)
     surface.blit(board_preview(_STARTING_POSITION, picture.size), picture.topleft)
     s.button(surface, "home-quick", t("通常8×8を始める", "Quick play · standard 8×8"),
-             quick, game.start_standard_match, primary=True,
+             quick, game.start_standard_match, primary=True, text_size=16,
              tooltip=t("黒を担当し、白はEX Normalです。", "Play Black against EX Normal."))
 
     return_buttons = []
@@ -62,37 +64,45 @@ def draw_home(surface: pygame.Surface, game: "GameUI", pointer: tuple[int, int])
     pygame.draw.line(surface, palette.SEPARATOR, (content.left, bottom), (content.right, bottom))
     s.button(surface, "home-records", t("ライブラリ", "Library"),
              (68, bottom + 25, 190, 44), game.open_home_records)
-    s.button(surface, "home-help", t("遊び方", "How to play"), (270, bottom + 25, 158, 44),
-             lambda: setattr(game, "home_help", True))
+    s.button(surface, "home-help", t("ヘルプ", "Help"), (270, bottom + 25, 158, 44),
+             lambda: setattr(game, "home_help_topic", "start"))
     s.button(surface, "home-preferences", t("設定", "Settings"), (440, bottom + 25, 137, 44), game.open_preferences)
+    s.button(surface, "home-about", t("リバーシEXについて", "About Reversi EX"),
+             (content.right - 275, bottom + 25, 275, 44), lambda: setattr(game, "home_about", True))
     if game.notice:
         s.paragraph(surface, game.notice, pygame.Rect(content.left, bottom + 84, content.width, 54),
                     size=17, color=palette.NOTICE)
 
-    if game.home_help:
-        _draw_help(surface, game)
+    if game.home_help_topic is not None:
+        draw_help(surface, s, game.home_help_topic, lambda topic: setattr(game, "home_help_topic", topic),
+                  lambda: setattr(game, "home_help_topic", None))
     elif game.home_records is not None:
         _draw_records(surface, game)
+    elif game.home_about:
+        _draw_about(surface, game)
 
 
-def _draw_help(surface: pygame.Surface, game: "GameUI") -> None:
+def _draw_about(surface: pygame.Surface, game: "GameUI") -> None:
     s = game.skin
     t = s.language
-    dialog_panel(surface, s, (246, 150, 788, 500))
-    s.text(surface, t("遊び方", "How to play"), (277, 176), size=29, bold=True)
-    s.button(surface, "home-help-close", t("閉じる", "Close"), (882, 173, 121, 40),
-             lambda: setattr(game, "home_help", False))
-    for index, message in enumerate((
-        t("黒から交互に石を置きます。相手の石を自分の石で挟むと、挟んだ石が裏返ります。",
-          "Black plays first. Bracket one or more opposing discs with your own discs to flip them."),
-        t("置けるマスに目印がつきます。置けなければパスし、両方が置けなくなると終局です。",
-          "Markers show legal moves. A player with no move passes. The game ends when neither can play."),
-        t("通常は石の多い側が勝ちます。少数勝利では石の少ない側が勝ちます。",
-          "The player with the most discs wins in standard play. Fewest discs wins in the least-discs mode."),
-        t("マウスか矢印キーでマスを選び、クリックまたは Enter で着手します。Esc でポーズ。",
-          "Select a square with the mouse or arrow keys. Click or press Enter to play. Esc pauses the match."),
+    bounds = pygame.Rect(0, 0, min(900, surface.get_width() - 36), 380)
+    bounds.center = surface.get_rect().center
+    dialog_panel(surface, s, bounds, identifier="about")
+    body = bounds.inflate(-52, -40)
+    s.button(surface, "home-about-close", t("閉じる", "Close"), (body.right - 122, body.y, 122, 42),
+             lambda: setattr(game, "home_about", False))
+    s.text(surface, t("リバーシEX", "Reversi EX"), body.topleft, size=29, bold=True, width=body.width - 144)
+    s.text(surface, t(f"バージョン {__version__}", f"Version {__version__}"), (body.x, body.y + 51), size=20)
+    for index, description in enumerate((
+        t("リバーシEX本体 © 2026 yutokure（MIT）", "Reversi EX © 2026 yutokure (MIT)"),
+        t("EgaroucidはNyanyanによるリバーシAIです（GPL-3.0以降）。",
+          "Egaroucid is a Reversi engine by Nyanyan (GPL-3.0-or-later)."),
+        t("ダンジョン生成にYuローグライク由来のコード（MIT）、表示にBIZ UDPゴシック（OFL）を使っています。",
+          "Dungeon generation uses code from Yu Roguelike (MIT). The interface uses BIZ UDPGothic (OFL)."),
+        t("すべてのライセンスとクレジットは、配布ZIPを展開した先の licenses フォルダーで確認できます。",
+          "Find license texts and credits in the licenses folder next to ReversiEX.exe in the extracted ZIP."),
     )):
-        s.paragraph(surface, message, pygame.Rect(278, 244 + 87 * index, 723, 72), size=20)
+        s.paragraph(surface, description, pygame.Rect(body.x, body.y + 93 + index * 61, body.width, 61), size=17)
 
 
 def _draw_records(surface: pygame.Surface, game: "GameUI") -> None:
